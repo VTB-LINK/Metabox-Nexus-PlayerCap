@@ -41,12 +41,12 @@ var noticeCoverageEN = map[string]string{
 // gatewayNoticeCoverageEN 是 gatewayNoticeCoverage 的英文对照：请求头 → 更新段英文关键词。
 var gatewayNoticeCoverageEN = map[string]string{
 	clientid.HeaderID:      "anonymous device ID",
-	clientid.HeaderVersion: "Program version",
+	clientid.HeaderVersion: "program version",
 	clientid.HeaderOS:      "Windows version",
 	clientid.HeaderEdition: "edition",
 	clientid.HeaderArch:    "CPU architecture",
 	clientid.HeaderPing:    "daily online",
-	clientid.HeaderUA:      "Program version",
+	clientid.HeaderUA:      "program version",
 }
 
 // TestPrivacyNoticeENCoversEveryContextAndTag 是中文同名门禁的英文同位物：
@@ -121,7 +121,8 @@ func TestUpdateNoticeENCoverageHasNoStaleEntries(t *testing.T) {
 
 // TestPrivacyNoticeENStatesPurposeAndRecipient 英文版「干什么用/给谁/存多久/不碰什么」。
 func TestPrivacyNoticeENStatesPurposeAndRecipient(t *testing.T) {
-	for _, must := range []string{"Purpose", "sentry.io", "30 days", "Not reported"} {
+	// "song-title sample" 对应 qqmusic.unknown_version 事件的 name_sample，同中文侧「歌名样本」。
+	for _, must := range []string{"Purpose", "sentry.io", "30 days", "Not reported", "song-title sample"} {
 		if !strings.Contains(privacyNoticeEN, must) {
 			t.Errorf("英文隐私提示里缺少 %q", must)
 		}
@@ -133,21 +134,22 @@ func TestPrivacyNoticeENStatesPurposeAndRecipient(t *testing.T) {
 // 变异自证：删掉 noticeRUMSectionEN 里的 "public IP" 或 "posthog.com" 即红。
 func TestPrivacyNoticeENCoversRUMSection(t *testing.T) {
 	for _, must := range []string{
-		"Release builds",
+		"pre-release",
 		"MachineGuid",
-		"no additional local state file",
+		"same ID as the version check",
+		"compatibility mode",
 		"administrator",
 		"public IP",
 		"song name",
 		"artist",
 		"album",
 		"lyric text",
-		"full local paths",
+		"lyric and cover retrieval results",
+		"cover URLs",
+		"local paths",
 		"Windows user name",
-		"full cover URLs",
-		"frontend query parameters",
-		"unknown config text",
-		"downsampled",
+		"frontend URLs and parameters",
+		"unrecognized config content",
 		"Recipient",
 		"posthog.com",
 	} {
@@ -166,21 +168,21 @@ func TestNoticeForSwitchesLanguage(t *testing.T) {
 
 	i18n.SetLanguage(i18n.English)
 	en := noticeFor(true, true, true)
-	if !strings.Contains(en, "Reported:") || strings.Contains(en, "上报内容") || !strings.Contains(en, "MachineGuid") {
+	if !strings.Contains(en, "Reported:") || strings.Contains(en, "上报内容") || !strings.Contains(en, "posthog.com") {
 		t.Errorf("英文下 noticeFor 应产出含 RUM 的英文段落、不含中文，得到：\n%s", en)
 	}
 	enRUMOnly := noticeFor(false, false, true)
-	if !strings.Contains(enRUMOnly, "MachineGuid") || strings.Contains(enRUMOnly, "sentry.io") || strings.Contains(enRUMOnly, "gateway.vtb.link") || strings.Contains(enRUMOnly, "上报内容") {
+	if !strings.Contains(enRUMOnly, "posthog.com") || strings.Contains(enRUMOnly, "sentry.io") || strings.Contains(enRUMOnly, "gateway.vtb.link") || strings.Contains(enRUMOnly, "上报内容") {
 		t.Errorf("英文下单开 RUM 应仅产出英文 RUM 段，得到：\n%s", enRUMOnly)
 	}
 
 	i18n.SetLanguage(i18n.Chinese)
 	zh := noticeFor(true, true, true)
-	if !strings.Contains(zh, "上报内容") || strings.Contains(zh, "Reported:") || !strings.Contains(zh, "MachineGuid") {
+	if !strings.Contains(zh, "上报内容") || strings.Contains(zh, "Reported:") || !strings.Contains(zh, "posthog.com") {
 		t.Errorf("中文下 noticeFor 应产出含 RUM 的中文段落、不含英文，得到：\n%s", zh)
 	}
 	zhRUMOnly := noticeFor(false, false, true)
-	if !strings.Contains(zhRUMOnly, "MachineGuid") || strings.Contains(zhRUMOnly, "sentry.io") || strings.Contains(zhRUMOnly, "gateway.vtb.link") || strings.Contains(zhRUMOnly, "Reported:") {
+	if !strings.Contains(zhRUMOnly, "posthog.com") || strings.Contains(zhRUMOnly, "sentry.io") || strings.Contains(zhRUMOnly, "gateway.vtb.link") || strings.Contains(zhRUMOnly, "Reported:") {
 		t.Errorf("中文下单开 RUM 应仅产出中文 RUM 段，得到：\n%s", zhRUMOnly)
 	}
 }

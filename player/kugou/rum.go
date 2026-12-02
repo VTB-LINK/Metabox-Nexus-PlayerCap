@@ -335,31 +335,53 @@ func (s *kugouSessionRUM) finishTrackEmit(p *kugouPendingTrack, hook func()) {
 	emitKugouTrackRecognized(p)
 }
 
+// takeReadyLocked 取出歌词已就绪而未报的当前曲目（调用方持 s.mu），没有则返回 nil。换歌与清空时报出。
+func (s *kugouSessionRUM) takeReadyLocked() (*kugouPendingTrack, func()) {
+	if s.pending == nil || !s.pending.lyricReady || s.pending.emitted {
+		return nil, nil
+	}
+	cp := *s.pending
+	s.pending.emitted = true
+	s.tracksPlayed++
+	s.trackEmitWG.Add(1)
+	return &cp, s.testBeforeTrackEmit
+}
+
 func (s *kugouSessionRUM) beginTrack(gen uint64) {
 	if s == nil {
 		return
 	}
-	var flush *kugouPendingTrack
-	var hook func()
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
 		return
 	}
-	if s.pending != nil && s.pending.lyricReady && !s.pending.emitted {
-		cp := *s.pending
-		s.pending.emitted = true
-		s.tracksPlayed++
-		s.trackEmitWG.Add(1)
-		hook = s.testBeforeTrackEmit
-		flush = &cp
-	}
+	flush, hook := s.takeReadyLocked()
 	s.pending = &kugouPendingTrack{
 		gen:       gen,
 		startedAt: time.Now(),
 		coverWait: true,
 		coverOut:  player.CoverOutcome{Action: player.CoverActionNone},
 	}
+	s.mu.Unlock()
+
+	if flush != nil {
+		s.finishTrackEmit(flush, hook)
+	}
+}
+
+// endTrack 在酷狗清空时结束当前曲目的统计（#258）：同换歌时的 beginTrack，歌词已就绪的当即报出，此后没有当前曲目。
+func (s *kugouSessionRUM) endTrack() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	flush, hook := s.takeReadyLocked()
+	s.pending = nil
 	s.mu.Unlock()
 
 	if flush != nil {

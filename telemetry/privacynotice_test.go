@@ -118,6 +118,9 @@ func TestPrivacyNoticeStatesPurposeAndRecipient(t *testing.T) {
 		// 且文案可以用「遥测服务端」这类中性措辞而不必点名品牌。
 		"30 天", // 存多久
 		"不上报",  // 边界：哪些不碰
+		// player/qqmusic/mem.go 的 qqmusic.unknown_version 事件在 extra 里带 name_sample（歌名），
+		// 遥测段须写明，「不上报」也须把它除外。
+		"歌名样本",
 	} {
 		if !strings.Contains(privacyNotice, must) {
 			t.Errorf("隐私提示里缺少 %q —— 只说「收集了什么」而不说「干什么用、给谁、存多久」，"+
@@ -188,7 +191,7 @@ func TestNoticeSectionsFollowTheirOwnSwitch(t *testing.T) {
 			if got := strings.Contains(text, "gateway.vtb.link"); got != c.versionCheck {
 				t.Errorf("更新段出现=%v，期望 %v", got, c.versionCheck)
 			}
-			if got := strings.Contains(text, "MachineGuid"); got != c.rumOn {
+			if got := strings.Contains(text, "posthog.com"); got != c.rumOn {
 				t.Errorf("RUM 使用统计段出现=%v，期望 %v", got, c.rumOn)
 			}
 		})
@@ -200,21 +203,22 @@ func TestNoticeSectionsFollowTheirOwnSwitch(t *testing.T) {
 // 变异自证：删掉 noticeRUMSection 里的「公网 IP」或「posthog.com」即红。
 func TestPrivacyNoticeCoversRUMSection(t *testing.T) {
 	for _, must := range []string{
-		"正式发布版",
+		"预发布版",
 		"MachineGuid",
-		"不新增本地状态文件",
+		"与版本检查所用相同",
+		"兼容模式",
 		"管理员权限",
 		"公网 IP",
 		"歌名",
 		"歌手",
 		"专辑名",
 		"歌词正文",
-		"完整本地路径",
+		"歌词与封面获取情况", // 封面的处理结果与耗时会上报，封面地址不上报，两句都要在
+		"封面地址",
+		"本地路径",
 		"Windows 用户名",
-		"封面完整 URL",
-		"前端查询参数",
-		"未知配置文本",
-		"降采样",
+		"前端地址与参数",
+		"未识别的配置内容",
 		"接收方",
 		"posthog.com",
 	} {

@@ -802,14 +802,17 @@ func (p *KuGouPlayer) awaitOnlineOrLocal(
 			if sample.err != nil {
 				return onlineWaitOutcome{connErr: sample.err}
 			}
-			if sample.info != nil && sample.info.Hash != "" && sample.info.Hash != hash {
+			// 酷狗已切到别的歌，或已清空（明确无歌，#258）：不等取词，读数交回外层，下一轮按它进入换歌分支或无歌分支。
+			// 无法判定的读数照旧忽略、继续等。
+			kind := classifyPlayInfo(sample.info)
+			if kind == playInfoNoSong || (kind == playInfoSong && sample.info.Hash != hash) {
 				return onlineWaitOutcome{
 					switched:       true,
 					nextInfo:       sample.info,
 					nextSampleTime: sample.at,
 				}
 			}
-			if sample.info != nil && sample.info.Hash == hash {
+			if kind == playInfoSong {
 				s := sample
 				latestSameSong = &s
 			}
@@ -999,8 +1002,8 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 	// 认出换歌过渡态读数里上一首的进度（#195）。
 	var confirmed bool
 	var prev prevProgressGuard
-	// noSongClear：本会话尚未读到歌且尚未发出过无歌 clear_song_data。断线清缓存后重连无歌时，
-	// 服务端依赖 waiting_song 之后的 clear_song_data 派生清除专属画面（#231）。
+	// noSongClear：当前没有歌（连上之后尚未读到歌，或会话中途酷狗清空之后，#258）且尚未发出过无歌 clear_song_data。
+	// 断线清缓存后重连无歌、会话中途真停播时，服务端依赖 waiting_song 之后的 clear_song_data 派生清除专属画面（#231）。
 	noSongClear := true
 
 	liveNow := func() float32 {
@@ -1242,13 +1245,34 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			return
 		}
 
-		if info == nil || info.Hash == "" {
-			// No song loaded yet
+		if kind := classifyPlayInfo(info); kind != playInfoSong {
+			// 会话中途读到明确无歌（酷狗播完停止、清空列表，#258）：当拍清空。与当前歌曲有关的会话变量回到连上时的值
+			// （设计 doc/design/kugou-no-song-258-design.md 第 3 节），随后与连上时一样报 waiting_song 并跟一条
+			// clear_song_data；同一首再出现按换歌重新宣告，且算本会话的第一首。实测换歌时酷狗直接给出新 hash，不回
+			// {"status":"0"}，故不设等待。无法判定的读数（nil、null、{}、status 缺失或未知）会话中途照旧不发事件、
+			// 下一拍重读：读不到或读不懂不等于没有歌，一次超时或一条异常回复不应清屏。
+			if kind == playInfoNoSong && lastHash != "" {
+				log.Info("KuGou has no current song; cleared the previous song")
+				// 取消照样直接调用，理由见 coverCancel 的注释。封面协程在发出前检查取消；通过检查之后、入队之前的窄窗口
+				// 里仍可能在清空之后发出一条上一首的 song_info_update，与换歌时相同（设计第 3 节，agent-doc §14）。
+				if coverCancel != nil {
+					coverCancel()
+				}
+				onlineJobs.stop()
+				onlineJobs.attempted = false
+				rumSess.endTrack()
+				lastHash, lastStatus, lastLineIdx = "", "", -1
+				rawLines, currentLyrics, currentFP, currentLyricOffsetMs, unassociated = nil, nil, lyricFingerprint(nil), 0, false
+				currentDurationSec, currentTitle, currentName, currentSinger, currentCover = 0, "", "", "", ""
+				anchorProgressSec, anchorTime, isPlaying = 0, time.Time{}, false
+				confirmed, prev = false, prevProgressGuard{}
+				noSongClear = true
+			}
 			if lastHash == "" {
-				// 连上之后还没有读到过歌：报 waiting_song 并紧跟恰好一条 clear_song_data，否则状态停在 Start
-				// 发出的非歌名状态（#181），且断线清缓存后重连无歌时服务端不会向专属出口派发清除（#231）。
-				// 经 EmitStatusIfChanged + LastStatus/TryEmit，通道满或仅余 1 槽时在后续无歌拍按序补齐。
-				// 会话中途（读到过歌之后）读到没有歌照旧不发：可能只是切歌的间隙，发出去会让路由把 kugou 判为 idle。
+				// 当前没有歌（连上之后还没有读到过歌，或会话中途刚清空）：报 waiting_song 并紧跟恰好一条 clear_song_data，
+				// 否则状态停在 Start 发出的非歌名状态（#181）或上一首的 playing，且断线清缓存后重连无歌时服务端不会向专属
+				// 出口派发清除（#231）。经 EmitStatusIfChanged + LastStatus/TryEmit，通道满或仅余 1 槽时在后续无歌拍按序补齐。
+				// 连上时 nil 与无法判定的读数同样报（现行口径，设计第 6 节）。
 				p.EmitStatusIfChanged(player.NoSongStatus(player.ReasonNoSong, i18n.T("KuGou has no current song")))
 				if last, ok := p.LastStatus(); noSongClear && ok && last.Reason == player.ReasonNoSong {
 					noSongClear = !p.TryEmit(player.EventClearSongData, nil)
@@ -1287,7 +1311,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			// "play" 时这里记成未在播，而 lastStatus 也是 "play"、状态变化检测不触发，本地时钟到下一次
 			// 状态变化之前都不走。
 			isPlaying = statusStr(info.PlayStatus) == "playing"
-			// 换歌拍读到播放或暂停即确认：此时 lastStatus 会记成同一个值，下方状态变化检测不触发，只能在这里记。
+			// 换歌拍按本拍的读数重新判定确认：读到播放或暂停即确认，过渡态不算（会话第一首除外），不沿用上一首的。
 			transient := statusStr(info.PlayStatus) == "standby"
 			confirmed = !transient || firstSong
 			// progress 仅在合法范围内时作为初始锚点，否则从 0 开始。过渡态读数的进度可能还是上一首的（#195），
@@ -1408,7 +1432,8 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					return
 				}
 				if waitRes.switched {
-					// 在线取词等待期间酷狗已切到新歌：不发本首歌词，将新读数挂起并立即进入新歌换歌分支。
+					// 在线取词等待期间酷狗已切到新歌或已清空（#258）：不发本首歌词，将新读数挂起，下一轮立即按它进入换歌分支或
+					// 无歌分支（本首的封面与取词由那里取消）。
 					rumSess.discardTrack(trackGen)
 					if !(name == prevName && singer == prevSinger) {
 						rawLines = nil
@@ -1616,6 +1641,12 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					}
 				}
 			}
+			if haveFresh && rerr == nil && classifyPlayInfo(fresh) == playInfoNoSong {
+				// 取词后的重读读到明确无歌（#258）：酷狗已清空，不发本首歌词，同等待期的出口把读数挂起，下一轮当拍清空。
+				rumSess.discardTrack(trackGen)
+				pendingInfo, pendingSampleTime = fresh, freshTime
+				continue
+			}
 			if haveFresh && rereadSameSong(fresh, rerr, lastHash) {
 				sampleTime = freshTime
 				freshRaw, _ := strconv.ParseFloat(fresh.Progress, 64)
@@ -1628,12 +1659,12 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					emitPlaying = false
 				}
 				// 本轮的读数换成了重读的，prevReading 也按它重判。判过渡态看的是重读到的状态，不是取词前的：
-				// 重读读到播放或暂停，进度就是新歌的；读到播放或暂停时的确认由下方同一轮的状态变化检测记。
+				// 重读读到播放或暂停，进度就是新歌的；读到播放或暂停时的确认在下方状态变化检测之前记。
 				prevReading = statusStr(fresh.PlayStatus) == "standby" && isProgressValid(progressSec, currentDurationSec) && prev.isPrev(progressSec, sampleTime)
 				if prevReading {
 					log.Info("Progress %.2fs read while switching songs matches the previous song; announcing from 0", progressSec)
 					// 换歌拍读到播放、重读却是过渡态且进度是上一首的：切歌还没完成，撤销换歌拍记下的确认，
-					// 过渡期延续到下方状态变化检测读到播放或暂停为止，其间各拍照样过滤。
+					// 过渡期延续到之后读到播放或暂停为止（不论状态是否变化），其间各拍照样过滤。
 					confirmed = false
 				}
 				if isProgressValid(progressSec, currentDurationSec) {
@@ -1672,14 +1703,24 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			log.Info("Cover URL updated: %s", currentCover)
 		}
 
+		// 读到播放或暂停即确认当前歌（#195），与是否发生状态变化无关：同一首的 stopped 不记进 lastStatus（#207），重读判中
+		// 撤销确认之后再读到的 playing 可能与 lastStatus 相同、不进下面的变化分支，确认须在这里补回，否则下一次换歌仍以更早
+		// 一首为基准。放在换歌分支之后：换歌拍的确认规则与重读撤销由换歌分支定，撤销后本轮的读数是过渡态，这里不会改回。
+		if statusStr(info.PlayStatus) != "standby" {
+			confirmed = true
+		}
+
 		// ── 播放状态变化检测 ──
-		if info.PlayStatus != lastStatus {
+		// 同一首读到 stopped 按换歌过渡对待（#207，设计 doc/design/converge-player-behavior-231-design.md 11.9）：实测只在
+		// 本地文件单曲循环回到开头时出现一瞬，随后即 playing。不发状态与暂停恢复、不告警、不上报，也不记进 lastStatus，
+		// 回到原来的取值时不重发；isPlaying 与时钟不动，循环回到开头由下方的跳转检测按读数发一条 playback_resume。
+		// 换歌拍读到的 stopped 已由换歌分支按 C3 处理并记进 lastStatus，到这里不算变化；其余未知取值照旧告警并上报。
+		if info.PlayStatus != lastStatus && info.PlayStatus != "stopped" {
 			lastStatus = info.PlayStatus
 
 			switch info.PlayStatus {
 			case "playing", "play":
 				isPlaying = true
-				confirmed = true
 				// 恢复播放时用合法的 progress 重置锚点，否则沿用上次冻结位置
 				if isProgressValid(progressSec, currentDurationSec) {
 					anchorProgressSec = progressSec
@@ -1690,7 +1731,6 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				log.Info("resumed @ %.2fs", anchorProgressSec)
 			case "paused", "pause", "pasued":
 				isPlaying = false
-				confirmed = true
 				// 暂停时冻结到合法进度；否则用本地时钟插值值冻结
 				if isProgressValid(progressSec, currentDurationSec) {
 					anchorProgressSec = progressSec
@@ -1821,9 +1861,31 @@ func statusStr(playStatus string) string {
 
 // rereadSameSong 判断换歌取词之后重读到的播放信息能否当作本轮的读数：读成功、有歌，且仍是 hash
 // 这一首。比较与轮询循环的换歌判据一致（hash 逐字相等）；放宽了，这里采用的读数会在下一轮被判成换歌。
-// GetPlayInfo 在没有歌时返回 nil, nil，故须先判 fresh 非空。
 func rereadSameSong(fresh *cdp.PlayInfo, err error, hash string) bool {
-	return err == nil && fresh != nil && hash != "" && fresh.Hash == hash
+	return err == nil && classifyPlayInfo(fresh) == playInfoSong && fresh.Hash == hash
+}
+
+// playInfoKind 是一次 GetPlayInfo 读数的分类（#258，设计 doc/design/kugou-no-song-258-design.md 第 2 节第 1 条）。
+type playInfoKind uint8
+
+const (
+	playInfoUnknown playInfoKind = iota // 无法判定：读不到（nil）、null、{}、status 缺失或为未知值、status 非 "0" 而 hash 为空
+	playInfoSong                        // 有歌：hash 非空
+	playInfoNoSong                      // 明确无歌：status 为 "0" 且 hash 为空，即酷狗清空时的 {"status":"0"}
+)
+
+// classifyPlayInfo 给读数分类，读取 GetPlayInfo 结果的各处共用。无法判定的不算没有歌：一次超时或一条异常回复
+// 不应清屏，会话中途按现行做法不发事件、下一拍重读。
+func classifyPlayInfo(info *cdp.PlayInfo) playInfoKind {
+	switch {
+	case info == nil:
+		return playInfoUnknown
+	case info.Hash != "":
+		return playInfoSong
+	case info.Status == "0":
+		return playInfoNoSong
+	}
+	return playInfoUnknown
 }
 
 // 认出上一首进度的两个容差（秒），理由见 prevProgressGuard。

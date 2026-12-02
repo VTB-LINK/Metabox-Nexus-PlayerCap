@@ -597,4 +597,7 @@ var p4LogMessages = map[string]string{
 	"RUM worker panicked and stopped: %v":             "RUM 后台协程发生未预期异常并已停止: %v",
 	"RUM remote config fetch failed: %v":              "RUM 远端配置拉取失败: %v",
 	"RUM batch rejected with HTTP %d; dropping batch": "RUM 批量上报被服务端拒绝 (HTTP %d)，已放弃本批",
+
+	// —— player/kugou：会话中途酷狗清空（issue #258）——
+	"KuGou has no current song; cleared the previous song": "酷狗音乐当前没有歌曲，已清空上一首",
 }

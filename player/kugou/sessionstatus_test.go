@@ -2,8 +2,8 @@ package kugou
 
 // 本文件经按脚本返回读数的桩跑 runSession，只守会话（一次 CDP 连接）开头的状态（#181）：第一首的播放态
 // 既非播放也非暂停时报 paused（不另发 playback_pause），连上时没有歌报一次 waiting_song；会话中途换歌的
-// 过渡态、中途读到没有歌，仍不发状态。不碰酷狗、不碰 CDP：客户端换成 scriptedSource，取词换成返回无歌词
-// 的桩。
+// 过渡态、中途读到无法判定的读数（nil、{}），仍不发状态。会话中途读到明确无歌（{"status":"0"}）当拍清空，见
+// midsessionnosong_test.go（#258）。不碰酷狗、不碰 CDP：客户端换成 scriptedSource，取词换成返回无歌词的桩。
 //
 // 会话在 testing/synctest 的泡里跑（runScript）：runSession 为每首歌起的封面 goroutine 退出时只被取消、
 // 不被等待，留在泡外的话会在后续用例里读包级的 fetchCoverBase64，与 TestRunCoverFetchRespectsCancel 对它
@@ -36,7 +36,7 @@ func (s *scriptedSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 	}
 	r := s.reads[0]
 	s.reads = s.reads[1:]
-	return r, nil // nil 即「没有歌」，同 cdp.Client.GetPlayInfo
+	return r, nil // nil 即「读不到」，同 cdp.Client.GetPlayInfo 在 JS 侧没有回复时
 }
 
 func (s *scriptedSource) IsClosed() bool { return false }
@@ -181,9 +181,11 @@ func TestNoSongAtConnectReportsWaitingSongOnce(t *testing.T) {
 	})
 }
 
-// 反例：会话中途（读到过歌之后）读到没有歌，不发 waiting_song，也不改动已发出的状态；同一首回来不算换歌。
+// 反例：会话中途（读到过歌之后）读到无法判定的读数（nil、{}），不发 waiting_song，也不改动已发出的状态；同一首
+// 回来不算换歌（#258 设计第 2 节第 3 条；明确无歌见 midsessionnosong_test.go）。
 //
-// 变异自证：去掉无歌分支的 `if lastHash == ""`，两个子例都多出 waiting_song 而红。
+// 变异自证：去掉无歌分支的 `if lastHash == ""`，两个子例都多出 waiting_song 而红；classifyPlayInfo 把 nil 当明确
+// 无歌，两个子例都红，把 hash 为空一律当明确无歌，「在播中途无歌」红（#258，经 go test -overlay 实测）。
 func TestNoSongMidSessionStaysSilent(t *testing.T) {
 	t.Run("在播中途无歌", func(t *testing.T) {
 		p := New(0, 0)

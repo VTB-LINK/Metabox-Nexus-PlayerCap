@@ -45,27 +45,29 @@ import (
 
 // 提示正文分段。
 //
-// 措辞三条原则：**只陈述事实、不辩解、不吓人**。主播不是法务，他要的是「你拿了什么、
-// 干什么用」，两句话说清就够；把它写成隐私政策反而没人读。
+// 措辞三条原则：**只陈述事实、不辩解、不吓人**。主播不是法务，只写他可能关心的：拿了什么、
+// 干什么用、给谁；把它写成隐私政策反而没人读。
+//
+// 三段用同一骨架：一句话说明何时上报什么 → 上报内容（每条「类别：……」）→ 不上报（有需要才写）
+// → 用途 → 接收方（名称加域名）。新增段落照此写。
 const (
 	noticeHeader = `===========================================================
    隐私提示
 ===========================================================
 `
 
-	noticeTelemetrySection = `   本程序在崩溃、或检测到预期之外的状态时会上报遥测诊断数据。
+	noticeTelemetrySection = `   本程序在崩溃或出现异常状态时上报诊断数据。
 
    上报内容：
      · 系统：Windows 版本与 edition、语言、时区、CPU 架构与核数、设备名
      · 程序：版本号、安装路径（含 Windows 用户名）、config.yml 的全部配置项
-     · 播放器：版本号与异常类型（版本不受支持、歌词解密失败等）
+     · 播放器：版本号与异常类型（版本不受支持、歌词解密失败等）；QQ 音乐版本未适配时另附一个歌名样本
      · 音频采集：采集进程异常退出或放弃时的退出码、运行时长、失败次数与诊断日志末几行（含播放器名、PID、系统错误码）
+     · 崩溃：调用栈
      · 网络：本机公网 IP（由遥测服务端记录）
-     · 崩溃时的调用栈
+   不上报：歌词，以及歌名样本以外的歌曲信息。
 
-   不上报：歌词内容、歌曲信息、账号密码。
-
-   用途：定位直播事故、了解播放器版本分布。除此之外不作他用。
+   用途：定位播放故障，了解播放器版本分布。
    接收方：遥测服务端（sentry.io），数据保留 30 天。
 `
 
@@ -78,31 +80,33 @@ const (
 
 	// 更新段。每一行都对应 clientid.HeaderNames() 里的一个请求头，
 	// 由 gatewaynotice_test.go 逐项核对——新增请求头而不改这段，那条门禁会先一步红。
-	noticeUpdateSection = `   本程序启动时、以及运行期间每天一次，会向更新服务器查询最新版本。
-
-   这个请求会带上：
-     · 匿名设备标识：由本机标识单向哈希而来，不可还原，也不与其他用途关联
-     · 程序版本号、Windows 版本与 edition、CPU 架构
-     · 本次请求是「启动」还是「每日在线」
-
-   用途：统计有多少台设备运行软件、哪些版本正在使用中。除此之外不作他用。
-   接收方：更新服务器（gateway.vtb.link）。
-`
-
-	// RUM 匿名设备活跃与产品使用统计段（正式发布版且构建期注入配置时启用）。
-	noticeRUMSection = `   正式发布版还会上报匿名的设备活跃与产品使用统计（可经远端策略按需关闭或降采样）。
+	noticeUpdateSection = `   本程序在启动时及运行期间每天一次，向更新服务端查询最新版本。
 
    上报内容：
-     · 匿名设备标识：复用基于注册表 MachineGuid 单向哈希生成的匿名标识，不新增本地状态文件
-     · 生命周期与更新配置：启动、跨日心跳、退出，自动更新与配置加载、迁移、重建状态
-     · 功能与运行指标：播放器健康、阻断、干预与兼容信号，歌词与音画功能运行指标，脱敏后的客户端来源分类
-     · 基础系统画像：Windows 版本与 edition、语言、时区、CPU 架构与核数、是否以管理员权限运行
-     · 网络：本机公网 IP（随网络请求到达网关与统计服务端）
+     · 设备：匿名设备标识（由本机 MachineGuid 单向哈希得出，不可还原）
+     · 程序与系统：程序版本号、Windows 版本与 edition、CPU 架构
+     · 请求类型：「启动」还是「每日在线」
+     · 网络：本机公网 IP（随请求到达更新服务端）
 
-   不上报：歌名、歌手、专辑名、歌词正文、完整本地路径、Windows 用户名、封面完整 URL、前端查询参数与未知配置文本。
+   用途：统计运行本程序的设备数量与版本分布。
+   接收方：更新服务端（gateway.vtb.link）。
+`
 
-   用途：统计设备活跃与功能使用情况，及时定位版本兼容与更新问题。除此之外不作他用。
-   接收方：经网关转发至统计服务端（posthog.com）。
+	// RUM 匿名设备活跃与功能使用统计段（版本号为发布版、含预发布版，且构建期注入配置时启用）。
+	// 设备标识与更新段是同一个（clientid.ID），故须写明「与版本检查所用相同」。
+	noticeRUMSection = `   本程序的正式版与预发布版上报匿名的设备活跃与功能使用统计。
+
+   上报内容：
+     · 设备：匿名设备标识（由本机 MachineGuid 单向哈希得出，不可还原，与版本检查所用相同）
+     · 系统：Windows 版本与 edition、是否处于兼容模式、语言、时区、CPU 架构与核数、是否以管理员权限运行
+     · 运行：启动、每日在线与退出，自动更新与 config.yml 加载的结果
+     · 播放器：连接状态与版本、无法连接的原因、自动修补与重启的结果、兼容性降级
+     · 功能：每首歌的歌词与封面获取情况、音频采集与特效的运行指标、前端类别（OBS、浏览器等）
+     · 网络：本机公网 IP（随请求到达网关与统计服务端）
+   不上报：歌名、歌手、专辑名、歌词正文、封面地址、本地路径、Windows 用户名、前端地址与参数、未识别的配置内容。
+
+   用途：统计设备活跃与功能使用，及早发现兼容与更新问题。
+   接收方：统计服务端（posthog.com），经网关转发。
 `
 
 	noticeFooter = `===========================================================`
@@ -118,46 +122,46 @@ const (
 ===========================================================
 `
 
-	noticeTelemetrySectionEN = `   This program reports telemetry diagnostics on a crash, or when it detects an unexpected state.
+	noticeTelemetrySectionEN = `   This program reports diagnostic data when it crashes or detects an abnormal state.
 
    Reported:
      · System: Windows version and edition, language, time zone, CPU architecture and core count, device name
      · Program: version, install path (includes the Windows user name), all config.yml settings
-     · Player: version and anomaly type (unsupported version, lyric decryption failure, etc.)
+     · Player: version and anomaly type (unsupported version, lyric decryption failure, etc.); for an unsupported QQ Music version, also one song-title sample
      · Audio capture: on an abnormal exit or give-up of the capture process, its exit code, run time, failure count and the last lines of its diagnostic log (including player names, PIDs and system error codes)
+     · Crash: call stack
      · Network: this machine's public IP (recorded by the telemetry server)
-     · Call stack at the moment of a crash
+   Not reported: lyrics, or any song information other than that song-title sample.
 
-   Not reported: lyric content, song information, account credentials.
-
-   Purpose: diagnosing live-stream incidents and understanding player-version distribution. Nothing else.
+   Purpose: diagnosing playback failures and understanding player-version distribution.
    Recipient: telemetry server (sentry.io), data retained for 30 days.
 `
 
 	noticeUpdateSectionEN = `   On startup, and once a day while running, this program queries the update server for the latest version.
 
-   This request carries:
-     · An anonymous device ID: a one-way hash of a machine identifier, not reversible and not linked to any other use
-     · Program version, Windows version and edition, CPU architecture
-     · Whether this request is a "startup" or a "daily online" check
+   Reported:
+     · Device: anonymous device ID (a one-way hash of this machine's MachineGuid, not reversible)
+     · Program and system: program version, Windows version and edition, CPU architecture
+     · Request type: "startup" or "daily online"
+     · Network: this machine's public IP (reaches the update server with the request)
 
-   Purpose: counting how many devices run the software and which versions are in use. Nothing else.
+   Purpose: counting the devices running this program and the versions in use.
    Recipient: update server (gateway.vtb.link).
 `
 
-	noticeRUMSectionEN = `   Release builds also report anonymous device-activity and product-usage statistics (which can be disabled or downsampled remotely on demand).
+	noticeRUMSectionEN = `   Release and pre-release builds report anonymous device-activity and feature-usage statistics.
 
    Reported:
-     · Anonymous device ID: reuses the one-way hash derived from the registry MachineGuid, with no additional local state file
-     · Lifecycle, updates and config: startup, daily heartbeat, exit, auto-update status, and config load/migration/rebuild states
-     · Feature and runtime metrics: player health, blocking, intervention and compatibility signals, lyric and audio/effect metrics, and sanitized client surface categories
-     · Basic system profile: Windows version and edition, language, time zone, CPU architecture and core count, and whether running as administrator
-     · Network: this machine's public IP (received with the network request by the gateway and analytics server)
+     · Device: anonymous device ID (a one-way hash of this machine's MachineGuid, not reversible; the same ID as the version check)
+     · System: Windows version and edition, whether compatibility mode is on, language, time zone, CPU architecture and core count, whether running as administrator
+     · Runtime: startup, daily online and exit; results of auto-update and config.yml loading
+     · Players: connection status and version, reasons a player cannot be connected, results of automatic patching and restarts, compatibility fallbacks
+     · Features: per-song lyric and cover retrieval results, audio capture and effect metrics, frontend category (OBS, browser, etc.)
+     · Network: this machine's public IP (reaches the gateway and the analytics server with the request)
+   Not reported: song name, artist, album, lyric text, cover URLs, local paths, Windows user name, frontend URLs and parameters, unrecognized config content.
 
-   Not reported: song name, artist, album, lyric text, full local paths, Windows user name, full cover URLs, frontend query parameters, or unknown config text.
-
-   Purpose: measuring active devices and feature usage, and spotting compatibility or update issues early. Nothing else.
-   Recipient: forwarded via the gateway to the analytics server (posthog.com).
+   Purpose: measuring active devices and feature usage, and spotting compatibility or update issues early.
+   Recipient: analytics server (posthog.com), forwarded via the gateway.
 `
 )
 

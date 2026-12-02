@@ -422,6 +422,40 @@ func TestKugouRUMFlushBarrierConcurrency(t *testing.T) {
 	}
 }
 
+// TestKugouRUMEndTrackOnClear 验证酷狗清空时结束当前曲目的统计（#258，设计第 3 节）：歌词已就绪而封面还没有结果的
+// 曲目当即计入，同换歌时 beginTrack 的做法；此后没有当前曲目，迟到的封面结果不再计入；歌词未就绪的不计。
+//
+// 变异自证（经 go test -overlay 换入改过的 rum.go，实测）：endTrack 不报已就绪的曲目，「歌词已就绪」子例红；endTrack
+// 不清 pending，两个子例都红。会话里清空分支调用 endTrack 这一处没有会话用例守。
+func TestKugouRUMEndTrackOnClear(t *testing.T) {
+	t.Run("歌词已就绪", func(t *testing.T) {
+		s := newKugouSessionRUM("20.1.22.27795", "KuGou.exe", 0)
+		s.beginTrack(1)
+		s.onTrackLyricSettled(1, "online", []klyric.Line{{Text: "line"}}, "", 10, true)
+		s.endTrack()
+		if s.tracksPlayed != 1 || s.pending != nil {
+			t.Fatalf("清空后 tracksPlayed=%d pending=%v，期望 1 与 nil", s.tracksPlayed, s.pending)
+		}
+		s.onCoverOutcome(1, player.CoverOutcome{Action: player.CoverActionResized800})
+		s.end("cdp_closed")
+		if s.tracksPlayed != 1 {
+			t.Fatalf("迟到的封面结果与会话结束后 tracksPlayed=%d，期望 1", s.tracksPlayed)
+		}
+	})
+	t.Run("歌词未就绪", func(t *testing.T) {
+		s := newKugouSessionRUM("20.1.22.27795", "KuGou.exe", 0)
+		s.beginTrack(1)
+		s.endTrack()
+		if s.tracksPlayed != 0 || s.pending != nil {
+			t.Fatalf("清空后 tracksPlayed=%d pending=%v，期望 0 与 nil", s.tracksPlayed, s.pending)
+		}
+	})
+	t.Run("没有会话", func(t *testing.T) {
+		var s *kugouSessionRUM
+		s.endTrack()
+	})
+}
+
 type funcPlayInfoSource struct {
 	fn func() (*cdp.PlayInfo, error)
 }

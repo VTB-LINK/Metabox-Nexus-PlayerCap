@@ -32,14 +32,31 @@ type DevToolsPage struct {
 
 // PlayInfo holds the result of KgSuperCall.getPlayInfo (SuperCall 864)
 type PlayInfo struct {
-	Filename   string `json:"filename"`    // "Artist - Title"
-	PlayStatus string `json:"play_status"` // "playing" | "paused" | "stopped"
-	Progress   string `json:"progress"`    // ms as string
-	Duration   string `json:"duration"`    // ms as string
-	Cover      string `json:"cover"`       // cover image URL
-	Hash       string `json:"hash"`        // song hash for lyrics API
-	AlbumID    string `json:"album_id"`
-	MixSongID  string `json:"mix_song_id"`
+	// Status 是回复的 status：有当前歌曲时为 "1"；酷狗清空（播完停止、清空列表）时回复只有 {"status":"0"}
+	// （2026-12-01 真机实测，#258）。判读见 kugou 包的 classifyPlayInfo。类型异常不报错，见 looseString。
+	Status     looseString `json:"status"`
+	Filename   string      `json:"filename"`    // "Artist - Title"
+	PlayStatus string      `json:"play_status"` // "playing" | "paused" | "stopped"
+	Progress   string      `json:"progress"`    // ms as string
+	Duration   string      `json:"duration"`    // ms as string
+	Cover      string      `json:"cover"`       // cover image URL
+	Hash       string      `json:"hash"`        // song hash for lyrics API
+	AlbumID    string      `json:"album_id"`
+	MixSongID  string      `json:"mix_song_id"`
+}
+
+// looseString 解析时只接受 JSON 字符串，数字、null、对象等其他类型记为空串而不报错。status 只是判读的旁证：
+// 它的类型异常若让整条回复解析失败，GetPlayInfo 返回错误，会话随之断开并清空缓存（#258）。
+type looseString string
+
+// UnmarshalJSON 实现 json.Unmarshaler。
+func (s *looseString) UnmarshalJSON(b []byte) error {
+	var v string
+	if json.Unmarshal(b, &v) != nil {
+		v = ""
+	}
+	*s = looseString(v)
+	return nil
 }
 
 // cdpResult mirrors the CDP Runtime.evaluate response
@@ -165,7 +182,7 @@ new Promise(function(resolve) {
 `
 
 // GetPlayInfo retrieves the current play state from KuGou.
-// Returns nil, nil when no song is loaded.
+// JS 侧没有回复（3 s 未回调、SuperCall 抛异常）时返回 nil, nil：读不到，不等于没有歌（#258）。
 func (c *Client) GetPlayInfo() (*PlayInfo, error) {
 	raw, err := c.evaluateAsync(jsGetPlayInfo, 5*time.Second)
 	if err != nil {
