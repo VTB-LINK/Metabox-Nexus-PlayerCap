@@ -13,9 +13,10 @@
 //
 // 各家读什么、复用生产代码的哪一段、需要什么前提，见同目录下各家的源文件头；-check-switch 的判据见 switchcheck.go。
 //
-// 只读：不启动、不关闭、不操作播放器。kugou、kuwo 的 CDP 只发 Runtime.evaluate（表达式与生产代码相同）；spotify、
-// cloudmusicv3 直接用生产包的连接与取数函数，发的命令与 PlayerCap 相同；qqmusic、applemusic 的进程内存只申请
-// PROCESS_QUERY_INFORMATION | PROCESS_VM_READ。PlayerCap 只做 WS 订阅（服务端忽略客户端发来的消息）。
+// 只读：不启动、不关闭、不操作播放器。kugou、kuwo 的 CDP 只发 Runtime.evaluate（表达式与生产代码相同）；spotify 用
+// 生产包的连接，Runtime.evaluate 的表达式为生产的 snapshotJS 另加几项只读的存在性；cloudmusicv3 直接用生产包的连接与
+// 取数函数，发的命令与 PlayerCap 相同；qqmusic、applemusic 的进程内存只申请 PROCESS_QUERY_INFORMATION | PROCESS_VM_READ。
+// PlayerCap 只做 WS 订阅（服务端忽略客户端发来的消息）。
 //
 // 上限：总时长（-max-duration，不超过 2 h）、总行数（-max-lines，不超过 100 万），到即退出；每个原始串与 PlayerCap
 // 事件里抽出的每个字符串字段落盘不超过 maxRawBytes 字节（超出截断并标记），一条读数序列化后不超过 maxRecordBytes 字节

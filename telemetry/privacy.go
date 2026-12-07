@@ -15,7 +15,8 @@ package telemetry
 //	              → 遥测段的音频采集那行（三个事件的 tags 与 extra：退出码、运行时长、失败次数、stderr 末几行）
 //	appinfo.go 的 applyProcess
 //	              → 同上那行（音频采集 helper 的事件带 process 标签）
-//	panic.go      → 遥测段的崩溃那行（Guard 上报的 Exception 与栈）
+//	panic.go      → 遥测段的崩溃那行（Guard 与 ReportRecovered 上报的 Exception 与栈；后者另带 recovered_panic
+//	              标签，值为音频 goroutine 名，recoveredpanic_test.go 核对）
 //	clientid/     → 更新段（版本检查请求头，见 clientid.HeaderNames）
 //
 // ✅ 有门禁：privacynotice_test.go 逐项核对遥测段；audionotice_test.go 核对音频采集的事件（取

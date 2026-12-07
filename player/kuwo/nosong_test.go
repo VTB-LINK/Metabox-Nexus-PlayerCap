@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"Metabox-Nexus-PlayerCap/player"
@@ -292,9 +293,92 @@ func TestNoSongSameSongGoesOn(t *testing.T) {
 	}
 }
 
+// runUntilSongInBubble runs a session inside a testing/synctest virtual-clock
+// bubble until song name is published, stubbing findMainPID so an error-exit
+// RUM defer never queries live OS processes, and draining all bubble goroutines
+// before returning on every exit or failure path.
+func runUntilSongInBubble(t *testing.T, src snapshotSource, reader positionSource, name string) []player.Event {
+	t.Helper()
+	origFindMainPID := findMainPID
+	findMainPID = func() (int, error) { return 4242, nil }
+	defer func() { findMainPID = origFindMainPID }()
+
+	var got []player.Event
+	synctest.Test(t, func(t *testing.T) {
+		p := New(0, 50)
+		ctx, cancel := context.WithCancel(context.Background())
+
+		var (
+			mu          sync.Mutex
+			collected   []player.Event
+			stop        = make(chan struct{})
+			collectDone = make(chan struct{})
+		)
+		go func() {
+			defer close(collectDone)
+			for {
+				select {
+				case e := <-p.Events():
+					mu.Lock()
+					collected = append(collected, e)
+					mu.Unlock()
+				case <-stop:
+					return
+				}
+			}
+		}()
+		defer func() {
+			close(stop)
+			<-collectDone
+		}()
+		events := func() []player.Event {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]player.Event(nil), collected...)
+		}
+
+		done := make(chan error, 1)
+		sessionDone := make(chan struct{})
+		go func() {
+			defer close(sessionDone)
+			done <- p.runSession(ctx, src, func() (positionSource, error) { return reader, nil })
+		}()
+		defer func() {
+			cancel()
+			<-sessionDone
+		}()
+
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+
+		for {
+			got = events()
+			if songNamed(got, name) {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("session ended before %q was published: %v", name, err)
+			case <-deadline.C:
+				t.Fatalf("song %q never appeared", name)
+			case <-tick.C:
+			}
+		}
+		cancel()
+		<-sessionDone
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected exit: %v", err)
+		}
+	})
+	return got
+}
+
 // The no-song clock and the settling clock (ErrSongChanged) are separate budgets:
 // each phase is shorter than its own tolerance, the two together (about 800-900
-// ms) are longer than either, in both orders.
+// ms) are longer than either, in both orders. Runs in a testing/synctest
+// virtual-clock bubble so host scheduling jitter cannot blow the tight budgets.
 // 变异自证：在快照出错分支也起算 noSongAt（把空状态算进无歌时长），settle_first 的两个子用例变红（实测）。
 func TestNoSongAndSettlingUseSeparateBudgets(t *testing.T) {
 	defer func(a, b time.Duration) { transientTolerance, noSongTolerance = a, b }(transientTolerance, noSongTolerance)
@@ -313,7 +397,7 @@ func TestNoSongAndSettlingUseSeparateBudgets(t *testing.T) {
 			t.Run(k.name+"/"+order.name, func(t *testing.T) {
 				steps := append([]snapStep{{calls: 1, snap: songSnap("MUSIC_1", "A")}}, order.phases...)
 				src := &phasedSnapshots{steps: append(steps, snapStep{calls: 1 << 30, snap: songSnap("MUSIC_2", "B")})}
-				events := runUntilSong(t, src, &switchReader{}, "B")
+				events := runUntilSongInBubble(t, src, &switchReader{}, "B")
 				if _, n := src.errStats(); n != settle.calls {
 					t.Fatalf("settling phase was not exercised: %d error calls", n)
 				}
@@ -329,7 +413,9 @@ func TestNoSongAndSettlingUseSeparateBudgets(t *testing.T) {
 // 600-750 ms of no song in all, under the 1 s tolerance, while the wall time
 // since the first no-song answer is past 1 s as soon as no song is reported
 // again (the #182 review's counterexample, scaled down). The no-song clock is
-// paused through the settling window, so A is not cleared.
+// paused through the settling window, so A is not cleared. Runs in a
+// testing/synctest virtual-clock bubble so host scheduling jitter cannot blow
+// the tight budgets.
 // 变异自证：撤回暂停（删去成功快照处对 noSongAt 的顺延），两个子用例都变红（实测）。
 func TestNoSongClockPausedWhileSettling(t *testing.T) {
 	defer func(a, b time.Duration) { transientTolerance, noSongTolerance = a, b }(transientTolerance, noSongTolerance)
@@ -344,7 +430,7 @@ func TestNoSongClockPausedWhileSettling(t *testing.T) {
 				{calls: 1, snap: k.snap},             // about 200-250 ms
 				{calls: 1 << 30, snap: songSnap("MUSIC_2", "B")},
 			}}
-			events := runUntilSong(t, src, &switchReader{}, "B")
+			events := runUntilSongInBubble(t, src, &switchReader{}, "B")
 			if _, n := src.errStats(); n != 14 {
 				t.Fatalf("settling phase was not exercised: %d error calls", n)
 			}

@@ -1,12 +1,12 @@
 package qqmusic
 
-// 本文件读 QQ 内存里当前歌曲的记录（#218，设计 §6.4 第 4 步）。QQ 为每首歌在私有可写内存里留一条 UTF-8 记录，专辑、歌手、
-// 歌名、网址、参数直接相接（设计 §2.2）；读取者以 Struct1 的专辑、歌手、歌名拼出前缀，扫出记录、截取网址，据此认出 QQ 查关联
-// 所用的那一条（assocreader.go 的 readRecord）。
+// 本文件读 QQ 内存里当前歌曲所用的记录（#218 设计 §6.4 第 4 步，#238 设计 §4.1）：在收录了一跳指针链的版本上优先按链取
+// 当前所用记录的 UTF-16 网址；在启用了前缀扫描的版本上，以 Struct1 的专辑、歌手、歌名拼出前缀扫私有可写内存里的 UTF-8 记录
+// 并截取网址（#238 起作为读链未通过时的退路），据此认出 QQ 查关联所用的那一条（assocreader.go 的 readRecord）。
 //
 // 读 QQ 的内存只经会话开始时复制的只读句柄（PROCESS_QUERY_INFORMATION | PROCESS_VM_READ），本文件只调用 VirtualQueryEx、
-// ReadProcessMemory、DuplicateHandle、CloseHandle（songrecordreadonly_test.go 守）。不用 QQMusicMem 的句柄与方法：mem.go
-// 仍保留历史写/注入方法，且其句柄由轮询线程的 CheckValid/Close 关闭并清零，跨 goroutine 共用仍是数据竞争与 use-after-close。
+// ReadProcessMemory、DuplicateHandle、CloseHandle（songrecordreadonly_test.go 守）。不用 QQMusicMem 的句柄与读/写方法：
+// mem.go 仍保留历史写/注入方法，且其句柄由轮询线程的 CheckValid/Close 关闭并清零，跨 goroutine 共用仍是数据竞争与 use-after-close。
 
 import (
 	"bytes"
@@ -61,11 +61,12 @@ func procMemSource(h windows.Handle) memSource {
 	}
 }
 
-// recordSource 是读取者读当前歌曲记录所需的一切：经只读句柄的内存读取、Struct1 的绝对地址与本版本的偏移表。close 关闭
-// 句柄，恰调一次：读取者退出时，或读取者没有起来时由 startAssocReader 调用（release）。
+// recordSource 是读取者读当前歌曲记录所需的一切：经只读句柄的内存读取、Struct1 的绝对地址、当前歌曲网址一跳指针链根的绝对
+// 地址（0 为不读链）与本版本的偏移表。close 关闭句柄，恰调一次：读取者退出时，或读取者没有起来时由 startAssocReader 调用（release）。
 type recordSource struct {
 	mem     memSource
 	struct1 uintptr
+	chain   uintptr
 	offs    dllOffsets
 	close   func()
 }
@@ -77,12 +78,13 @@ func (s *recordSource) release() {
 	}
 }
 
-// newRecordSource 由会话的进程句柄复制一个只读句柄，建立读记录的来源（设计 §6.4 第 4 步「谁来读」）。须在会话自己的
-// goroutine 里、启动读取者之前调用：此时 hProcess 只由本 goroutine 读写。本版本不读记录（songRecordEnabled 为假）时不复制；
-// 不读或复制失败时返回 nil，打一条 Detail（每会话一次）。复制而不按进程号另开：复制出的句柄指向同一个进程对象，QQ 退出后
-// 进程号被复用也读不到别的进程。
+// newRecordSource 由会话的进程句柄复制一个只读句柄，建立读记录的来源（#218 设计 §6.4 第 4 步「谁来读」，#238 设计 §4.1）。
+// 须在会话自己的 goroutine 里、启动读取者之前调用：此时 hProcess 只由本 goroutine 读写。本版本既不启用扫描（songRecordEnabled
+// 为假）也不读链（songURLChainAddr 为 0）时不复制；不读或复制失败时返回 nil，打一条 Detail（每会话一次）。只读链不扫描的版本
+// 在复制成功后打一条只读链 Detail。复制而不按进程号另开：复制出的句柄指向同一个进程对象，QQ 退出后进程号被复用也读不到别的进程。
 func newRecordSource(m *QQMusicMem) *recordSource {
-	if !m.songRecordEnabled() {
+	chain := m.songURLChainAddr()
+	if !m.songRecordEnabled() && chain == 0 {
 		log.Detail("QQ Music %s: the current song record format is not verified; lyric associations of online songs are not followed this session", m.Version())
 		return nil
 	}
@@ -93,10 +95,125 @@ func newRecordSource(m *QQMusicMem) *recordSource {
 		log.Detail("Cannot duplicate a read-only handle to QQ Music; lyric associations of online songs are not followed this session: %v", err)
 		return nil
 	}
+	if !m.offsets.SongRecord {
+		log.Detail("QQ Music %s: following lyric associations of online songs via the song URL pointer chain only (memory scan not enabled for this version)", m.Version())
+	}
 	return &recordSource{
-		mem: procMemSource(h), struct1: m.qqmusicDllBase + m.offsets.Struct1, offs: m.offsets,
+		mem: procMemSource(h), struct1: m.qqmusicDllBase + m.offsets.Struct1, chain: chain, offs: m.offsets,
 		close: func() { windows.CloseHandle(h) },
 	}
+}
+
+// chainStatus 是一次读链及其归属核对的结果（#238 设计 §4.2～§4.4）。
+type chainStatus uint8
+
+const (
+	chainNone      chainStatus = iota // 未读链（本会话不读链，或本代次尚未读链）
+	chainReadOK                       // readURLChain 读出合格的在线歌曲网址（待归属核对）
+	chainFound                        // 读链且归属核对通过（由读取者核对后记入）
+	chainPtrErr                       // 读链根 4 字节指针失败或不足 4 字节
+	chainPtrZero                      // 链根 32 位指针为 0
+	chainStrErr                       // 读网址串失败、跨页段读不满、地址越过 32 位上限或上限内无 NUL
+	chainMalformed                    // 读出的串不合 ClassifySongURL 的在线歌曲网址格式
+	chainMismatch                     // 归属核对：与当前歌曲对应编号不等
+	chainPending                      // 归属核对：对应编号尚未就绪
+)
+
+// reportCode 返回上报字段 chain 的稳定取值（#238 设计 §4.4）。
+func (s chainStatus) reportCode() string {
+	switch s {
+	case chainNone:
+		return "none"
+	case chainReadOK:
+		return "ok"
+	case chainFound:
+		return "found"
+	case chainPtrErr:
+		return "ptr_read_err"
+	case chainPtrZero:
+		return "null_ptr"
+	case chainStrErr:
+		return "str_read_err"
+	case chainMalformed:
+		return "malformed"
+	case chainMismatch:
+		return "mismatch"
+	case chainPending:
+		return "pending"
+	default:
+		return "unknown"
+	}
+}
+
+// reason 返回读链未通过原因的英文原文，供读取者在打 Detail 时经 i18n.T 翻译注入（#238 设计 §4.4）。
+func (s chainStatus) reason() string {
+	switch s {
+	case chainPtrErr:
+		return "pointer read failed"
+	case chainPtrZero:
+		return "null pointer"
+	case chainStrErr:
+		return "URL string read failed"
+	case chainMalformed:
+		return "malformed song URL"
+	case chainMismatch:
+		return "song ID mismatch"
+	case chainPending:
+		return "pending song ID completion"
+	default:
+		return ""
+	}
+}
+
+// readURLChain 经只读 memSource 读一跳指针链指向的当前歌曲 UTF-16 网址（#238 设计 §4.2）：
+//  1. 每次从 chainAddr 重读 4 字节小端 32 位指针（不缓存终点地址）；读失败或不足 4 字节返 chainPtrErr，指针为 0 返 chainPtrZero。
+//  2. 自指针处按 wideReadPage（4096 字节）分段读满每段，至多读 assoc.ChainURLMax（128）个 UTF-16 码元，其内须有双字节对齐 NUL
+//     （#271：页末遇 NUL 即停，不跨进下一页；奇数地址跨页按完整双字节码元判 NUL）；任一段读不满、地址越过 32 位上限或上限内无 NUL 返 chainStrErr。
+//  3. 解码到第一个 NUL 后交 assoc.ClassifySongURL，归为 KindMid 或 KindID 返 (u, chainReadOK)，否则（含不成对代理项解码出的 U+FFFD）返 chainMalformed。
+func readURLChain(src memSource, chainAddr uintptr) (string, chainStatus) {
+	if src.read == nil || chainAddr == 0 {
+		return "", chainPtrErr
+	}
+	var p [4]byte
+	if n, err := src.read(chainAddr, p[:]); err != nil || n != len(p) {
+		return "", chainPtrErr
+	}
+	ptr := binary.LittleEndian.Uint32(p[:])
+	if ptr == 0 {
+		return "", chainPtrZero
+	}
+	const limit = 2 * assoc.ChainURLMax
+	var buf [limit]byte
+	have, checked, end := 0, 0, -1
+	for end < 0 && have < limit {
+		addr := uint64(ptr) + uint64(have)
+		if addr > 0xFFFFFFFF {
+			return "", chainStrErr
+		}
+		cur := uintptr(addr)
+		rem := wideReadPage - int(cur&(wideReadPage-1))
+		step := min(rem, limit-have)
+		got, err := src.read(cur, buf[have:have+step])
+		if err != nil || got != step {
+			return "", chainStrErr
+		}
+		have += got
+		for ; checked+1 < have; checked += 2 {
+			if buf[checked] == 0 && buf[checked+1] == 0 {
+				end = checked
+				break
+			}
+		}
+	}
+	if end < 0 {
+		return "", chainStrErr
+	}
+	u, _ := utf16UntilNUL(buf[:end+2])
+	kind, _, _ := assoc.ClassifySongURL(u)
+	if kind != assoc.KindMid && kind != assoc.KindID {
+		return "", chainMalformed
+	}
+	return u, chainReadOK
 }
 
 // readSongPrefix 读 Struct1 里专辑、歌手、歌名三个字段（AlbumOff、SingerOff、NameOff 处），按 offs.UseWideStrings 分两支，

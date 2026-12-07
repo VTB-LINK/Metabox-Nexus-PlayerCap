@@ -190,11 +190,13 @@ func le(vs ...uint32) []byte {
 	return b
 }
 
-// 宽字符串布局与结构 2：各处指针所指都读满才算读满；指针为 0 的不读；任一处读不满报出是哪一处。SSO 布局：堆串按
-// ssoFromBuf 的条件读 length 字节，内联串不读堆。
+// 宽字符串布局与结构 2：各处指针所指按 ReadWideString 的读法（按页分段读到结束符）都读满才算读满；指针为 0 的不读；
+// 任一处读不满报出是哪一处。SSO 布局：堆串按 ssoFromBuf 的条件读 length 字节，内联串不读堆。
 //
 // 变异自证（2026-12-01）：check 里 wide 不看所指读取的结果时「歌手所指读不满」「结构 2 歌名所指读不满」两例变红；
 // SSO 分支不读堆串时「堆串读不满」一例变红；还原后转绿。
+// 变异自证（2026-12-03）：wide 改回一次读 512 字节（c.read(uintptr(p), 512)）时「歌手在可读块末尾结束」一例变红；
+// 还原后转绿。
 func TestQQCheck(t *testing.T) {
 	const dll = 0x10000000
 	wideLay := qqLayout{Struct1: 0x100, Struct2Ptr: 0x200, NameOff: 0x0, SingerOff: 0x4, SongIDOff: 0x8, Wide: true}
@@ -216,9 +218,16 @@ func TestQQCheck(t *testing.T) {
 		}
 	}
 	run("都读满", wideLay, wideMem(), "")
+	// 歌手所指放在可读块末尾，块止于页界（0x20002000）：结束符在块内即读满，不要求其后还有 512 字节（#271）。
 	m := wideMem()
+	m[dll+0x100] = le(0x20000000, 0x20001FF6, 7)
+	m[0x20001FF6] = []byte{'A', 0, 'K', 0, 'M', 0, 'U', 0, 0, 0}
+	run("歌手在可读块末尾结束", wideLay, m, "")
+	m[0x20001FF6] = []byte{'A', 0, 'K', 0, 'M', 0, 'U', 0, 'X', 0}
+	run("歌手所指读不满（可读块内无结束符）", wideLay, m, "歌手 0x20001ff6 读到结束符之前未读满")
+	m = wideMem()
 	m[0x20001000] = make([]byte, 300)
-	run("歌手所指读不满", wideLay, m, "歌手 0x20001000 读 512 字节未读满")
+	run("歌手所指读不满（一页内读不满）", wideLay, m, "歌手 0x20001000 读到结束符之前未读满")
 	m = wideMem()
 	m[0x30000000] = append(make([]byte, 0x64), le(0x40000000, 0)...)
 	run("结构 2 歌名所指读不满", wideLay, m, "结构 2 歌名 0x40000000")

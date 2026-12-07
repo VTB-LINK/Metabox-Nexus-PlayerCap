@@ -1,8 +1,8 @@
 package qqmusic
 
-// 本文件守 runSession 接入歌词关联（#218，设计 §6.8）的接线形状。runSession 要真进程、没有离线夹具（sessionreplay_test.go
-// 头注），歌词状态机的逻辑由 lyricstate*_test.go 覆盖，取结果的 takeResult 由 assoctakeresult_test.go 覆盖；这里以源码扫描
-// 查接线，只查形状，不替代读代码。末尾的用例以改写过的源码自证扫描拦得住各处变异。
+// 本文件守 runSession 接入歌词关联（#218，设计 §6.8）的接线形状。会话级行为由 sessionreplay_test.go 的夹具在真 runSession 上
+// 跑（#220 起），歌词状态机的逻辑由 lyricstate*_test.go 覆盖，取结果的 takeResult 由 assoctakeresult_test.go 覆盖；这里以源码
+// 扫描查接线，只查形状，不替代读代码。末尾的用例以改写过的源码自证扫描拦得住各处变异。
 
 import (
 	"fmt"
@@ -16,7 +16,7 @@ import (
 
 // recordReaders 是直接读 QQ 内存里当前歌曲记录的函数（songrecord.go 与读取者，设计 §6.4 第 4 步）：只在读取者 goroutine 里
 // 调用，runSession 全函数都不得直接调用（会话只经 newRecordSource 复制只读句柄交给读取者）。
-var recordReaders = []string{"scanRecord", "readSongPrefix", "readNarrowField", "procMemSource", "scanCurrentRecord", "readRecord",
+var recordReaders = []string{"scanRecord", "readSongPrefix", "readNarrowField", "readURLChain", "procMemSource", "scanCurrentRecord", "readRecord",
 	"VirtualQueryEx", "ReadProcessMemory"}
 
 // fillQueries 是读取者补全编号的兜底查询（设计 §6.4 第 2 步「兜底」）：只在读取者 goroutine 里调用，runSession 全函数都不得直接
@@ -25,8 +25,8 @@ var fillQueries = []string{"fetchSongMidByID", "fetchSongIDByMid"}
 
 // assocForbidden 是轮询线程上取结果、换词的路径里不得调用的函数：联网、读文件、扫内存、读当前歌曲记录、编号兜底查询与 Restart
 // Manager 查询（设计 §6.10）。
-var assocForbidden = append(append([]string{"fetchLRC", "fetchCoverURL", "runBackfillCover", "startCover", "readShared", "FindSongMid", "FindCookie",
-	"ReadAllMetadata", "Holders", "FetchCoverBase64"}, recordReaders...), fillQueries...)
+var assocForbidden = append(append([]string{"fetchLRC", "fetchCoverURL", "fetchLRCFn", "fetchCoverURLFn", "runBackfillCover", "startCover", "readShared",
+	"FindSongMid", "FindCookie", "ReadAllMetadata", "Holders", "FetchCoverBase64"}, recordReaders...), fillQueries...)
 
 // assocWiringProblems 检查 src（qqmusic.go 的源码）里歌词关联的接线，返回发现的问题：
 //   - 会话开始以可取消的 context 启动读取者，defer cancel() 紧跟在建 context 之后、启动之前，所有退出路径都取消；
@@ -38,26 +38,29 @@ var assocForbidden = append(append([]string{"fetchLRC", "fetchCoverURL", "runBac
 //     renamed := loadOpen.claim(loadUsable, mem.Offsets().PlayState, pollInterval)、logRenameEvidence(prevLocal, renamed)、
 //     assocKey = songKey{…}（gen 加一，excludeLocal 只经 excludeFor(prevLocal, renamed) 交出）、
 //     lyricSt.reset(assocKey.gen, reader.LocalCheckPossible(), sampleTime.Add(localDecideWindow))，
-//     loadOpen.claim、lyricSt.localPath 与 lyricSt.reset 在 runSession 里各恰一处；Submit 在 fetchLRC 之前；fetchLRC、
-//     fetchCoverURL 之后在 err == nil 时 setOnlineRaw、refresh、takeResult 及 else if lyricSt.expireWait(time.Now(), …) 各一次；
-//     编号缺位的一支以 refresh 登记「无」已给出；零行分支须同时满足 !lyricsUndecided(currentLyrics, lyricsPending, lyricSt.source(),
-//     lyricSt.undecided()) 才走 emitNoLyrics（#248）；发歌词之前置 isPaused = false 与 lastLineIdx = -1（换歌时不在暂停中，不必再冻结）；
+//     loadOpen.claim、lyricSt.localPath 与 lyricSt.reset 在 runSession 里各恰一处；次序为 取上一首的本地路径 → reset → Submit →
+//     发起认领尝试（jobs.start）；分支内不取词、不取封面、不存在线原始行、不取读取者结果（#220 设计 §6.4）；lyricSt.setTitle 全函数
+//     恰一处，是换歌分支的直属语句，在 reset 之后、编号分流之前；lyricSt.refresh 在换歌分支里恰一处、在编号缺位（不发起认领尝试）
+//     的一支，登记「无」已给出；只发一条空的 all_lyrics、不调 emitNoLyrics；发歌词之前置 isPaused = false 与 lastLineIdx = -1
+//     （换歌时不在暂停中，不必再冻结）；runSession 里不再有 pendingCover；
 //   - 改名证据的窗口与载入段的记录（#218 第 5 版，设计 §6.8「改名证据」）：loadOpen 只由 runSession 函数体直属的
 //     loadOpen := newLoadEdge(pollInterval) 建出一次，在 pollInterval := EffectivePollInterval(p.pollMs) 之后、轮询循环之前，
 //     别处不给它赋值，没有 loadEdge{…} 复合字面量与类型为 loadEdge 的 var；轮询循环体里紧跟 meta, err := mem.ReadAllMetadata()
 //     的 if err != nil 依次为 loadOpen.missed()、if lastName != "" && lyricSt.undecided() { drainAssoc(time.Now()) } 与 continue
-//     三句（#248：读失败跳过尾部时仍解除未决态），loadOpen.missed 全函数恰一处；三处 loadOpen.step 都传 sampleTime；
+//     三句（#248：读失败跳过尾部时仍解除未决态），loadOpen.missed 全函数恰一处；loadOpen.step 恰一处（拍首），传 sampleTime；
 //   - 补取块：编号由缺到有时保持 gen 与 reopen 不变、不调用 lyricSt.reset，原地更新 assocKey.songID, assocKey.songMid = sid, smid、
-//     清零 assocKey.detail = songDetail{} 并在 fetchLRC 之前 reader.Submit(assocKey)（#248）；取词成功后 setOnlineRaw、refresh、
-//     takeResult 及 else if lyricSt.expireWait(time.Now(), …)，无条件经 showLyrics 发出，显示的那份不变时以 currentLyrics
-//     重发；lyricsPending 的赋值与 main 的补取块相同（#227：case backfillGiveUp 与取词成功处各一个 false）；放弃时的超时日志在来源为
-//     本地文件时走 log.Detail；
-//   - 详情结果的交接（设计 §6.4 第 2 步「交接」）：fetchCoverURL 恰两处、位置同前（换歌分支在 fetchLRC 之后，补取块在取词成功
-//     经 showLyrics 发出之后），各紧跟 if k, ok := applyDetail(assocKey, 所查编号, 详情结果); ok { assocKey = k;
-//     reader.Submit(assocKey) }，所查编号分别为 meta.SongID, meta.SongMid 与 sid, smid；补取块的那一处之后紧跟以
-//     exhaustDetail(assocKey) 为条件的同形 if（所查编号衔接不上时不滞留尚无）；补取的 case backfillGiveUp 与 case backfillHold
-//     各有同样的 if；补取块编号由缺到有时 assocKey.detail 清为尚无；reader.Submit 恰 8 处（换歌分支、补取块编号由缺到有、
-//     reopenSong，加这五处）；runSession 全函数不调用 fillQueries；
+//     清零 assocKey.detail = songDetail{} 并在发起补取尝试（jobs.start）之前 reader.Submit(assocKey)（#248）；放弃时的超时日志在
+//     来源为本地文件时走 log.Detail；
+//   - 取词结果落地（landFetch，#220 设计 §6.5）：取词成功一支依次 setOnlineTitle → setOnlineRaw → refresh → takeResult 及
+//     else if lyricSt.expireWait(time.Now(), …)，显示的那份不变时 if !changed { shown = currentLyrics }，以
+//     shouldShowLanded(changed, len(currentLyrics) == 0, durChanged) 为条件经 showLyrics 按锚点发出；lyricsPending 的赋值为
+//     换歌分支直属的置真一处，case backfillGiveUp 与 landFetch 取词成功一支各置假一处；
+//   - 详情结果的交接（设计 §6.4 第 2 步「交接」）：runSession 里不调用 fetchLRC、fetchCoverURL；详情结果只在 landFetch 的封面
+//     结果一支交接，依次 if k, ok := applyDetail(assocKey, o.sid, o.smid, m.det); ok { assocKey = k; reader.Submit(assocKey) }、
+//     if o.fill { 以 exhaustDetail(assocKey) 为条件的同形 if }（补取尝试所查编号衔接不上时不滞留尚无）、
+//     noteDetail(o.sid, o.smid, m.det)；补取的 case backfillGiveUp 与 case backfillHold 各有 exhaustDetail 的同形 if；补取块
+//     编号由缺到有时 assocKey.detail 清为尚无；reader.Submit 恰 7 处（换歌分支、补取块编号由缺到有、reopenSong，加详情结果的
+//     四处写入）；runSession 全函数不调用 fillQueries；
 //   - drainAssoc 与每拍：showLyrics 之后、轮询循环之前定义 drainAssoc := func(now time.Time)，内部经 takeResult 取一条，!changed 时
 //     经 lyricSt.expireWait(now, assocKey.hasIDs(), offsetSec) 检查首轮本地认定是否满 localDecideWindow（#248），共享该闭包唯一一处
 //     showLyrics 以锚点发出；每拍在暂停检测（if v.pause，#172）之后、行匹配之前，已认领时调用 drainAssoc(time.Now())；
@@ -65,21 +68,22 @@ var assocForbidden = append(append([]string{"fetchLRC", "fetchCoverURL", "runBac
 //     空即返回；再 lastLineIdx = -1，位置取 LivePosition(…, !isPaused, …)，行为空且有结论走 emitNoLyrics，否则 all_lyrics；
 //     之后已判暂停时在同一位置 pos 补发 playback_pause，入队与否记进 repausePending；
 //   - 补发暂停：emitFrozenPause 用 TryEmit；入队失败时暂停检测之后每拍按 repausePos 再试；每处 isPaused = false 之后紧跟
-//     repausePending = false；repausePending、repausePos 另只在暂停中跳转的补发处赋值（#222）；
-//   - 发 all_lyrics 的只有换歌分支（三处）与 showLyrics（两处），showLyrics 只在补取块与 drainAssoc 各调一次；
+//     repausePending = false；repausePending、repausePos 另只在暂停中跳转的补发处（#222）与时长补发 resendDuration（#277）里赋值；
+//   - 发 all_lyrics 的只有换歌分支（一处）、showLyrics（两处）与时长补发 resendDuration（两处，#277），showLyrics 只在 landFetch
+//     与 drainAssoc 各调一次；takeResult 只在 landFetch 与 drainAssoc 里各调一次；
 //   - takeResult、showLyrics、drainAssoc 与每拍的那一块不调用 assocForbidden 里的函数，runSession 全函数不调用 recordReaders 里的函数；
 //   - 同一首重开（设计 §6.8「重开」、#245 增补设计 §3.3）：reopenG 在 runSession 顶层、reopenSong 之前以 var reopenG reopenGuard
 //     声明一次且循环体内不遮蔽；reopen 加一只在 reopenSong(byLoading bool, progressMs uint32) 闭包里，闭包依次
 //     reopenG.noteReopen(progressMs)、assocKey.reopen++、lyricSt.reopened(assocKey.reopen)、reader.Submit(assocKey)，不 reset、
-//     不碰 assocKey.gen；reopenSong 恰六处调用（拍首 R1、拍首 pendingFallback 兑现、换歌重读 R1、补取重读 R1、变化分支 R2、暂停
-//     恢复 R3），每拍由循环体顶层的 reopenedThisTick := false 保证至多写入一次（恰 7 处赋值）；loadUsable 恰赋值一次；三处 R1 均以
+//     不碰 assocKey.gen；reopenSong 恰四处调用（拍首 R1、拍首 pendingFallback 兑现、变化分支 R2、暂停恢复 R3），每拍由循环体顶层的
+//     reopenedThisTick := false 保证至多写入一次（恰 5 处赋值）；loadUsable 恰赋值一次；R1 以
 //     reopenG.shouldReopenByLoading(loadUsable, edge, meta.Name, lastName, assocKey.hasIDs()) && !reopenedThisTick 判定（先调
 //     shouldReopenByLoading 防止短路漏掉边沿观测），以 sampleTime 调 loadOpen.step；拍首紧跟 else if !reopenedThisTick &&
 //     reopenG.shouldReopenByFallback(false, meta.Name, lastName, assocKey.hasIDs()) 兑现占位串挂起兜底；R2 在变化分支
 //     if seekDetected 里，移除 !loadUsable 封锁，经 reopenG.shouldReopenByFallback(released && meta.ProgressMs < lastMemProgress,
 //     meta.Name, lastName, assocKey.hasIDs()) && !reopenedThisTick 判定；R3 在 if v.resume 里，经
 //     reopenG.shouldReopenByFallback(anchorProgressMs < switchStartBandMs, meta.Name, lastName, assocKey.hasIDs()) &&
-//     !reopenedThisTick 判定；换歌分支在重读之前恰调一次 reopenG.reset()；reopenG.onPause() 全函数恰一处且在 if v.pause 体里
+//     !reopenedThisTick 判定；reopenG.reset() 全函数恰一处、在换歌分支里；reopenG.onPause() 全函数恰一处且在 if v.pause 体里
 //     （不在 v.pausedSeek 或 hold.step）；reopenG.stepProgress(meta.ProgressMs, held, loadOpen.loading) 全函数恰一处且在循环体顶层、
 //     暂停与恢复判定块之后；loadEdge.step 与 judgeTick 都经 classify 分类；换歌分支新建的 songKey 不带 reopen。
 func assocWiringProblems(src string) []string {
@@ -88,7 +92,7 @@ func assocWiringProblems(src string) []string {
 	if err != nil {
 		return []string{"解析失败: " + err.Error()}
 	}
-	var run, take, frozen, sleepFn, loadStep, judgeFn, coverTakeFn *ast.FuncDecl
+	var run, take, frozen, sleepFn, loadStep, judgeFn *ast.FuncDecl
 	hasDeadByLoading := false
 	for _, d := range f.Decls {
 		if fd, ok := d.(*ast.FuncDecl); ok {
@@ -101,8 +105,6 @@ func assocWiringProblems(src string) []string {
 				sleepFn = fd
 			case fd.Recv != nil && fd.Name.Name == "step" && types.ExprString(fd.Recv.List[0].Type) == "*loadEdge":
 				loadStep = fd
-			case fd.Recv != nil && fd.Name.Name == "take" && types.ExprString(fd.Recv.List[0].Type) == "*backfillCoverGate":
-				coverTakeFn = fd
 			case fd.Recv == nil && fd.Name.Name == "takeResult":
 				take = fd
 			case fd.Recv == nil && fd.Name.Name == "judgeTick":
@@ -212,10 +214,11 @@ func assocWiringProblems(src string) []string {
 		})
 		return out
 	}
-	// lyricEmits 返回 n 里发歌词的调用：emitNoLyrics 与 Emit(player.EventAllLyrics, …)。
+	// lyricEmits 返回 n 里发歌词的调用：emitNoLyrics 与 Emit(player.EventAllLyrics, …)、TryEmit(player.EventAllLyrics, …)（时长补发
+	// 据入队结果清待发，#277）。
 	lyricEmits := func(n ast.Node) []*ast.CallExpr {
 		out := named(n, "emitNoLyrics")
-		for _, c := range named(n, "Emit") {
+		for _, c := range append(named(n, "Emit"), named(n, "TryEmit")...) {
 			if len(c.Args) > 0 && str(c.Args[0]) == "player.EventAllLyrics" {
 				out = append(out, c)
 			}
@@ -229,11 +232,13 @@ func assocWiringProblems(src string) []string {
 			}
 		}
 	}
+	// within 报告 n 是否在 b 的范围里。
+	within := func(n, b ast.Node) bool { return n.Pos() >= b.Pos() && n.End() <= b.End() }
 
 	// ---- 会话开始：启动读取者与取消 ----
 	body := run.Body.List
-	loopIdx, ctxIdx, showIdx, drainFnIdx, coverFnIdx := -1, -1, -1, -1, -1
-	var show, drainFn, backfillCoverFn *ast.FuncLit
+	loopIdx, ctxIdx, showIdx, drainFnIdx := -1, -1, -1, -1
+	var show, drainFn, land *ast.FuncLit
 	for i, s := range body {
 		switch s := s.(type) {
 		case *ast.ForStmt:
@@ -251,14 +256,18 @@ func assocWiringProblems(src string) []string {
 					showIdx, show = i, fl
 				case "drainAssoc":
 					drainFnIdx, drainFn = i, fl
-				case "runBackfillCover":
-					coverFnIdx, backfillCoverFn = i, fl
+				case "landFetch":
+					land = fl
 				}
 			}
 		}
 	}
-	if loopIdx < 0 || show == nil {
-		return append(probs, "没找到 runSession 的轮询循环或 showLyrics —— 门禁失效")
+	if loopIdx < 0 || show == nil || land == nil || drainFn == nil {
+		return append(probs, "没找到 runSession 的轮询循环、showLyrics、drainAssoc 或 landFetch —— 门禁失效")
+	}
+	landCover, landOK := landBranches(land)
+	if landCover == nil || landOK == nil {
+		return append(probs, "没找到 landFetch 的封面结果一支（if m.cover { … }）或取词成功一支（if m.err != nil { return } 之后） —— 门禁失效")
 	}
 	loop := body[loopIdx].(*ast.ForStmt)
 	// ---- sleepOrStop 与轮询顶部休眠（#248）----
@@ -355,8 +364,8 @@ func assocWiringProblems(src string) []string {
 		return true
 	})
 	takes := named(run, "takeResult")
-	if len(takes) != 3 || len(named(run, "Results")) != 3 {
-		bad("结果通道应只经 takeResult 取，换歌分支、补取块、每拍各一次；实得 takeResult %d 处、Results %d 处",
+	if len(takes) != 2 || len(named(run, "Results")) != 2 || len(named(land, "takeResult")) != 1 || len(named(drainFn, "takeResult")) != 1 {
+		bad("结果通道应只经 takeResult 取，取词结果落地（landFetch）与每拍（drainAssoc）各一次；实得 takeResult %d 处、Results %d 处",
 			len(takes), len(named(run, "Results")))
 	}
 	for _, c := range takes {
@@ -431,66 +440,55 @@ func assocWiringProblems(src string) []string {
 	if sw == nil || fill == nil || tick == nil || pauseIdx < 0 || progIdx < 0 {
 		return append(probs, "没找到换歌分支、补取块、每拍取结果的那一块、暂停检测或 progressSec —— 门禁失效")
 	}
-	for _, name := range []string{"lyricSt.reset", "lyricSt.setOnlineRaw", "takeResult", "fetchLRC", "fetchCoverURL"} {
+	for _, name := range []string{"lyricSt.reset", "jobs.start"} {
 		if n := len(named(sw, name)); n != 1 {
 			bad("换歌分支里 %s 应恰调一次，实得 %d", name, n)
 		}
 	}
-	if n := len(named(sw, "reader.Submit")); n != 2 {
-		bad("换歌分支里 reader.Submit 应恰两处（取词之前写入当前歌曲、取封面之后写入详情结果），实得 %d", n)
+	// 取词与取封面在尝试的 goroutine 里，在线原始行与读取者结果在落地点应用（#220 设计 §6.4）。
+	for _, name := range []string{"fetchLRC", "fetchCoverURL", "fetchLRCFn", "fetchCoverURLFn", "lyricSt.setOnlineRaw", "takeResult", "lyricSt.expireWait"} {
+		if n := len(named(sw, name)); n != 0 {
+			bad("换歌分支里不应调用 %s（取词、取封面与结果的应用都不在认领拍，#220 设计 §6.4），实得 %d 处", name, n)
+		}
 	}
-	if !ordered(sw, "lyricSt.localPath", "lyricSt.reset", "reader.Submit", "fetchLRC", "fetchCoverURL", "lyricSt.setOnlineRaw", "takeResult") {
-		bad("换歌分支的次序应为 取上一首的本地路径 → reset → Submit → fetchLRC → fetchCoverURL → setOnlineRaw → takeResult")
+	if n := len(named(sw, "reader.Submit")); n != 1 {
+		bad("换歌分支里 reader.Submit 应恰一处（写入当前歌曲；详情结果随封面结果落地写入），实得 %d", n)
 	}
-	refreshAfterRaw := false
-	for _, c := range named(sw, "lyricSt.refresh") {
-		refreshAfterRaw = refreshAfterRaw || c.Pos() > first(sw, "lyricSt.setOnlineRaw") && c.Pos() < first(sw, "takeResult")
+	if !ordered(sw, "lyricSt.localPath", "lyricSt.reset", "reader.Submit", "jobs.start") {
+		bad("换歌分支的次序应为 取上一首的本地路径 → reset → Submit → 发起认领尝试（jobs.start）")
 	}
-	if !refreshAfterRaw {
-		bad("换歌分支里 setOnlineRaw 与 takeResult 之间应有一次 refresh")
+	// 编号分流：换歌分支直属的、含 jobs.start 的 if。refresh 只在不发起认领尝试（编号缺位）的一支：编号就绪时调它会在在线原始行
+	// 还空时按「在线 0 行」折算，读取者可能认出本地条目时即进 #248 的未决态（#220 设计 §6.4 第 4 步）。
+	var split *ast.IfStmt
+	for _, s := range sw.Body.List {
+		if ifs, ok := s.(*ast.IfStmt); ok && len(named(ifs, "jobs.start")) > 0 {
+			split = ifs
+		}
 	}
-	noIDs := false // 编号缺位那一支的直属语句里有 err = errSongMidUnavailable、lyricSt.setTitle 与 lyricSt.refresh(…)
-	noIDsTitleBeforeRefresh := false
-	ast.Inspect(sw, func(x ast.Node) bool {
-		if s, ok := x.(*ast.IfStmt); ok {
-			var stmts []string
-			titlePos, refreshPos := token.NoPos, token.NoPos
-			for _, st := range s.Body.List {
-				switch st := st.(type) {
-				case *ast.AssignStmt:
-					stmts = append(stmts, str(st.Lhs[0])+" = "+str(st.Rhs[0]))
-				case *ast.ExprStmt:
-					expr := str(st.X)
-					stmts = append(stmts, expr)
-					switch expr {
-					case `lyricSt.setTitle(meta.Name + " - " + meta.Singer)`:
-						titlePos = st.Pos()
-					case "lyricSt.refresh(assocKey.hasIDs(), offsetSec)":
-						refreshPos = st.Pos()
-					}
+	noIDs := false
+	if split != nil && len(named(sw, "lyricSt.refresh")) == 1 {
+		ast.Inspect(split, func(x ast.Node) bool {
+			if b, ok := x.(*ast.BlockStmt); ok && len(named(b, "jobs.start")) == 0 {
+				for _, st := range b.List {
+					noIDs = noIDs || stmt(st) == "lyricSt.refresh(assocKey.hasIDs(), offsetSec)"
 				}
 			}
-			joined := strings.Join(stmts, "\n")
-			if strings.Contains(joined, "err = errSongMidUnavailable") &&
-				strings.Contains(joined, "lyricSt.refresh(assocKey.hasIDs(), offsetSec)") {
-				noIDs = true
-				noIDsTitleBeforeRefresh = titlePos != token.NoPos && titlePos < refreshPos
-			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 	if !noIDs {
-		bad("换歌分支编号缺位的一支应 lyricSt.refresh(assocKey.hasIDs(), offsetSec)，登记「无」已给出，免得读取者随后的「无」多发 index:-1")
-	} else if !noIDsTitleBeforeRefresh {
-		bad("换歌分支编号缺位的一支应在 lyricSt.refresh 之前先 lyricSt.setTitle(meta.Name + \" - \" + meta.Singer)（#231 B4）")
+		bad("换歌分支里 lyricSt.refresh(assocKey.hasIDs(), offsetSec) 应恰一处、在编号分流里不发起认领尝试（编号缺位）的一支，登记「无」已给出，" +
+			"免得读取者随后的「无」多发 index:-1；编号就绪时不调（#220 设计 §6.4 第 4 步）")
 	}
 	setTitlesAll, setTitlesSw := named(run, "lyricSt.setTitle"), named(sw, "lyricSt.setTitle")
-	if len(setTitlesAll) != 2 || len(setTitlesSw) != 2 {
-		bad("runSession 里 lyricSt.setTitle 应恰两处且均在换歌分支（无编号与有编号两条路径，补取块沿用认领标题），实得全函数 %d 处、换歌分支 %d 处",
-			len(setTitlesAll), len(setTitlesSw))
-	} else if setTitlesSw[1].Pos() <= first(sw, "rereadSameSong") || setTitlesSw[1].Pos() >= first(sw, "lyricSt.setOnlineRaw") ||
-		len(setTitlesSw[1].Args) != 1 || str(setTitlesSw[1].Args[0]) != `meta.Name + " - " + meta.Singer` {
-		bad("换歌分支有编号路径应在 rereadSameSong 之后、setOnlineRaw 之前调用 lyricSt.setTitle(meta.Name + \" - \" + meta.Singer)（#231 B4）")
+	titleDirect := false
+	for _, s := range sw.Body.List {
+		titleDirect = titleDirect || stmt(s) == `lyricSt.setTitle(meta.Name + " - " + meta.Singer)`
+	}
+	if len(setTitlesAll) != 1 || len(setTitlesSw) != 1 || !titleDirect || split == nil ||
+		setTitlesSw[0].Pos() < first(sw, "lyricSt.reset") || setTitlesSw[0].Pos() > split.Pos() {
+		bad("runSession 里 lyricSt.setTitle 应恰一处：换歌分支的直属语句 lyricSt.setTitle(meta.Name + \" - \" + meta.Singer)，在 reset 之后、"+
+			"编号分流之前（#231 B4，补取与落地沿用认领标题），实得全函数 %d 处、换歌分支 %d 处", len(setTitlesAll), len(setTitlesSw))
 	}
 	keyOK := false
 	for _, a := range assigns(sw, "assocKey", "") {
@@ -537,44 +535,22 @@ func assocWiringProblems(src string) []string {
 			"都在换歌分支（实得 claim %d 处、localPath %d 处、reset %d 处）",
 			claimStmt, resetStmt, len(named(run, "loadOpen.claim")), len(named(run, "lyricSt.localPath")), len(named(run, "lyricSt.reset")))
 	}
-	if got := ifWithCond(sw, "err == nil"); got == nil || len(named(got, "lyricSt.setOnlineRaw")) != 1 || len(named(got, "takeResult")) != 1 {
-		bad("换歌分支的 setOnlineRaw 与 takeResult 应在 if err == nil 里（取词成功才存在线原始行）")
-	} else {
-		// #248：换歌分支 if err == nil 中 takeResult 之后应紧跟 else if lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec)，
-		// 以墙钟而非 sampleTime 判截止，确保换歌当拍网络耗时已 >= 1s 且重读失败时仍直接解除未决、不多等一拍。
-		swExpireOK := false
-		for _, s := range got.Body.List {
-			ifs, ok := s.(*ast.IfStmt)
-			if !ok || ifs.Init == nil || str(ifs.Cond) != "changed" || len(named(ifs.Init, "takeResult")) != 1 {
-				continue
-			}
-			elif, ok := ifs.Else.(*ast.IfStmt)
-			if !ok || elif.Init == nil || elif.Else != nil || str(elif.Cond) != "changed" ||
-				len(elif.Body.List) != 1 || stmt(elif.Body.List[0]) != "currentLyrics = lines" {
-				continue
-			}
-			ec := named(elif.Init, "lyricSt.expireWait")
-			if len(ec) == 1 && len(ec[0].Args) == 3 &&
-				str(ec[0].Args[0]) == "time.Now()" && str(ec[0].Args[1]) == "assocKey.hasIDs()" && str(ec[0].Args[2]) == "offsetSec" {
-				swExpireOK = true
-			}
+	// 取封面不再阻塞，暂缓封面（#248 的 backfillCoverGate）随之不用（#220 设计 §6.7）。
+	pendingRefs := 0
+	ast.Inspect(run, func(x ast.Node) bool {
+		if id, ok := x.(*ast.Ident); ok && id.Name == "pendingCover" {
+			pendingRefs++
 		}
-		if !swExpireOK || len(named(got, "lyricSt.expireWait")) != 1 {
-			bad("换歌分支 if err == nil 中 takeResult 之后应紧跟 else if lines, changed := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); changed { currentLyrics = lines }（#248）")
-		}
+		return true
+	})
+	if pendingRefs > 0 {
+		bad("runSession 里不应再有 pendingCover（取封面不再阻塞，#220 设计 §6.7），实得 %d 处", pendingRefs)
 	}
-	const claimNoLyricsCond = "len(currentLyrics) == 0 && !lyricsUndecided(currentLyrics, lyricsPending, lyricSt.source(), lyricSt.undecided())"
-	if z := ifWithCond(sw, claimNoLyricsCond); z == nil || len(named(z.Body, "emitNoLyrics")) != 1 {
-		bad("换歌分支零行发 emitNoLyrics 应在 if %s 里（#248：本地首轮未决时不抢发 index:-1）", claimNoLyricsCond)
-	} else if c := named(z.Body, "emitNoLyrics")[0]; len(c.Args) != 5 || str(c.Args[4]) != "lyricSt.hint()" {
-		bad("换歌分支零行发 emitNoLyrics 应传 5 参且第 5 参为 lyricSt.hint()（#231 B4），实得 %s", str(c))
-	}
-	if len(named(sw, "pendingCover.reset")) != 1 || len(named(run, "pendingCover.reset")) != 1 {
-		bad("换歌分支应恰调一次 pendingCover.reset() 清空上一首暂缓的补取封面（#248），实得换歌 %d 处、全函数 %d 处",
-			len(named(sw, "pendingCover.reset")), len(named(run, "pendingCover.reset")))
-	}
-	if emits := lyricEmits(sw); len(emits) != 3 {
-		bad("换歌分支里应有 3 处发歌词（无编号、零行、有歌词），实得 %d", len(emits))
+	// 宣告先行：换歌分支只发一条「没有结论」的空 all_lyrics（不带 index:-1），歌词随取词结果落地经 showLyrics 发出（#220 设计 §6.4 第 6 步）。
+	if emits := lyricEmits(sw); len(emits) != 1 || len(named(sw, "emitNoLyrics")) != 0 || len(emits[0].Args) != 2 ||
+		field(emits[0].Args[1], "Count") != "0" || field(emits[0].Args[1], "Lyrics") != "[]player.LyricLine{}" {
+		bad("换歌分支只应发一条空的 all_lyrics（Count: 0、Lyrics: []player.LyricLine{}），不调 emitNoLyrics（#220 设计 §6.4 第 6 步），实得 %d 处发歌词",
+			len(emits))
 	} else {
 		for _, want := range []string{"isPaused = false", "lastLineIdx = -1"} { // 换歌分支的直属语句，不算等 songMid 时那一处
 			found := false
@@ -635,33 +611,38 @@ func assocWiringProblems(src string) []string {
 			bad("补取块的 if !assocKey.hasIDs() 里应在 reader.Submit 之前清零 assocKey.detail = songDetail{}" +
 				"（编号由缺到有时详情结果为尚无，不沿用窗口用尽时记下的已失败）")
 		}
-		if len(named(up, "reader.Submit")) != 1 || up.End() > first(fill, "fetchLRC") {
-			bad("补取块的 if !assocKey.hasIDs() 里应恰调一次 reader.Submit(assocKey)，且整个块在 fetchLRC 之前")
+		if start := first(fill, "jobs.start"); len(named(up, "reader.Submit")) != 1 || start == token.NoPos || up.End() > start {
+			bad("补取块的 if !assocKey.hasIDs() 里应恰调一次 reader.Submit(assocKey)，且整个块在发起补取尝试（jobs.start）之前")
 		}
 	}
-	success := ifWithCond(fill, "ferr == nil")
-	if success == nil || !ordered(success, "lyricSt.setOnlineTitle", "lyricSt.setOnlineRaw", "lyricSt.refresh", "takeResult", "lyricSt.expireWait", "showLyrics") {
-		bad("补取块取词成功后应依次 setOnlineTitle → setOnlineRaw → refresh → takeResult → lyricSt.expireWait → showLyrics")
+	// ---- 取词结果落地（landFetch，#220 设计 §6.5）----
+	if !ordered(landOK, "lyricSt.setOnlineTitle", "lyricSt.setOnlineRaw", "lyricSt.refresh", "takeResult", "lyricSt.expireWait", "showLyrics") {
+		bad("landFetch 取词成功一支应依次 setOnlineTitle → setOnlineRaw → refresh → takeResult → lyricSt.expireWait → showLyrics")
 	} else {
-		onlineTitlesAll, onlineTitlesFill := named(run, "lyricSt.setOnlineTitle"), named(success, "lyricSt.setOnlineTitle")
-		if len(onlineTitlesAll) != 1 || len(onlineTitlesFill) != 1 ||
-			len(onlineTitlesFill[0].Args) != 1 || str(onlineTitlesFill[0].Args[0]) != `readName + " - " + readSinger` {
-			bad("补取块取词成功分支应在 setOnlineRaw 之前恰调一次 lyricSt.setOnlineTitle(readName + \" - \" + readSinger)（#229、#231 B4），实得全函数 %d 处、补取成功 %d 处",
-				len(onlineTitlesAll), len(onlineTitlesFill))
+		onlineTitlesAll, onlineTitlesLand := named(run, "lyricSt.setOnlineTitle"), named(landOK, "lyricSt.setOnlineTitle")
+		if len(onlineTitlesAll) != 1 || len(onlineTitlesLand) != 1 ||
+			len(onlineTitlesLand[0].Args) != 1 || str(onlineTitlesLand[0].Args[0]) != `readName + " - " + readSinger` {
+			bad("landFetch 取词成功一支应在 setOnlineRaw 之前恰调一次 lyricSt.setOnlineTitle(readName + \" - \" + readSinger)（#229、#231 B4），实得全函数 %d 处、落地 %d 处",
+				len(onlineTitlesAll), len(onlineTitlesLand))
 		}
-		direct := false // showLyrics 是取词成功分支的直属语句：每次补取成功都发，标题与时长随之更新
-		for _, s := range success.Body.List {
-			direct = direct || stmt(s) == "showLyrics(shown, float32(meta.ProgressMs) / 1000.0, sampleTime)"
+		// 显示的那份不变、显示非空且时长不变时不重发（#244）：showLyrics 只在 if shouldShowLanded(…) 里，位置取锚点插值。
+		const showCond, showCall = "shouldShowLanded(changed, len(currentLyrics) == 0, durChanged)",
+			"showLyrics(shown, float32(anchorProgressMs) / 1000.0, anchorTime)"
+		var showIf *ast.IfStmt
+		for _, s := range landOK.List {
+			if ifs, ok := s.(*ast.IfStmt); ok && ifs.Init == nil && ifs.Else == nil && str(ifs.Cond) == showCond {
+				showIf = ifs
+			}
 		}
-		keep := ifWithCond(success, "!changed")
-		if !direct || keep == nil || len(keep.Body.List) != 1 || stmt(keep.Body.List[0]) != "shown = currentLyrics" ||
-			keep.Pos() > first(success, "showLyrics") {
-			bad("补取成功应总经 showLyrics 发出（不放在条件里），显示的那份不变时先 if !changed { shown = currentLyrics }")
+		shows := named(landOK, "showLyrics")
+		keep := ifWithCond(landOK, "!changed")
+		if showIf == nil || len(shows) != 1 || !within(shows[0], showIf) || str(shows[0]) != showCall ||
+			keep == nil || len(keep.Body.List) != 1 || stmt(keep.Body.List[0]) != "shown = currentLyrics" || keep.Pos() > showIf.Pos() {
+			bad("landFetch 取词成功一支应先 if !changed { shown = currentLyrics }，再在直属的 if %s 里 %s（#220 设计 §6.5 第 4 步）", showCond, showCall)
 		}
-		// #248：补取块 if ferr == nil 中 takeResult 之后紧跟 else if lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec)，
-		// 以墙钟而非 sampleTime 判截止，确保补取网络耗时已 >= 1s 且重读失败时仍当拍解除未决且不误延后封面请求。
+		// #248：takeResult 之后紧跟 else if lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec)，以墙钟判截止。
 		fillExpireOK := false
-		for _, s := range success.Body.List {
+		for _, s := range landOK.List {
 			ifs, ok := s.(*ast.IfStmt)
 			if !ok || ifs.Init == nil || str(ifs.Cond) != "ok" || len(named(ifs.Init, "takeResult")) != 1 {
 				continue
@@ -680,8 +661,8 @@ func assocWiringProblems(src string) []string {
 				fillExpireOK = true
 			}
 		}
-		if !fillExpireOK || len(named(success, "lyricSt.expireWait")) != 1 {
-			bad("补取块 if ferr == nil 中 takeResult 之后应紧跟 else if l, ok := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); ok { shown, changed = l, true }（#248）")
+		if !fillExpireOK || len(named(landOK, "lyricSt.expireWait")) != 1 {
+			bad("landFetch 取词成功一支中 takeResult 之后应紧跟 else if l, ok := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); ok { shown, changed = l, true }（#248）")
 		}
 	}
 	var giveUp *ast.CaseClause // 补取窗口用尽而放弃的子句（#227）
@@ -692,21 +673,23 @@ func assocWiringProblems(src string) []string {
 		return true
 	})
 	pendingAssigns := func(n ast.Node) int { return len(assigns(n, "lyricsPending", "")) }
-	direct := func(list []ast.Stmt) int {
+	direct := func(list []ast.Stmt, val string) int {
 		n := 0
 		for _, st := range list {
-			if a, ok := st.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && str(a.Lhs[0]) == "lyricsPending" && str(a.Rhs[0]) == "false" {
+			if a, ok := st.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && str(a.Lhs[0]) == "lyricsPending" && str(a.Rhs[0]) == val {
 				n++
 			}
 		}
 		return n
 	}
+	// 换歌分支一律置真（取词结果落地才了结，#220 设计 §6.4 第 2 步），补取放弃与取词成功落地置假。
 	switch {
-	case giveUp == nil || success == nil:
-		bad("补取块里没找到 case backfillGiveUp 或取词成功的分支")
-	case pendingAssigns(fill) != 2 || direct(giveUp.Body) != 1 || direct(success.Body.List) != 1 ||
-		pendingAssigns(run) != pendingAssigns(sw)+pendingAssigns(fill):
-		bad("lyricsPending 的赋值应与 main 的补取块相同：只在 case backfillGiveUp 与取词成功处各置 false 一次，换歌分支与补取块之外不赋值")
+	case giveUp == nil:
+		bad("补取块里没找到 case backfillGiveUp")
+	case pendingAssigns(run) != 3 || pendingAssigns(sw) != 1 || direct(sw.Body.List, "true") != 1 || pendingAssigns(fill) != 1 ||
+		direct(giveUp.Body, "false") != 1 || pendingAssigns(land) != 1 || direct(landOK.List, "false") != 1:
+		bad("lyricsPending 的赋值应为：换歌分支直属的 lyricsPending = true，case backfillGiveUp 与 landFetch 取词成功一支各直属一处 lyricsPending = false，" +
+			"别处不赋值（#220 设计 §6.4 第 2 步、§6.5 第 1 步）")
 	default:
 		local := ifWithCond(giveUp, "lyricSt.source() == srcLocal")
 		timeout := func(n ast.Node, level string) bool {
@@ -734,90 +717,32 @@ func assocWiringProblems(src string) []string {
 		return ok && a.Tok == token.DEFINE && len(a.Lhs) == 2 && len(a.Rhs) == 1 &&
 			str(a.Lhs[0]) == "k" && str(a.Lhs[1]) == "ok" && str(a.Rhs[0]) == call
 	}
-	// coverHandoff 报告 n 里 …, det = fetchCoverURL(ids) 那条语句是否紧跟以 applyDetail(assocKey, ids, det) 为条件的写入。
-	coverHandoff := func(n ast.Node, ids string) bool {
-		found := false
-		ast.Inspect(n, func(x ast.Node) bool {
-			if b, ok := x.(*ast.BlockStmt); ok {
-				for i, s := range b.List[:max(len(b.List)-1, 0)] {
-					a, ok := s.(*ast.AssignStmt)
-					if ok && len(a.Lhs) == 2 && len(a.Rhs) == 1 && str(a.Rhs[0]) == "fetchCoverURL("+ids+")" && str(a.Lhs[1]) != "_" {
-						found = found || handoff(b.List[i+1], "applyDetail(assocKey, "+ids+", "+str(a.Lhs[1])+")")
-					}
-				}
-			}
-			return true
-		})
-		return found
-	}
-	if n := len(named(run, "fetchCoverURL")); n != 2 {
-		bad("runSession 里 fetchCoverURL 应恰两处（换歌分支与 runBackfillCover），不为补全编号另加请求；实得 %d", n)
-	}
-	if backfillCoverFn == nil || !(showIdx < coverFnIdx && coverFnIdx < loopIdx) {
-		bad("runSession 应在 showLyrics 之后、轮询循环之前定义 runBackfillCover := func(…)（#248）")
-	} else {
-		if len(named(backfillCoverFn, "fetchCoverURL")) != 1 {
-			bad("runBackfillCover 里应恰有一处 fetchCoverURL(sid, smid)，实得 %d", len(named(backfillCoverFn, "fetchCoverURL")))
-		}
-		if !coverHandoff(backfillCoverFn, "sid, smid") {
-			bad("runBackfillCover 的 …, det = fetchCoverURL(sid, smid) 之后应紧跟 if k, ok := applyDetail(assocKey, sid, smid, det); ok { assocKey = k; reader.Submit(assocKey) }")
-		}
-		// 补取每拍重读编号，所查编号可以与 assocKey 的不同而衔接不上：取词成功即结束补取，详情结果仍为尚无就再无写入。
-		found := false
-		for i, s := range backfillCoverFn.Body.List[:max(len(backfillCoverFn.Body.List)-1, 0)] {
-			found = found || handoff(s, "applyDetail(assocKey, sid, smid, det)") && handoff(backfillCoverFn.Body.List[i+1], "exhaustDetail(assocKey)")
-		}
-		if !found {
-			bad("runBackfillCover 里 applyDetail 的写入之后应紧跟 if k, ok := exhaustDetail(assocKey); ok { assocKey = k; reader.Submit(assocKey) }" +
-				"（所查编号衔接不上时详情结果不滞留尚无）")
+	// 取词与取封面在尝试的 goroutine 里（#220 设计 §6.1），runSession 里不直接请求，也不为补全编号另加请求。
+	for _, name := range []string{"fetchLRC", "fetchCoverURL", "fetchLRCFn", "fetchCoverURLFn"} {
+		if n := len(named(run, name)); n != 0 {
+			bad("runSession 里不应调用 %s（取词与取封面在尝试的 goroutine 里，#220 设计 §6.1），实得 %d 处", name, n)
 		}
 	}
-	if !coverHandoff(sw, "meta.SongID, meta.SongMid") {
-		bad("换歌分支的 …, det = fetchCoverURL(meta.SongID, meta.SongMid) 之后应紧跟 if k, ok := applyDetail(assocKey, meta.SongID, meta.SongMid, det); ok { assocKey = k; reader.Submit(assocKey) }")
-	}
-	// #248：补取成功经 showLyrics 发出后按 lyricSt.undecided() 分流（未决时暂存 pendingCover 不阻塞，非未决时立即 runBackfillCover），
-	// 并在紧随补取块之后、变化分支之前按 !released && !lyricSt.undecided() 排空 pendingCover（核对 gen）。
-	const (
-		scheduleCond = "pendingCover.schedule(lyricSt.undecided(), assocKey.gen, coverGen, sid, smid, name, singer, title)"
-		runCoverCall = "runBackfillCover(coverGen, sid, smid, name, singer, title)"
-		takeInit     = "pc, ok := pendingCover.take(released, lyricSt.undecided(), meta.Name == lastName && meta.Name != \"\", assocKey.gen)"
-		drainCall    = "runBackfillCover(pc.coverGen, pc.sid, pc.smid, pc.name, pc.singer, pc.title)"
-	)
-	if success != nil {
-		schedIf := ifWithCond(success, scheduleCond)
-		if schedIf == nil || schedIf.Else != nil || len(schedIf.Body.List) != 1 || stmt(schedIf.Body.List[0]) != runCoverCall ||
-			schedIf.Pos() < first(success, "showLyrics") || len(named(success, "fetchCoverURL")) != 0 {
-			bad("补取块取词成功的分支里，showLyrics 之后应有 if %s { %s }（不得无条件直接调用 fetchCoverURL 或 runBackfillCover）",
-				scheduleCond, runCoverCall)
-		}
-	}
-	fillLoopIdx, drainIdx, changeLoopIdx := -1, -1, -1
-	for i, s := range loop.Body.List {
-		ifs, ok := s.(*ast.IfStmt)
-		if !ok {
-			continue
-		}
+	// 详情结果只在封面结果落地时交接：所查编号取发起时记下的；补取尝试每拍重读编号，所查编号可以与 assocKey 的不同而衔接不上，
+	// 另经 exhaustDetail 记为已失败，详情结果不滞留尚无。
+	const landApply = "applyDetail(assocKey, o.sid, o.smid, m.det)"
+	applyAt, fillAt, noteAt := -1, -1, -1
+	for i, s := range landCover.List {
 		switch {
-		case ifs == fill:
-			fillLoopIdx = i
-		case str(ifs.Cond) == "meta.ProgressMs != lastMemProgress":
-			changeLoopIdx = i
-		case ifs.Init != nil && ifs.Else == nil && str(ifs.Cond) == "ok" && len(ifs.Body.List) == 1 && stmt(ifs.Body.List[0]) == drainCall:
-			if a, ok := ifs.Init.(*ast.AssignStmt); ok && a.Tok == token.DEFINE && len(a.Lhs) == 2 && len(a.Rhs) == 1 &&
-				str(a.Lhs[0])+", "+str(a.Lhs[1])+" := "+str(a.Rhs[0]) == takeInit {
-				drainIdx = i
-			}
+		case handoff(s, landApply):
+			applyAt = i
+		case stmt(s) == "noteDetail(o.sid, o.smid, m.det)":
+			noteAt = i
+		}
+		if ifs, ok := s.(*ast.IfStmt); ok && ifs.Init == nil && ifs.Else == nil && str(ifs.Cond) == "o.fill" &&
+			len(ifs.Body.List) == 1 && handoff(ifs.Body.List[0], "exhaustDetail(assocKey)") {
+			fillAt = i
 		}
 	}
-	if drainIdx < 0 || !(fillLoopIdx >= 0 && fillLoopIdx < drainIdx && drainIdx < changeLoopIdx) {
-		bad("轮询循环体顶层在补取块之后、变化分支之前应有 if %s; ok { %s }（#248：非暂扣非放行且未决解除后排空待补封面）",
-			takeInit, drainCall)
-	}
-	if n, m, k := len(named(run, "runBackfillCover")), len(named(run, "pendingCover.schedule")), len(named(run, "pendingCover.take")); n != 2 || m != 1 || k != 1 {
-		bad("runSession 里 runBackfillCover 应恰调 2 次（补取分流与延后排空各一）、pendingCover.schedule 与 pendingCover.take 各恰 1 次，实得 %d、%d、%d", n, m, k)
-	}
-	if coverTakeFn == nil || ifWithCond(coverTakeFn.Body, "pc.gen != curGen") == nil {
-		bad("backfillCoverGate.take 应核对 pc.gen != curGen 丢弃旧歌延后封面（#248）")
+	if !(applyAt >= 0 && applyAt < fillAt && fillAt < noteAt) || len(named(run, "applyDetail")) != 1 || len(named(run, "noteDetail")) != 1 {
+		bad("landFetch 封面结果一支应依次为 if k, ok := %s; ok { assocKey = k; reader.Submit(assocKey) }、"+
+			"if o.fill { if k, ok := exhaustDetail(assocKey); ok { assocKey = k; reader.Submit(assocKey) } }、noteDetail(o.sid, o.smid, m.det)，"+
+			"applyDetail 与 noteDetail 在 runSession 里只此一处（实得 %d、%d、%d）", landApply, applyAt, fillAt, noteAt)
 	}
 	var hold *ast.CaseClause // 补取窗口用尽而暂停中保持的子句（#227）
 	ast.Inspect(fill, func(x ast.Node) bool {
@@ -840,8 +765,8 @@ func assocWiringProblems(src string) []string {
 			bad("补取块的 case %s 里应有 if k, ok := exhaustDetail(assocKey); ok { assocKey = k; reader.Submit(assocKey) }（窗口用尽时尚无记为已失败）", c.name)
 		}
 	}
-	if n := len(named(run, "reader.Submit")); n != 8 {
-		bad("reader.Submit 应恰 8 处：换歌分支、补取块编号由缺到有、reopenSong，加详情结果的五处写入（两处取封面之后、补取成功之后仍为尚无、"+
+	if n := len(named(run, "reader.Submit")); n != 7 {
+		bad("reader.Submit 应恰 7 处：换歌分支、补取块编号由缺到有、reopenSong，加详情结果的四处写入（封面结果落地、补取尝试的封面结果之后仍为尚无、"+
 			"补取放弃与保持），实得 %d", n)
 	}
 
@@ -871,8 +796,8 @@ func assocWiringProblems(src string) []string {
 		}
 		noForbidden("drainAssoc ", drainFn)
 	}
-	if n := len(named(run, "lyricSt.expireWait")); n != 3 {
-		bad("runSession 里 lyricSt.expireWait 应恰 3 处（换歌 if err == nil、补取 if ferr == nil、drainAssoc 各一），实得 %d", n)
+	if n := len(named(run, "lyricSt.expireWait")); n != 2 {
+		bad("runSession 里 lyricSt.expireWait 应恰 2 处（landFetch 取词成功一支、drainAssoc 各一），实得 %d", n)
 	}
 	if n := len(named(run, "drainAssoc")); n != 2 {
 		bad("runSession 里 drainAssoc 应恰 2 处调用（ReadAllMetadata 失败拍未决态与每拍尾部各一），实得 %d", n)
@@ -914,10 +839,11 @@ func assocWiringProblems(src string) []string {
 		return true
 	})
 	// 第 5 轮（#222）另有暂停中跳转的补发（if v.pausedSeek），repausePending、repausePos 各多一处赋值，其形状由
-	// playstate_test.go 的接线门禁 m 守。
-	if clears < 2 || unpaired > 0 || len(assigns(run, "repausePending", "")) != clears+3 || len(assigns(run, "repausePos", "")) != 2 {
-		bad("每处 isPaused = false（换歌、恢复）之后应紧跟 repausePending = false；repausePending 只在这些地方与三处补发（showLyrics、"+
-			"暂停中跳转、再试）时赋值，repausePos 只在 showLyrics 与暂停中跳转里赋值（%d 处 isPaused = false，%d 处没有紧跟）", clears, unpaired)
+	// playstate_test.go 的接线门禁 m 守；#277 的时长补发（resendDuration）照 showLyrics 在同一位置补发，两者再各多一处。
+	if clears < 2 || unpaired > 0 || len(assigns(run, "repausePending", "")) != clears+4 || len(assigns(run, "repausePos", "")) != 3 {
+		bad("每处 isPaused = false（换歌、恢复）之后应紧跟 repausePending = false；repausePending 只在这些地方与四处补发（showLyrics、"+
+			"时长补发、暂停中跳转、再试）时赋值，repausePos 只在 showLyrics、时长补发与暂停中跳转里赋值（%d 处 isPaused = false，%d 处没有紧跟）",
+			clears, unpaired)
 	}
 	if frozen == nil {
 		bad("没找到 emitFrozenPause")
@@ -1000,10 +926,10 @@ func assocWiringProblems(src string) []string {
 
 	// ---- 发歌词的地方 ----
 	if n := len(lyricEmits(run)); n != 5 {
-		bad("runSession 里发歌词的应只有换歌分支（3 处）与 showLyrics（2 处），实得 %d 处", n)
+		bad("runSession 里发歌词的应只有换歌分支（1 处）、showLyrics（2 处）与时长补发 resendDuration（2 处，#277），实得 %d 处", n)
 	}
-	if n := len(named(run, "showLyrics")); n != 2 {
-		bad("showLyrics 应只在补取块与每拍各调一次，实得 %d 次", n)
+	if n := len(named(run, "showLyrics")); n != 2 || len(named(land, "showLyrics")) != 1 || len(named(drainFn, "showLyrics")) != 1 {
+		bad("showLyrics 应只在 landFetch 与 drainAssoc 各调一次，实得 %d 次", n)
 	}
 
 	// ---- 读当前歌曲记录只在读取者里 ----
@@ -1109,23 +1035,18 @@ func assocWiringProblems(src string) []string {
 	if n := len(assigns(run, "loadUsable", "")); n != 1 {
 		bad("loadUsable 应恰赋值一次（每拍开头一次），实得 %d 处", n)
 	}
-	// 计数：首读与两处重读各 step 一次、各是一个 R1 载入支（loadOpen.step 与 reopenG.shouldReopenByLoading 都恰三处），
-	// 加上拍首 pendingFallback 兑现、变化分支 R2 与暂停恢复 R3（reopenG.shouldReopenByFallback 恰三处），reopenSong 恰六处。
-	if n, m, fb := len(named(run, "loadOpen.step")), len(named(run, "reopenG.shouldReopenByLoading")), len(named(run, "reopenG.shouldReopenByFallback")); n != 3 || m != 3 || fb != 3 {
-		bad("loadOpen.step、reopenG.shouldReopenByLoading 与 reopenG.shouldReopenByFallback 应各恰调三次（首读+两处重读 R1；拍首兑现+R2+R3），实得 %d、%d、%d", n, m, fb)
+	// 计数：拍首读数 step 一次、是唯一的 R1 载入支（loadOpen.step 与 reopenG.shouldReopenByLoading 都恰一处；取词之后的两处重读随
+	// #220 删去），加上拍首 pendingFallback 兑现、变化分支 R2 与暂停恢复 R3（reopenG.shouldReopenByFallback 恰三处），reopenSong 恰四处。
+	if n, m, fb := len(named(run, "loadOpen.step")), len(named(run, "reopenG.shouldReopenByLoading")), len(named(run, "reopenG.shouldReopenByFallback")); n != 1 || m != 1 || fb != 3 {
+		bad("loadOpen.step、reopenG.shouldReopenByLoading 应各恰调一次（拍首 R1），reopenG.shouldReopenByFallback 恰三次（拍首兑现+R2+R3），实得 %d、%d、%d", n, m, fb)
 	}
-	// 每拍至多写入一次：reopenedThisTick 在循环体里以 := false 声明一次，只在六处写入时置真，别处不赋值。
-	if n := len(assigns(run, "reopenedThisTick", "")); n != 7 || len(assigns(run, "reopenedThisTick", "true")) != 6 {
-		bad("reopenedThisTick 应只有循环体里的一处 := false 与六处写入时的 = true，实得 %d 处赋值（= true %d 处）",
+	// 每拍至多写入一次：reopenedThisTick 在循环体里以 := false 声明一次，只在四处写入时置真，别处不赋值。
+	if n := len(assigns(run, "reopenedThisTick", "")); n != 5 || len(assigns(run, "reopenedThisTick", "true")) != 4 {
+		bad("reopenedThisTick 应只有循环体里的一处 := false 与四处写入时的 = true，实得 %d 处赋值（= true %d 处）",
 			n, len(assigns(run, "reopenedThisTick", "true")))
 	}
-	// loadSite 认两处重读的 R1 载入支：if edgeStmt; loadCond { reopenedThisTick = true; reopenSong(true, meta.ProgressMs) }，没有 else。
-	// headLoadSite 认拍首 R1 + 占位串挂起兜底兑现：同一 if 紧跟 else if fallbackCond { reopenedThisTick = true; reopenSong(false, meta.ProgressMs) }，没有更深 else。
-	loadSite := func(s ast.Stmt) bool {
-		ifs, ok := s.(*ast.IfStmt)
-		return ok && ifs.Init != nil && stmt(ifs.Init) == edgeStmt && str(ifs.Cond) == loadCond && ifs.Else == nil &&
-			len(ifs.Body.List) == 2 && stmt(ifs.Body.List[0]) == "reopenedThisTick = true" && stmt(ifs.Body.List[1]) == "reopenSong(true, meta.ProgressMs)"
-	}
+	// headLoadSite 认拍首 R1 + 占位串挂起兜底兑现：if edgeStmt; loadCond { reopenedThisTick = true; reopenSong(true, meta.ProgressMs) }
+	// 紧跟 else if fallbackCond { reopenedThisTick = true; reopenSong(false, meta.ProgressMs) }，没有更深 else。
 	headLoadSite := func(s ast.Stmt) bool {
 		ifs, ok := s.(*ast.IfStmt)
 		if !ok || ifs.Init == nil || stmt(ifs.Init) != edgeStmt || str(ifs.Cond) != loadCond ||
@@ -1135,26 +1056,6 @@ func assocWiringProblems(src string) []string {
 		elif, ok := ifs.Else.(*ast.IfStmt)
 		return ok && elif.Init == nil && str(elif.Cond) == fallbackCond && elif.Else == nil &&
 			len(elif.Body.List) == 2 && stmt(elif.Body.List[0]) == "reopenedThisTick = true" && stmt(elif.Body.List[1]) == "reopenSong(false, meta.ProgressMs)"
-	}
-	// rereadStep 返回 n 里取词之后的重读（以 rereadSameSong 为条件的 if）被采用的那一支里，换上重读的播放状态之后的语句；
-	// 没有这样的 if 或其中没有换上播放状态的语句时为 nil。
-	rereadStep := func(n ast.Node) []ast.Stmt {
-		var after []ast.Stmt
-		ast.Inspect(n, func(x ast.Node) bool {
-			ifs, ok := x.(*ast.IfStmt)
-			if !ok || after != nil {
-				return after == nil
-			}
-			if c, ok := ifs.Cond.(*ast.CallExpr); ok && str(c.Fun) == "rereadSameSong" {
-				for i, s := range ifs.Body.List {
-					if a, ok := s.(*ast.AssignStmt); ok && len(a.Lhs) == 2 && str(a.Lhs[0])+", "+str(a.Lhs[1]) == "meta.PlayState, meta.PlayStateOK" {
-						after = append([]ast.Stmt{}, ifs.Body.List[i+1:]...)
-					}
-				}
-			}
-			return after == nil
-		})
-		return after
 	}
 	sampleIdx, usableIdx, onceIdx, loadIdx, swIdx, stepIdx := -1, -1, -1, -1, -1, -1
 	resumeIdx, pausedSeekIdx, stepProgIdx := -1, -1, -1
@@ -1207,20 +1108,6 @@ func assocWiringProblems(src string) []string {
 		bad("载入支应在 sampleTime 之后、换歌检测与 hold.step 之前（sampleTime %d、loadUsable %d、reopenedThisTick %d、载入支 %d、换歌 %d、hold.step %d）",
 			sampleIdx, usableIdx, onceIdx, loadIdx, swIdx, stepIdx)
 	}
-	// 换歌认领与补取两处取词之后的重读被采用时，都以重读的播放状态 step、按同样的条件写入（写法相同）：认领拍首读不是载入值、
-	// 重读才见到，即认领之后开始了一次新的载入，多半是重开。
-	for _, at := range []struct {
-		where string
-		n     ast.Node
-	}{{"换歌分支", sw}, {"补取块", fill}} {
-		found := false
-		for _, s := range rereadStep(at.n) {
-			found = found || loadSite(s)
-		}
-		if !found {
-			bad("%s取词之后的重读被采用、换上播放状态之后，应有 if %s; %s { reopenedThisTick = true; reopenSong(true, meta.ProgressMs) }", at.where, edgeStmt, loadCond)
-		}
-	}
 	holdOK := false
 	if change != nil {
 		if seek := ifWithCond(change, "seekDetected"); seek != nil {
@@ -1243,12 +1130,11 @@ func assocWiringProblems(src string) []string {
 	if !resumeReopenOK {
 		bad("if v.resume 体里应有 if %s { reopenedThisTick = true; reopenSong(false, anchorProgressMs) }（#245 R3：经 shouldReopenByFallback 核对歌名并在占位串拍挂起）", resumeReopenCond)
 	}
-	if n := len(named(run, "reopenSong")); n != 6 {
-		bad("reopenSong 应恰六处调用（拍首 R1、拍首 pendingFallback 兑现、换歌重读 R1、补取重读 R1、变化分支 R2、暂停恢复 R3），实得 %d", n)
+	if n := len(named(run, "reopenSong")); n != 4 {
+		bad("reopenSong 应恰四处调用（拍首 R1、拍首 pendingFallback 兑现、变化分支 R2、暂停恢复 R3），实得 %d", n)
 	}
-	if swResets, allResets := named(sw, "reopenG.reset"), named(run, "reopenG.reset"); len(swResets) != 1 || len(allResets) != 1 ||
-		swResets[0].Pos() > first(sw, "rereadSameSong") {
-		bad("reopenG.reset() 应全函数恰一处，位于换歌分支且在换歌重读之前（实得换歌 %d 处、全函数 %d 处）", len(swResets), len(allResets))
+	if swResets, allResets := named(sw, "reopenG.reset"), named(run, "reopenG.reset"); len(swResets) != 1 || len(allResets) != 1 {
+		bad("reopenG.reset() 应全函数恰一处，位于换歌分支（实得换歌 %d 处、全函数 %d 处）", len(swResets), len(allResets))
 	}
 	if pauseIf == nil || len(named(pauseIf.Body, "reopenG.onPause")) != 1 || len(named(run, "reopenG.onPause")) != 1 {
 		bad("reopenG.onPause() 应全函数恰一处且在 if v.pause 体里（绝不在 v.pausedSeek 或 hold.step 处调用；实得全函数 %d 处）",
@@ -1268,7 +1154,7 @@ func assocWiringProblems(src string) []string {
 	}
 
 	// ---- 改名证据的窗口与载入段的记录（#218 第 5 版，设计 §6.8「改名证据」）----
-	// loadOpen 只由函数体直属的一处 newLoadEdge 建出（窗口与载入段的状态只此一份，claim 与三处 step 出自同一个实例）。
+	// loadOpen 只由函数体直属的一处 newLoadEdge 建出（窗口与载入段的状态只此一份，claim 与 step 出自同一个实例）。
 	const newEdgeStmt = "loadOpen := newLoadEdge(pollInterval)"
 	pollIdx, newIdx, newDirect := -1, -1, 0
 	for i, s := range body {
@@ -1344,7 +1230,8 @@ func assocWiringProblems(src string) []string {
 // 写入挪到 fetchCoverURL 之前、两处 applyDetail 的所查编号换成 assocKey 自己的、两处去掉 if 每次都写入、漏掉 case backfillHold 或
 // case backfillGiveUp 的写入、backfillHold 里不经 exhaustDetail 直接写已失败、补取块为补全另加一次 fetchCoverURL、每拍取结果时调用
 // fetchSongMidByID、补取块编号由缺到有时不清详情结果，各自只有本例（与依赖同一处原文的自测）红；TestRunSessionPlayStateWiring、
-// 回放与补取窗口的用例全绿。行为由 detailhandoff_test.go 的复述守。
+// 回放与补取窗口的用例全绿。行为由 detailhandoff_test.go 守（#220 起在真 runSession 上跑；其中漏掉 backfillHold 的写入、编号由缺
+// 到有时不清详情结果两条在 #220 之后的副本里实测，detailhandoff_test.go 同红）。
 //
 // 补取换了所查编号（#218 第 4 版终审第 2 条）写进 qqmusic.go 的变异（实测，在仓库外的副本里）：漏掉补取成功之后的 exhaustDetail，
 // 本例（与依赖同一处原文的自测）红；行为由 detailhandoff_test.go 的 TestDetailHandoffBackfillSwitchesIDs 守。
@@ -1368,6 +1255,13 @@ func assocWiringProblems(src string) []string {
 // shouldReopenByFallback 不查歌名、去掉拍首 else if 挂起兑现、if v.pausedSeek 中调 reopenG.onPause()、reopenSong 漏
 // reopenG.noteReopen(progressMs)、漏 R3、漏 stepProgress、换歌漏 reopenG.reset()，本例各自红；其余 #245 接线变异由
 // TestAssocWiringCatchesKnownHoles 逐项自证。
+//
+// 以上记录中以取词之后的重读（终审 F1、F2）、暂缓封面（#248 的 pendingCover 与 runBackfillCover）与换歌分支里的取词、取封面为
+// 前提的各条，随 #220（换歌拍与补取块改为异步取词、取封面）删去这些代码而不再适用；详情交接、在线原始行与读取者结果的应用改在
+// landFetch 里守。同一首重开（#218 第 3 版）一段里的「补取块不把 reopen 归零」「暂扣支不看 loadUsable」两条已反转：现行写法
+// 正是这两种——补取块编号由缺到有时 gen 与 reopen 不变（#248），暂扣支（R2）经 shouldReopenByFallback 判定、不看 loadUsable
+// （#245）；它们不再是变异。反过来的写法（补取块放回 assocKey.reopen = 0、R2 放回 !loadUsable）由
+// TestAssocWiringCatchesKnownHoles 的同名改写自证，后一条另见上文 #245 一段。
 func TestRunSessionAssocWiring(t *testing.T) {
 	if probs := assocWiringProblems(readQQMusicSource(t)); len(probs) > 0 {
 		t.Fatalf("runSession 的歌词关联接线不符：\n  %s", strings.Join(probs, "\n  "))
@@ -1376,6 +1270,9 @@ func TestRunSessionAssocWiring(t *testing.T) {
 
 // TestAssocWiringCatchesKnownHoles 以改写过的源码确认 assocWiringProblems 拦得住各处接线变异：每种改写都要报出问题。
 // 改写找不到原文时自报失效（源码变了，本条自测要跟着改）。改写只需能解析，不必能编译。
+//
+// #220 之后：以取词之后的重读、暂缓封面（pendingCover、runBackfillCover）与换歌分支里的取词、取封面为锚的改写随代码删去；
+// 换歌分支、取词结果落地（landFetch）与详情交接的约束改锚到新的写法。
 func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 	src := readQQMusicSource(t)
 	replace := func(old, new string) func(string) string {
@@ -1406,19 +1303,27 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 	}
 	const (
 		takeDefault   = "\tdefault:\n\t}\n\treturn lines, changed\n"
-		claimSubmit   = "\t\t\treader.Submit(assocKey)\n"
-		claimCover    = "\t\t\t\tcoverURL, det = fetchCoverURL(meta.SongID, meta.SongMid)\n"
+		claimSubmit   = "\t\t\treader.Submit(assocKey)\n\t\t\tlyricStart := time.Now()\n"
+		claimStart    = "\t\t\t\tjobs.start(ctx, fetchOrigin{sid: meta.SongID, smid: meta.SongMid, name: meta.Name, singer: meta.Singer,\n\t\t\t\t\tdurMs: meta.DurationMs, start: lyricStart}, cookie)\n"
 		claimKey      = "\t\t\tassocKey = songKey{gen: assocKey.gen + 1, songID: sid, songMid: meta.SongMid, name: meta.Name, excludeLocal: excludeFor(prevLocal, renamed)}\n"
-		claimExpire   = " else if lines, changed := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); changed {\n\t\t\t\t\t\tcurrentLyrics = lines\n\t\t\t\t\t}"
-		claimTake     = "\t\t\t\t\tif lines, changed := takeResult(&lyricSt, reader.Results(), assocKey.hasIDs(), offsetSec); changed {\n\t\t\t\t\t\tcurrentLyrics = lines\n\t\t\t\t\t}" + claimExpire + "\n"
-		claimRaw      = "\t\t\t\tif err == nil {\n\t\t\t\t\tlyricSt.setOnlineRaw(currentLyrics)\n"
-		claimNoIDs    = "\t\t\t\tlyricSt.refresh(assocKey.hasIDs(), offsetSec)\n\t\t\t} else {\n"
+		claimNoIDs    = "\t\t\t\tlyricSt.refresh(assocKey.hasIDs(), offsetSec)\n"
+		claimTitle    = "\t\t\tlyricSt.setTitle(meta.Name + \" - \" + meta.Singer)\n"
+		claimEmptyAll = "\t\t\t\tLyrics:   []player.LyricLine{}, Count: 0,\n"
+		claimPending  = "\t\t\tlyricsPending = true\n"
 		fillSubmit    = "\t\t\t\t\t\treader.Submit(assocKey)\n"
-		fillFetch     = "\t\t\t\t\tlines, lrcName, lrcSinger, ferr := fetchLRC(sid, smid, cookie, meta.DurationMs)\n"
-		fillKeep      = "\t\t\t\t\t\tif !changed {\n\t\t\t\t\t\t\tshown = currentLyrics\n\t\t\t\t\t\t}\n"
-		fillShow      = "\t\t\t\t\t\tshowLyrics(shown, float32(meta.ProgressMs)/1000.0, sampleTime)\n"
-		fillAdopt     = "\t\t\t\t\t\t\tshown, changed = l, true\n"
-		fillExpire    = " else if l, ok := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); ok {\n\t\t\t\t\t\t\tshown, changed = l, true\n\t\t\t\t\t\t}"
+		fillStart     = "\t\t\t\t\tcookie := mem.FindCookie()\n\t\t\t\t\tjobs.start(ctx, fetchOrigin{fill: true,"
+		fillStartEnd  = "durMs: meta.DurationMs, heapMid: heapMid}, cookie)\n"
+		landShowIf    = "\t\tif shouldShowLanded(changed, len(currentLyrics) == 0, durChanged) {\n"
+		landKeep      = "\t\tif !changed {\n\t\t\tshown = currentLyrics\n\t\t}\n"
+		landShow      = "\t\t\tshowLyrics(shown, float32(anchorProgressMs)/1000.0, anchorTime)\n"
+		landAdopt     = "\t\t\tshown, changed = l, true\n"
+		landExpire    = " else if l, ok := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); ok {\n\t\t\tshown, changed = l, true\n\t\t}"
+		landSetTitle  = "\t\tlyricSt.setOnlineTitle(readName + \" - \" + readSinger)\n"
+		landSetRaw    = "\t\tlyricSt.setOnlineRaw(m.lines)\n"
+		landApply     = "applyDetail(assocKey, o.sid, o.smid, m.det)"
+		landHandoff   = "\t\t\tif k, ok := " + landApply + "; ok {\n\t\t\t\tassocKey = k\n\t\t\t\treader.Submit(assocKey)\n\t\t\t}\n"
+		landExhaust   = "\t\t\tif o.fill {\n\t\t\t\tif k, ok := exhaustDetail(assocKey); ok {\n\t\t\t\t\tassocKey = k\n\t\t\t\t\treader.Submit(assocKey)\n\t\t\t\t}\n\t\t\t}\n"
+		landNote      = "\t\t\tnoteDetail(o.sid, o.smid, m.det)\n"
 		drainTake     = "\t\tlines, changed := takeResult(&lyricSt, reader.Results(), assocKey.hasIDs(), offsetSec)\n"
 		drainExpire   = "\t\tif !changed {\n\t\t\tlines, changed = lyricSt.expireWait(now, assocKey.hasIDs(), offsetSec)\n\t\t}\n"
 		drainShow     = "\t\t\tshowLyrics(lines, float32(anchorProgressMs)/1000.0, anchorTime)\n"
@@ -1427,21 +1332,16 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		sleepStopBody = "\tt := time.NewTimer(d)\n\tselect {\n\tcase <-p.StopCh:\n\t\tt.Stop()\n\t\treturn true\n\tcase <-t.C:\n\t\treturn false\n\t}\n"
 		errDrainIf    = "\t\t\tif lastName != \"\" && lyricSt.undecided() {\n\t\t\t\tdrainAssoc(time.Now())\n\t\t\t}\n"
 		pauseHead     = "\t\t// --- 暂停与恢复判定（#172）---"
+		// showFreeze、showRecord、showLyricsEnd 在其后的时长补发 resendDuration 里另有同样的原文（#277）；改写只替换第一处，即 showLyrics 的。
 		showReset     = "\t\tcurrentLyrics = lines\n\t\tlastLineIdx = -1\n"
 		showPos       = "pos := player.LivePosition(baseSec, at, time.Now(), !isPaused, currentDurationSec)"
 		showFreeze    = "\t\tif isPaused {\n\t\t\trepausePos = pos\n\t\t\trepausePending = !p.emitFrozenPause(repausePos, currentDurationSec)\n\t\t}\n"
 		showRecord    = "\t\t\trepausePending = !p.emitFrozenPause(repausePos, currentDurationSec)\n\t\t}\n\t}\n"
 		showLyricsEnd = "\t\t\t\tCount: len(items), Lyrics: items,\n\t\t\t})\n"
 		showNoLyrics  = "p.emitNoLyrics(currentTitle, currentDurationSec, pos, prog, lyricSt.hint())"
-		claimNoLyrics = "p.emitNoLyrics(title, currentDurationSec, playTimeSec, progress, lyricSt.hint())"
-		noIDsSetTitle = "\t\t\t\tlyricSt.setTitle(meta.Name + \" - \" + meta.Singer)\n"
-		idSetTitle    = "\t\t\t\tlyricSt.setTitle(meta.Name + \" - \" + meta.Singer)\n\t\t\t\t// 取到的是在线原始行"
-		fillSetTitle  = "\t\t\t\t\t\tlyricSt.setOnlineTitle(readName + \" - \" + readSinger)\n"
-		fillSetRaw    = "\t\t\t\t\t\tlyricSt.setOnlineRaw(lines)\n"
 		showEarly     = "\t\tif undecided && len(currentLyrics) == 0 {\n\t\t\treturn\n\t\t}\n"
 		showNoLyrIf   = "if len(lines) == 0 && !undecided {"
 		showUndecided = "lyricsUndecided(lines, lyricsPending, lyricSt.source(), lyricSt.undecided())"
-		claimNoLyrIf  = "} else if len(currentLyrics) == 0 && !lyricsUndecided(currentLyrics, lyricsPending, lyricSt.source(), lyricSt.undecided()) {"
 		retryBlock    = "\t\tif repausePending && isPaused {\n\t\t\trepausePending = !p.emitFrozenPause(repausePos, currentDurationSec)\n\t\t}\n"
 		frozenTry     = "return p.TryEmit(player.EventPlaybackPause,"
 		claimClear    = "\t\t\tisPaused = false\n\t\t\trepausePending = false\n\t\t\tjudge.resume.reset()\n"
@@ -1460,11 +1360,6 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		loadHead       = "\t\tif edge := " + loadStepCall + "; " + loadCondText + " {\n"
 		fallbackElse   = " else if " + fallbackCondTx + " {\n\t\t\treopenedThisTick = true\n\t\t\treopenSong(false, meta.ProgressMs)\n\t\t}"
 		loadIf         = loadHead + "\t\t\treopenedThisTick = true\n\t\t\treopenSong(true, meta.ProgressMs)\n\t\t}" + fallbackElse + "\n"
-		fillLoadIf     = "\t\t\t\t\t\tif edge := " + loadStepCall + "; " + loadCondText + " {\n\t\t\t\t\t\t\treopenedThisTick = true\n\t\t\t\t\t\t\treopenSong(true, meta.ProgressMs)\n\t\t\t\t\t\t}\n"
-		fillState      = "\t\t\t\t\t\tmeta.PlayState, meta.PlayStateOK = fresh.PlayState, fresh.PlayStateOK\n"
-		claimState     = "\t\t\t\t\tmeta.PlayState, meta.PlayStateOK = fresh.PlayState, fresh.PlayStateOK\n"
-		fillFerr       = "\t\t\t\t\tif ferr == nil {\n"
-		claimLoadIf    = "\t\t\t\t\tif edge := " + loadStepCall + "; " + loadCondText + " {\n\t\t\t\t\t\treopenedThisTick = true\n\t\t\t\t\t\treopenSong(true, meta.ProgressMs)\n\t\t\t\t\t}\n"
 		heldBlock      = "\t\tif held {\n\t\t\tcontinue\n\t\t}\n"
 		holdHead       = "\t\t// --- 换歌前进度归零的暂扣（#202）---"
 		holdIf         = "\t\t\t\tif reopenG.shouldReopenByFallback(released && meta.ProgressMs < lastMemProgress, meta.Name, lastName, assocKey.hasIDs()) && !reopenedThisTick {\n\t\t\t\t\treopenedThisTick = true\n\t\t\t\t\treopenSong(false, meta.ProgressMs)\n\t\t\t\t}\n"
@@ -1475,7 +1370,7 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		reopenInc      = "\t\tassocKey.reopen++\n"
 		reopenedLine   = "\t\tlyricSt.reopened(assocKey.reopen)\n"
 		reopenSubmit   = "\t\treader.Submit(assocKey)\n\t\tif byLoading {\n"
-		reopenDecl     = "\tvar reopenG reopenGuard            // 同一首重开的统一跨拍守卫（#245），协调 R1/R2/R3 触发与去重\n"
+		reopenDecl     = "\tvar reopenG reopenGuard // 同一首重开的统一跨拍守卫（#245），协调 R1/R2/R3 触发与去重\n"
 		claimGuardRst  = "\t\t\treopenG.reset()\n"
 		pauseGuardRst  = "\t\t\treopenG.onPause()\n"
 		pausedSeekBody = "\t\t\trepausePos = float32(anchorProgressMs) / 1000.0\n"
@@ -1483,21 +1378,11 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		pollLine       = "\tpollInterval := EffectivePollInterval(p.pollMs)\n"
 		stepClassify   = "loading := rawOK && spec.classify(raw) == stateLoading"
 		judgeClassify  = "v.st = in.spec.classify(in.raw)"
-		// 详情结果的交接（#218 第 4 版，设计 §6.4 第 2 步「交接」）与延后补封面（#248）
-		claimApply    = "applyDetail(assocKey, meta.SongID, meta.SongMid, det)"
-		claimHandoff  = "\t\t\t\tif k, ok := " + claimApply + "; ok {\n\t\t\t\t\tassocKey = k\n\t\t\t\t\treader.Submit(assocKey)\n\t\t\t\t}\n"
-		fillCover     = "\t\tcoverURL, det := fetchCoverURL(sid, smid)\n"
-		fillApply     = "applyDetail(assocKey, sid, smid, det)"
-		fillHandoff   = "\t\tif k, ok := " + fillApply + "; ok {\n\t\t\tassocKey = k\n\t\t\treader.Submit(assocKey)\n\t\t}\n"
-		exhaustIf     = "\t\t\t\tif k, ok := exhaustDetail(assocKey); ok {\n\t\t\t\t\tassocKey = k\n\t\t\t\t\treader.Submit(assocKey)\n\t\t\t\t}\n"
-		giveUpCase    = "\t\t\tcase backfillGiveUp:\n"
-		holdCase      = "\t\t\tcase backfillHold:\n"
-		fillClear     = "\t\t\t\t\t\tassocKey.detail = songDetail{}\n"
-		fillExhaust   = "\t\tif k, ok := exhaustDetail(assocKey); ok {\n\t\t\tassocKey = k\n\t\t\treader.Submit(assocKey)\n\t\t}\n"
-		fillCoverIf   = "\t\t\t\t\t\tif pendingCover.schedule(lyricSt.undecided(), assocKey.gen, coverGen, sid, smid, name, singer, title) {\n\t\t\t\t\t\t\trunBackfillCover(coverGen, sid, smid, name, singer, title)\n\t\t\t\t\t\t}\n"
-		drainCoverIf  = "\t\tif pc, ok := pendingCover.take(released, lyricSt.undecided(), meta.Name == lastName && meta.Name != \"\", assocKey.gen); ok {\n\t\t\trunBackfillCover(pc.coverGen, pc.sid, pc.smid, pc.name, pc.singer, pc.title)\n\t\t}\n"
-		claimCoverRst = "\t\t\tpendingCover.reset()\n"
-		takeGenCheck  = "\tif pc.gen != curGen {\n\t\treturn backfillCoverGate{}, false\n\t}\n"
+		// 详情结果的交接（#218 第 4 版，设计 §6.4 第 2 步「交接」）
+		exhaustIf  = "\t\t\t\tif k, ok := exhaustDetail(assocKey); ok {\n\t\t\t\t\tassocKey = k\n\t\t\t\t\treader.Submit(assocKey)\n\t\t\t\t}\n"
+		giveUpCase = "\t\t\tcase backfillGiveUp:\n"
+		holdCase   = "\t\t\tcase backfillHold:\n"
+		fillClear  = "\t\t\t\t\t\tassocKey.detail = songDetail{}\n"
 		// 改名证据与载入段的记录（#218 第 5 版，设计 §6.8「改名证据」）
 		prevLine    = "\t\t\tprevLocal := lyricSt.localPath()\n"
 		claimEvLine = "\t\t\trenamed := loadOpen.claim(loadUsable, mem.Offsets().PlayState, pollInterval)\n"
@@ -1523,20 +1408,57 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"每拍的实参不看编号", replace(drainTake, strings.Replace(drainTake, "assocKey.hasIDs()", "true", 1)), drainTake},
 		{"每拍在认领之前也取", replace(tickBlock, strings.Replace(tickBlock, `lastName != ""`, "true", 1)), tickBlock},
 		{"每拍取结果挪到暂停检测之前", move(tickBlock, pauseHead, false), tickBlock},
-		{"每拍换词时取封面", replace(drainShow, drainShow+"\t\t\t_, _ = fetchCoverURL(assocKey.songID, assocKey.songMid)\n"), drainShow},
+		{"每拍换词时取封面", replace(drainShow, drainShow+"\t\t\t_, _ = fetchCoverURL(ctx, assocKey.songID, assocKey.songMid)\n"), drainShow},
 		{"每拍换词时结束补取", replace(drainShow, drainShow+"\t\t\tlyricsPending = lyricSt.source() != srcLocal\n"), drainShow},
-		{"换歌分支 Submit 挪到取词之后", move(claimSubmit, claimCover, true), claimSubmit},
+		// 换歌分支（#220 设计 §6.4）
+		{"换歌分支 Submit 挪到发起认领尝试之后", func(s string) string {
+			s = strings.Replace(s, claimSubmit, "\t\t\tlyricStart := time.Now()\n", 1)
+			return strings.Replace(s, claimStart, claimStart+"\t\t\t\treader.Submit(assocKey)\n", 1)
+		}, claimSubmit},
 		{"换歌分支 gen 不加一", replace("gen: assocKey.gen + 1,", "gen: assocKey.gen,"), "gen: assocKey.gen + 1,"},
 		{"换歌分支 prevLocal 挪到 reset 之后", move(prevLine, resetLine, true), prevLine},
-		{"换歌分支取词成功后不取结果", replace(claimTake, ""), claimTake},
-		{"换歌分支取词失败也存在线原始行", replace(claimRaw, "\t\t\t\tlyricSt.setOnlineRaw(currentLyrics)\n\t\t\t\tif err == nil {\n"), claimRaw},
-		{"换歌分支编号缺位时不登记「无」", replace(claimNoIDs, "\t\t\t} else {\n"), claimNoIDs},
-		{"补取块 Submit 挪到取词之后", move(fillSubmit, fillFetch, true), fillSubmit},
-		{"补取成功只在有变化时发", replace(fillShow, "\t\t\t\t\t\tif changed {\n"+fillShow+"\t\t\t\t\t\t}\n"), fillShow},
-		{"补取成功无变化时不以当前显示重发", replace(fillKeep, ""), fillKeep},
-		{"补取块绕过 showLyrics 直接发", replace(fillShow, "\t\t\t\t\t\tp.emitNoLyrics(currentTitle, currentDurationSec, 0, 0, \"\")\n"), fillShow},
-		{"补取块采纳关联即结束补取", replace(fillAdopt, fillAdopt+"\t\t\t\t\t\t\tlyricsPending = false\n"), fillAdopt},
+		{"换歌分支在认领拍同步取词", replace(claimStart, "\t\t\t\t_, _, _, _ = fetchLRC(ctx, meta.SongID, meta.SongMid, cookie, meta.DurationMs)\n"+claimStart), claimStart},
+		{"换歌分支在认领拍交接详情", replace(claimStart, claimStart+
+			"\t\t\t\tif k, ok := applyDetail(assocKey, meta.SongID, meta.SongMid, songDetail{}); ok {\n\t\t\t\t\tassocKey = k\n\t\t\t\t\treader.Submit(assocKey)\n\t\t\t\t}\n"), claimStart},
+		{"换歌分支存在线原始行", replace(claimTitle, claimTitle+"\t\t\tlyricSt.setOnlineRaw(nil)\n"), claimTitle},
+		{"换歌分支取读取者结果", replace(claimTitle, claimTitle+"\t\t\t_, _ = takeResult(&lyricSt, reader.Results(), assocKey.hasIDs(), offsetSec)\n"), claimTitle},
+		{"换歌分支编号缺位时不登记「无」", replace(claimNoIDs, ""), claimNoIDs},
+		{"换歌分支编号就绪也登记（V20 的写法）", replace(claimStart, "\t\t\t\tlyricSt.refresh(assocKey.hasIDs(), offsetSec)\n"+claimStart), claimStart},
+		{"换歌分支 refresh 挪到编号分流之前", func(s string) string {
+			s = strings.Replace(s, claimNoIDs, "", 1)
+			return strings.Replace(s, claimTitle, claimTitle+"\t\t\tlyricSt.refresh(assocKey.hasIDs(), offsetSec)\n", 1)
+		}, claimNoIDs},
+		{"换歌分支漏 lyricSt.setTitle", replace(claimTitle, ""), claimTitle},
+		{"换歌分支 setTitle 挪进编号就绪一支", func(s string) string {
+			s = strings.Replace(s, claimTitle, "", 1)
+			return strings.Replace(s, claimStart, "\t\t\t\tlyricSt.setTitle(meta.Name + \" - \" + meta.Singer)\n"+claimStart, 1)
+		}, claimTitle},
+		{"换歌分支 setTitle 挪到 reset 之前", move(claimTitle, resetLine, false), claimTitle},
+		{"换歌分支另发 emitNoLyrics", replace(claimStart, claimStart+"\t\t\t\tp.emitNoLyrics(title, currentDurationSec, playTimeSec, progress, lyricSt.hint())\n"), claimStart},
+		{"换歌分支宣告的 all_lyrics 带上歌词", replace(claimEmptyAll, "\t\t\t\tLyrics:   toLyricLines(currentLyrics, offsetSec), Count: len(currentLyrics),\n"), claimEmptyAll},
+		{"换歌分支放回 pendingCover.reset()", replace(claimGuardRst, "\t\t\tpendingCover.reset()\n"+claimGuardRst), claimGuardRst},
+		{"换歌分支 lyricsPending 改回先置假", replace(claimPending, "\t\t\tlyricsPending = false\n"), claimPending},
+		// 补取块
+		{"补取块 Submit 挪到发起补取尝试之后", func(s string) string {
+			s = strings.Replace(s, fillSubmit, "", 1)
+			return strings.Replace(s, fillStartEnd, fillStartEnd+"\t\t\t\t\treader.Submit(assocKey)\n", 1)
+		}, fillSubmit},
 		{"补取超时一律 Warn", replace(timeoutDetail, `log.Warn("Lyric backfill timed out`), timeoutDetail},
+		{"补取块每次重试都原地提交", replace(fillUp, "\t\t\t\t\tif true {\n"), fillUp},
+		// 取词结果落地（#220 设计 §6.5）
+		{"落地只在有变化时发", replace(landShowIf, "\t\tif changed {\n"), landShowIf},
+		{"落地一律重发（V9 的写法）", replace(landShowIf, "\t\tif true {\n"), landShowIf},
+		{"落地无变化时不以当前显示重发", replace(landKeep, ""), landKeep},
+		{"落地绕过 showLyrics 直接发", replace(landShow, "\t\t\tp.emitNoLyrics(currentTitle, currentDurationSec, 0, 0, \"\")\n"), landShow},
+		{"落地按本拍读数而非锚点发出", replace(landShow, "\t\t\tshowLyrics(shown, float32(lastMemProgress)/1000.0, time.Now())\n"), landShow},
+		{"落地采纳关联即另置 lyricsPending", replace(landAdopt, landAdopt+"\t\t\tlyricsPending = false\n"), landAdopt},
+		{"落地漏存在线原始行", replace(landSetRaw, ""), landSetRaw},
+		{"落地 if 去掉 else if expireWait", replace(landExpire, ""), landExpire},
+		{"落地 expireWait 改传 sampleTime 而非 time.Now()", replace(landExpire, strings.Replace(landExpire, "time.Now()", "sampleTime", 1)), landExpire},
+		{"落地漏调 lyricSt.setOnlineTitle", replace(landSetTitle, ""), landSetTitle},
+		{"落地 setOnlineTitle 挪到 setOnlineRaw 之后", move(landSetTitle, landSetRaw, true), landSetTitle},
+		{"落地 setOnlineTitle 误传冻结标题 currentTitle", replace(landSetTitle, "\t\tlyricSt.setOnlineTitle(currentTitle)\n"), landSetTitle},
+		// showLyrics 与暂停中补发
 		{"showLyrics 删掉 lastLineIdx = -1", replace(showReset, "\t\tcurrentLyrics = lines\n"), showReset},
 		{"showLyrics 位置不看暂停", replace(showPos, strings.Replace(showPos, "!isPaused", "true", 1)), showPos},
 		{"showLyrics 不再冻结", replace(showFreeze, ""), showFreeze},
@@ -1554,14 +1476,14 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"未有结论时也发 index:-1", replace(showNoLyrIf, "if len(lines) == 0 {"), showNoLyrIf},
 		{"未有结论不看补取", replace(showUndecided, "lyricsUndecided(lines, false, lyricSt.source(), lyricSt.undecided())"), showUndecided},
 		{"showLyrics 无歌词一支的位置不取 pos", replace(showNoLyrics, strings.Replace(showNoLyrics, "pos, prog", "0, prog", 1)), showNoLyrics},
-		{"showLyrics 里取封面", replace(showReset, showReset+"\t\t_, _ = fetchCoverURL(assocKey.songID, assocKey.songMid)\n"), showReset},
+		{"showLyrics 里取封面", replace(showReset, showReset+"\t\t_, _ = fetchCoverURL(ctx, assocKey.songID, assocKey.songMid)\n"), showReset},
 		{"takeResult 不经 apply", replace("st.apply(res, songHasIDs, offsetSec)", "st.refresh(songHasIDs, offsetSec)"), "st.apply(res, songHasIDs, offsetSec)"},
-		{"补取块每次重试都原地提交", replace(fillUp, "\t\t\t\t\tif true {\n"), fillUp},
 		{"换歌分支不重置行号", replace(claimLine, "\t\t\tlastName = meta.Name\n"), claimLine},
 		// 读当前歌曲记录只在读取者里
 		{"runSession 直接扫当前歌曲记录", replace(pollLine, "\t_, _, _ = scanRecord(memSource{}, nil, recordScanLimits, nil)\n"+pollLine), pollLine},
 		{"runSession 直接读 Struct1 的前缀", replace(pollLine, "\t_, _, _, _ = readSongPrefix(memSource{}, 0, mem.Offsets())\n"+pollLine), pollLine},
-		// 同一首重开：R1 载入支
+		{"runSession 直接读当前歌曲网址指针链", replace(pollLine, "\t_, _ = readURLChain(memSource{}, 0)\n"+pollLine), pollLine},
+		// 同一首重开：R1 载入支（拍首）
 		{"载入那处挪到 hold.step 之后", move(loadIf, heldBlock, true), loadIf},
 		{"载入那处挪到换歌检测之后、暂扣之前", move(loadIf, holdHead, false), loadIf},
 		{"载入支去掉歌名相等（实参）", replace("edge, meta.Name, lastName,", "edge, lastName, lastName,"), "edge, meta.Name, lastName,"},
@@ -1571,22 +1493,10 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"载入支自写取值而不经 step", replace(loadHead, strings.Replace(loadHead, loadStepCall, "meta.PlayStateOK && meta.PlayState == 2", 1)), loadHead},
 		{"载入支的条件里自写取值", replace(loadHead, strings.Replace(loadHead, "shouldReopenByLoading(loadUsable, edge,", "shouldReopenByLoading(loadUsable, meta.PlayState == 2,", 1)), loadHead},
 		{"loadOpen.step 只在载入信号可用时调用", replace(loadIf, "\t\tif loadUsable {\n"+loadIf+"\t\t}\n"), loadIf},
-		// 同一首重开：取词之后的重读（终审 F1）
-		{"补取重读处漏调 loadOpen.step", replace(fillLoadIf, ""), fillLoadIf},
-		{"补取重读处只 step、不写重开", replace(fillLoadIf, "\t\t\t\t\t\t"+loadStepCall+"\n"), fillLoadIf},
-		{"补取重读的载入支去掉 loadUsable", replace(fillLoadIf, strings.Replace(fillLoadIf, "shouldReopenByLoading(loadUsable,", "shouldReopenByLoading(true,", 1)), fillLoadIf},
-		{"补取重读的载入支短路跳查 shouldReopenByLoading", replace(fillLoadIf, strings.Replace(fillLoadIf, loadCondText, "!reopenedThisTick && reopenG.shouldReopenByLoading(loadUsable, edge, meta.Name, lastName, assocKey.hasIDs())", 1)), fillLoadIf},
-		{"补取重读的载入支挪到换上播放状态之前", move(fillLoadIf, fillState, false), fillLoadIf},
-		{"补取重读的载入支挪出采用的分支", move(fillLoadIf, fillFerr, false), fillLoadIf},
-		{"换歌重读处漏调 loadOpen.step", replace(claimLoadIf, ""), claimLoadIf},
-		{"换歌重读处只 step、不写重开", replace(claimLoadIf, "\t\t\t\t\t"+loadStepCall+"\n"), claimLoadIf},
-		{"换歌重读的载入支去掉 loadUsable", replace(claimLoadIf, strings.Replace(claimLoadIf, "shouldReopenByLoading(loadUsable,", "shouldReopenByLoading(true,", 1)), claimLoadIf},
-		{"换歌重读的载入支短路跳查 shouldReopenByLoading", replace(claimLoadIf, strings.Replace(claimLoadIf, loadCondText, "!reopenedThisTick && reopenG.shouldReopenByLoading(loadUsable, edge, meta.Name, lastName, assocKey.hasIDs())", 1)), claimLoadIf},
-		{"换歌重读的载入支挪到换上播放状态之前", move(claimLoadIf, claimState, false), claimLoadIf},
+		{"换歌分支放回取词之后重读的载入支", replace(claimStart, claimStart+
+			"\t\t\t\tif edge := "+loadStepCall+"; "+loadCondText+" {\n\t\t\t\t\treopenedThisTick = true\n\t\t\t\t\treopenSong(true, meta.ProgressMs)\n\t\t\t\t}\n"), claimStart},
 		// 同一首重开：每拍至多写入一次
 		{"去掉本拍一次的约束（拍首载入支）", replace(loadIf, strings.Replace(loadIf, " && !reopenedThisTick", "", 1)), loadIf},
-		{"去掉本拍一次的约束（补取重读的载入支）", replace(fillLoadIf, strings.Replace(fillLoadIf, " && !reopenedThisTick", "", 1)), fillLoadIf},
-		{"去掉本拍一次的约束（换歌重读的载入支）", replace(claimLoadIf, strings.Replace(claimLoadIf, " && !reopenedThisTick", "", 1)), claimLoadIf},
 		{"去掉 reopenedThisTick（声明、条件与置真全删）", func(s string) string {
 			s = strings.Replace(s, onceLine, "", 1)
 			s = strings.ReplaceAll(s, " && !reopenedThisTick", "")
@@ -1601,7 +1511,6 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"去掉拍首占位串挂起兜底兑现（else if）", replace(fallbackElse, ""), fallbackElse},
 		{"拍首占位串挂起兜底漏 !reopenedThisTick", replace(fallbackElse, strings.Replace(fallbackElse, "!reopenedThisTick && ", "", 1)), fallbackElse},
 		{"拍首占位串挂起兜底不核对 meta.Name", replace(fallbackElse, strings.Replace(fallbackElse, "false, meta.Name, lastName", "false, lastName, lastName", 1)), fallbackElse},
-		{"补取重读写入后不记本拍已写", replace(fillLoadIf, strings.Replace(fillLoadIf, "\t\t\t\t\t\t\treopenedThisTick = true\n", "", 1)), fillLoadIf},
 		{"拍中途清掉本拍已写", replace(changeHead, "\t\treopenedThisTick = false\n"+changeHead), changeHead},
 		{"不声明本拍已写、改用循环外的变量", replace(onceLine, ""), onceLine},
 		{"loadEdge.step 不经 classify", replace(stepClassify, "loading := rawOK && raw == 2"), stepClassify},
@@ -1621,7 +1530,7 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"R3 暂停恢复支漏 assocKey.hasIDs()", replace(resumeReopenIf, strings.Replace(resumeReopenIf, "assocKey.hasIDs()", "true", 1)), resumeReopenIf},
 		{"R3 暂停恢复支挪出 if v.resume", move(resumeReopenIf, retryBlock, false), resumeReopenIf},
 		{"换歌漏 reopenG.reset()", replace(claimGuardRst, ""), claimGuardRst},
-		{"换歌 reopenG.reset() 挪到换歌重读之后", move(claimGuardRst, claimLoadIf, true), claimGuardRst},
+		{"换歌 reopenG.reset() 挪出换歌分支", move(claimGuardRst, holdHead, false), claimGuardRst},
 		{"if v.pause 漏 reopenG.onPause()", replace(pauseGuardRst, ""), pauseGuardRst},
 		{"在 if v.pausedSeek 里误调 reopenG.onPause()", replace(pausedSeekBody, "\t\t\treopenG.onPause()\n"+pausedSeekBody), pausedSeekBody},
 		{"在 hold.step 开启暂扣处误调 reopenG.onPause()", replace(heldBlock, "\t\tif held {\n\t\t\treopenG.onPause()\n\t\t\tcontinue\n\t\t}\n"), heldBlock},
@@ -1643,31 +1552,26 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"reopenSong 多一处调用", replace(claimSubmit, claimSubmit+"\t\t\treopenSong(true, 0)\n"), claimSubmit},
 		// gen 加一时 reopen 归零（换歌分支）
 		{"换歌分支的 songKey 沿用 reopen", replace("songKey{gen: assocKey.gen + 1, ", "songKey{gen: assocKey.gen + 1, reopen: assocKey.reopen, "), "songKey{gen: assocKey.gen + 1, "},
-		// 详情结果的交接（#218 第 4 版）
-		{"去掉换歌分支的详情写入", replace(claimHandoff, ""), claimHandoff},
-		{"去掉补取块的详情写入", replace(fillHandoff, ""), fillHandoff},
-		{"换歌分支的详情写入挪到 fetchCoverURL 之前", move(claimHandoff, claimCover, false), claimHandoff},
-		{"补取块的详情写入挪到 fetchCoverURL 之前", move(fillHandoff, fillCover, false), fillHandoff},
-		{"换歌分支 applyDetail 的所查编号换成 assocKey 自己的", replace(claimApply, "applyDetail(assocKey, assocKey.songID, assocKey.songMid, det)"), claimApply},
-		{"补取块 applyDetail 的所查编号换成 assocKey 自己的", replace(fillApply, "applyDetail(assocKey, assocKey.songID, assocKey.songMid, det)"), fillApply},
-		{"换歌分支去掉 if、每次都写入", replace(claimHandoff, "\t\t\t\tassocKey, _ = "+claimApply+"\n\t\t\t\treader.Submit(assocKey)\n"), claimHandoff},
-		{"补取块去掉 if、每次都写入", replace(fillHandoff, "\t\tassocKey, _ = "+fillApply+"\n\t\treader.Submit(assocKey)\n"), fillHandoff},
-		{"补取块的封面分流挪到 showLyrics 之前", move(fillCoverIf, fillShow, false), fillCoverIf},
+		// 详情结果的交接（#218 第 4 版；#220 起随封面结果落地）
+		{"去掉封面结果的详情写入", replace(landHandoff, ""), landHandoff},
+		{"封面结果的详情写入挪到 noteDetail 之后", move(landHandoff, landNote, true), landHandoff},
+		{"封面结果 applyDetail 的所查编号换成 assocKey 自己的", replace(landApply, "applyDetail(assocKey, assocKey.songID, assocKey.songMid, m.det)"), landApply},
+		{"封面结果去掉 if、每次都写入", replace(landHandoff, "\t\t\tassocKey, _ = "+landApply+"\n\t\t\treader.Submit(assocKey)\n"), landHandoff},
+		{"封面结果的 noteDetail 所查编号换成 assocKey 自己的", replace(landNote, "\t\t\tnoteDetail(assocKey.songID, assocKey.songMid, m.det)\n"), landNote},
+		{"漏掉补取尝试封面结果之后的 exhaustDetail", replace(landExhaust, ""), landExhaust},
+		{"补取尝试的 exhaustDetail 挪到 applyDetail 之前", move(landExhaust, landHandoff, false), landExhaust},
+		{"exhaustDetail 不看 o.fill（认领尝试也写）", replace(landExhaust,
+			"\t\t\tif k, ok := exhaustDetail(assocKey); ok {\n\t\t\t\tassocKey = k\n\t\t\t\treader.Submit(assocKey)\n\t\t\t}\n"), landExhaust},
+		{"补取尝试封面结果之后不经 exhaustDetail 直接写已失败", replace(landExhaust,
+			"\t\t\tif o.fill && assocKey.detail.state == detailNone {\n\t\t\t\tassocKey.detail = songDetail{state: detailFailed}\n\t\t\t\treader.Submit(assocKey)\n\t\t\t}\n"), landExhaust},
 		{"漏掉 case backfillGiveUp 的写入", replaceAfter(giveUpCase, exhaustIf, ""), giveUpCase},
 		{"漏掉 case backfillHold 的写入", replaceAfter(holdCase, exhaustIf, ""), holdCase},
 		{"backfillHold 里不经 exhaustDetail 直接写已失败", replaceAfter(holdCase, exhaustIf,
 			"\t\t\t\tassocKey.detail = songDetail{state: detailFailed}\n\t\t\t\treader.Submit(assocKey)\n"), holdCase},
-		{"为补全另加一次 fetchCoverURL", replace(fillFetch, "\t\t\t\t\tif _, d := fetchCoverURL(sid, smid); d.state == detailGot {\n"+
-			"\t\t\t\t\t\tassocKey.detail = d\n\t\t\t\t\t}\n"+fillFetch), fillFetch},
+		{"为补全另加一次 fetchCoverURL", replace(fillStart, "\t\t\t\t\tif _, d := fetchCoverURL(ctx, sid, smid); d.state == detailGot {\n"+
+			"\t\t\t\t\t\tassocKey.detail = d\n\t\t\t\t\t}\n"+fillStart), fillStart},
 		{"每拍取结果时调用 fetchSongMidByID", replace(drainShow, drainShow+"\t\t\t_, _ = fetchSongMidByID(assocKey.songID)\n"), drainShow},
 		{"补取块编号由缺到有时不清详情结果", replace(fillClear, ""), fillClear},
-		// 补取换了所查编号而衔接不上（终审第 4 版第 2 条）
-		{"漏掉补取成功之后的 exhaustDetail", replace(fillExhaust, ""), fillExhaust},
-		{"补取成功之后的 exhaustDetail 挪到 applyDetail 之前", move(fillExhaust, fillHandoff, false), fillExhaust},
-		{"补取成功之后的 exhaustDetail 挪出 runBackfillCover", move(fillExhaust, "\t\t\t\t// 只有重试满 lyricRetryLogAfter 次仍没取到才打一行", false), fillExhaust},
-		{"补取成功之后不经 exhaustDetail 直接写已失败", replace(fillExhaust,
-			"\t\tif assocKey.detail.state == detailNone {\n\t\t\tassocKey.detail = songDetail{state: detailFailed}\n\t\t\treader.Submit(assocKey)\n\t\t}\n"), fillExhaust},
-		{"补取成功之后去掉 if、每次都写入", replace(fillExhaust, "\t\tassocKey, _ = exhaustDetail(assocKey)\n\t\treader.Submit(assocKey)\n"), fillExhaust},
 		// 改名证据与载入段的记录（#218 第 5 版）
 		{"claim 的 loadUsable 换成 true", replace(claimEvLine, strings.Replace(claimEvLine, "claim(loadUsable,", "claim(true,", 1)), claimEvLine},
 		{"claim 的 pollInterval 换成 0", replace(claimEvLine, strings.Replace(claimEvLine, ", pollInterval)", ", 0)", 1)), claimEvLine},
@@ -1681,14 +1585,11 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"missed 挪到 continue 之后", replace(missedLine+errDrainIf+"\t\t\tcontinue\n", errDrainIf+"\t\t\tcontinue\n"+missedLine), missedLine + errDrainIf + "\t\t\tcontinue\n"},
 		{"另建一个 loadEdge 实例求证据", replace(claimEvLine, "\t\t\tvar lw loadEdge\n"+strings.Replace(claimEvLine, "loadOpen.claim(", "lw.claim(", 1)), claimEvLine},
 		{"拍首的 step 改传 time.Now()", replace(loadIf, nowStep(loadIf)), loadIf},
-		{"换歌重读的 step 改传 time.Now()", replace(claimLoadIf, nowStep(claimLoadIf)), claimLoadIf},
-		{"补取重读的 step 改传 time.Now()", replace(fillLoadIf, nowStep(fillLoadIf)), fillLoadIf},
 		{"loadOpen 改回 var loadOpen loadEdge", replace(newEdgeLine, "\tvar loadOpen loadEdge"), newEdgeLine},
 		{"补取块编号由缺到有时清掉 excludeLocal", replace(fillClear, fillClear+"\t\t\t\t\t\tassocKey.excludeLocal = \"\"\n"), fillClear},
 		// #248：同首补齐编号保留本地认定 + 首轮本地认定未决窗
 		{"换歌分支 reset 不看 LocalCheckPossible", replace(resetLine, "\t\t\tlyricSt.reset(assocKey.gen, false, sampleTime.Add(localDecideWindow))\n"), resetLine},
 		{"换歌分支 reset 不设 localDecideWindow 截止", replace(resetLine, "\t\t\tlyricSt.reset(assocKey.gen, reader.LocalCheckPossible(), time.Time{})\n"), resetLine},
-		{"换歌分支零行不查 lyricsUndecided", replace(claimNoLyrIf, "} else if len(currentLyrics) == 0 {"), claimNoLyrIf},
 		{"补取块放回 assocKey.gen++", replace(fillIDs, "\t\t\t\t\t\tassocKey.gen++\n"+fillIDs), fillIDs},
 		{"补取块放回 assocKey.reopen = 0", replace(fillIDs, "\t\t\t\t\t\tassocKey.reopen = 0\n"+fillIDs), fillIDs},
 		{"补取块放回 lyricSt.reset", replace(fillSubmit, "\t\t\t\t\t\tlyricSt.reset(assocKey.gen, false, time.Time{})\n"+fillSubmit), fillSubmit},
@@ -1698,17 +1599,8 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"每拍 expireWait 移出 if !changed", replace(drainExpire, "\t\tlines, changed = lyricSt.expireWait(now, assocKey.hasIDs(), offsetSec)\n"), drainExpire},
 		{"每拍 expireWait 挪到 takeResult 之前", move(drainExpire, drainTake, false), drainExpire},
 		{"每拍 expireWait 另加一处 showLyrics", replace(drainExpire, "\t\tif !changed {\n\t\t\tif lines, changed = lyricSt.expireWait(now, assocKey.hasIDs(), offsetSec); changed {\n"+drainShow+"\t\t\t}\n\t\t}\n"), drainExpire},
-		// #248（Codex 审查 P2 修复）：本地认定未决期间延后补取封面请求
-		{"补取 ferr==nil 无条件立即调封面不看 lyricSt.undecided()", replace(fillCoverIf, "\t\t\t\t\t\trunBackfillCover(coverGen, sid, smid, name, singer, title)\n"), fillCoverIf},
-		{"补取 pendingCover.schedule 漏传 lyricSt.undecided()", replace(fillCoverIf, strings.Replace(fillCoverIf, "lyricSt.undecided()", "false", 1)), fillCoverIf},
-		{"换歌分支漏清 pendingCover", replace(claimCoverRst, ""), claimCoverRst},
-		{"删掉延后封面排空块", replace(drainCoverIf, ""), drainCoverIf},
-		{"延后封面排空块漏查 lyricSt.undecided()", replace(drainCoverIf, strings.Replace(drainCoverIf, "lyricSt.undecided()", "false", 1)), drainCoverIf},
-		{"延后封面排空块漏查 released", replace(drainCoverIf, strings.Replace(drainCoverIf, "take(released,", "take(false,", 1)), drainCoverIf},
-		{"延后封面排空块挪到暂扣之前", move(drainCoverIf, holdHead, false), drainCoverIf},
-		{"backfillCoverGate.take 漏核对 pc.gen != curGen", replace(takeGenCheck, ""), takeGenCheck},
-		{"每拍取结果块调用 runBackfillCover", replace(drainShow, drainShow+"\t\t\trunBackfillCover(0, assocKey.songID, assocKey.songMid, currentName, currentSinger, currentTitle)\n"), drainShow},
-		// #248（全分支终审 P2 修复）：未决期间缩短轮询休眠、读失败拍解除未决与换歌/补取当拍 expireWait
+		{"每拍取结果块起封面下载", replace(drainShow, drainShow+"\t\t\tp.startCover(realQQCoverOps, coverGen, currentCoverURL, currentName, currentSinger, currentTitle)\n"), drainShow},
+		// #248（全分支终审 P2 修复）：未决期间缩短轮询休眠、读失败拍解除未决
 		{"轮询顶部改回 time.Sleep(pollInterval)", replace(pollSleepIf, "\t\ttime.Sleep(pollInterval)\n"), pollSleepIf},
 		{"轮询顶部 sleepOrStop 传 pollInterval 不调 lyricSt.pollSleep", replace(pollSleepIf, "\t\tif p.sleepOrStop(pollInterval) {\n\t\t\treturn\n\t\t}\n"), pollSleepIf},
 		{"sleepOrStop 改回 time.After 不释放 timer", replace(sleepStopBody, "\tselect {\n\tcase <-p.StopCh:\n\t\treturn true\n\tcase <-time.After(d):\n\t\treturn false\n\t}\n"), sleepStopBody},
@@ -1716,23 +1608,9 @@ func TestAssocWiringCatchesKnownHoles(t *testing.T) {
 		{"ReadAllMetadata 失败分支去掉未决 drainAssoc", replace(errDrainIf, ""), errDrainIf},
 		{"ReadAllMetadata 失败分支未决 drainAssoc 漏查 lyricSt.undecided()", replace(errDrainIf, strings.Replace(errDrainIf, " && lyricSt.undecided()", "", 1)), errDrainIf},
 		{"ReadAllMetadata 失败分支未决 drainAssoc 漏查 lastName", replace(errDrainIf, strings.Replace(errDrainIf, `lastName != "" && `, "", 1)), errDrainIf},
-		{"换歌分支 if err == nil 去掉 else if expireWait", replace(claimExpire, ""), claimExpire},
-		{"换歌分支 expireWait 改回传 sampleTime 而非 time.Now()", replace(claimExpire, strings.Replace(claimExpire, "time.Now()", "sampleTime", 1)), claimExpire},
-		{"补取块 if ferr == nil 去掉 else if expireWait", replace(fillExpire, ""), fillExpire},
-		{"补取块 expireWait 改回传 sampleTime 而非 time.Now()", replace(fillExpire, strings.Replace(fillExpire, "time.Now()", "sampleTime", 1)), fillExpire},
 		{"每拍尾部 drainAssoc 改回传 sampleTime 而非 time.Now()", replace(tickBlock, strings.Replace(tickBlock, "drainAssoc(time.Now())", "drainAssoc(sampleTime)", 1)), tickBlock},
-		// #231 B4：纯音乐提示语 hint 透传与换歌标题同步
-		{"换歌分支 emitNoLyrics 漏传 lyricSt.hint()", replace(claimNoLyrics, `p.emitNoLyrics(title, currentDurationSec, playTimeSec, progress, "")`), claimNoLyrics},
+		// #231 B4：纯音乐提示语 hint 透传
 		{"showLyrics emitNoLyrics 漏传 lyricSt.hint()", replace(showNoLyrics, `p.emitNoLyrics(currentTitle, currentDurationSec, pos, prog, "")`), showNoLyrics},
-		{"换歌无编号路径漏 lyricSt.setTitle", replace(noIDsSetTitle, ""), noIDsSetTitle},
-		{"换歌有编号路径漏 lyricSt.setTitle", replace(idSetTitle, "\t\t\t\t// 取到的是在线原始行"), idSetTitle},
-		{"换歌有编号路径 setTitle 挪到 setOnlineRaw 之后", func(s string) string {
-			s = strings.Replace(s, idSetTitle, "\t\t\t\t// 取到的是在线原始行", 1)
-			return strings.Replace(s, claimRaw, claimRaw+"\t\t\t\t\tlyricSt.setTitle(meta.Name + \" - \" + meta.Singer)\n", 1)
-		}, idSetTitle},
-		{"补取块漏调 lyricSt.setOnlineTitle", replace(fillSetTitle, ""), fillSetTitle},
-		{"补取块 setOnlineTitle 挪到 setOnlineRaw 之后", move(fillSetTitle, fillSetRaw, true), fillSetTitle},
-		{"补取块 setOnlineTitle 误传冻结标题 currentTitle", replace(fillSetTitle, "\t\t\t\t\t\tlyricSt.setOnlineTitle(currentTitle)\n"), fillSetTitle},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

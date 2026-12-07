@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"golang.org/x/mod/semver"
+	"golang.org/x/sys/windows"
 )
 
 // 版本信息（编译时通过 -ldflags 注入）
@@ -456,14 +457,18 @@ func buildConfigEcho(cfg *config.Config, playerNames []string, effectStrategy st
 	return written, effective, overwritten
 }
 
-// localRecover 是音频子系统 goroutine 的本地兜底：panic 只记日志降级，绝不 re-panic 杀主进程。
+// localRecover 是音频子系统 goroutine 的本地兜底：panic 记日志并上报（reportRecovered）后降级，绝不 re-panic 杀主进程。
 // 这是对主服务侧「go func(){ defer telemetry.Guard() }」范式的有意豁免——音频波形是可降级的附加
 // 能力，其 goroutine 崩溃不该拖垮歌词/特效主线（telemetry.Guard 会 re-panic）。见计划启动时序条与 §1。
 func localRecover(label string) {
 	if r := recover(); r != nil {
 		mainLog.Warn("[audio] %s panic recovered locally: %v", label, r)
+		reportRecovered(label, r)
 	}
 }
+
+// reportRecovered 上报 localRecover 接住的 panic、不再抛出（issue #121，见 telemetry.ReportRecovered）；测试换成桩。
+var reportRecovered = telemetry.ReportRecovered
 
 // ============================================================================
 // 版本检查与自动更新
@@ -1095,10 +1100,12 @@ func performUpdateAllWithStats(sources []updateSource, tagName string, assets []
 			if oldPath != exePath+".old" {
 				stats.UsedPIDBackup = true
 			}
-			if err := os.Rename(exePath, oldPath); err != nil {
+			retries, err := renameExeToBackup(exePath, oldPath)
+			stats.RenameRetries += retries
+			if err != nil {
 				return tried, stats, &placeError{i18n.Errorf("failed to replace %s (rename): %v", asset.Name, err)}
 			}
-			retries, err := renameWithRetry(tmpPath, exePath)
+			retries, err = renameWithRetry(tmpPath, exePath)
 			stats.RenameRetries += retries
 			if err != nil {
 				os.Rename(oldPath, exePath)
@@ -1134,6 +1141,31 @@ func renameWithRetry(src, dst string) (int, error) {
 		time.Sleep(1 * time.Second)
 	}
 	return retries, err
+}
+
+// backupRetrySleep 是 renameExeToBackup 两次改名之间的等待，测试替换以免真的等待。
+var backupRetrySleep = time.Sleep
+
+// renameExeToBackup 把正在运行的 exe 改名为备份 oldPath（放置 exe 的第一步），返回重试的次数。
+//
+// 只对共享冲突重试（#270）：别的程序以不带 FILE_SHARE_DELETE 的句柄打开着 exe 时，改名以
+// ERROR_SHARING_VIOLATION 失败，句柄关闭后即可改名。占用者推断为扫描刚写出、刚启动的映像的杀毒软件或
+// 系统组件（#240 的用例在高负载下遇到过，占用者未实测确认），会自行关闭句柄。间隔与次数同 renameWithRetry：
+// 隔 1 s、共至多 5 次，至多等 4 s；更新在服务启动之前进行，等待只推迟启动。其余错误（如目标是正在运行的映像、
+// 目录不可写）等下去也不会好，立即返回，与改动前相同。
+func renameExeToBackup(exePath, oldPath string) (retries int, err error) {
+	for {
+		err = os.Rename(exePath, oldPath)
+		if err == nil || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return retries, err
+		}
+		if retries == 4 {
+			return retries, i18n.Errorf("still in use after %d attempts: %w", retries+1, err)
+		}
+		retries++
+		mainLog.Info("File is in use, waiting for release (%d/5)...", retries)
+		backupRetrySleep(time.Second)
+	}
 }
 
 // progressWriter 以 \r 原地刷新下载进度，不换行。

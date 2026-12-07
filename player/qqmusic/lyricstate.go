@@ -180,7 +180,8 @@ func pureMusicHint(lines []lyricLine, title string) (string, bool) {
 // 本首首轮本地认定时，指纹记 undecided 为真（#248：在线纯音乐提示同样受首轮未决窗保护）；解除未决后指纹变化，空行重发以补发无歌词。
 // 指纹与上次给出的相同返回 nil 与假；不同则返回新拷贝的行（先按条目偏移平移时间轴，再套配置的 offset）与真，行为空即无歌词。
 // 指纹不同而折算后的行非空且与上次给出的逐字段相同（如在线换成指向自身缓存的关联，#244）：记下新指纹，返回 nil 与假。
-// 供换歌拍与补取在 setOnlineRaw 之后、没有本 gen 的新结果时调用：按已接受的结果重发，已采纳的关联与偏移不因此丢失。
+// 除 apply、expireWait 之外，取词结果落地（landFetch）在 setOnlineRaw 之后调用：按已接受的结果折算，已采纳的关联与偏移不因此
+// 丢失；换歌拍编号缺位时也调用一次，把「无」登记为已给出。
 func (s *lyricState) refresh(songHasIDs bool, offsetSec float32) (lines []lyricLine, changed bool) {
 	p := lyricPrint{src: s.want.source, lyricOffsetMs: s.want.lyricOffsetMs, content: s.want.digest}
 	src := s.want.lines

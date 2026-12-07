@@ -202,6 +202,44 @@ func TestSegmentsQQInvalidSongID(t *testing.T) {
 	check(t, segs, "3/晴天 — 周杰伦/首/1", "3/七里香 — 周杰伦/新/1", "3/mid:mid-a/新/1", "3/mid:mid-b/新/1")
 }
 
+// Spotify 换歌中的没有歌一段按时长为 0 的来由再分：进度条不存在、max 为 "0"、max 为空串各成一段，-summary 逐段列出。
+//
+// 变异自证（2026-12-02）：spotifyView 不看 dom、或不分「无进度条」与 max 原文时三段并成一段；附 max 不看时长是否为 0
+// 时有歌两段多出 max；本用例都变红，还原后转绿。
+func TestSegmentsSpotifyDuration0(t *testing.T) {
+	sp := func(mono int64, title, dom string) string {
+		dur := "0"
+		if title != "" {
+			dur = "215000"
+		}
+		out := `{"ok":true,"err":"","title":"` + title + `","artists":["A"],"durationMs":` + dur + `,"state":"paused","dom":` + dom + `}`
+		return line(t, "spotify", mono, parseSpotify(out, nil), "")
+	}
+	const (
+		full    = `{"widget":true,"input":true,"max":"215000","button":true}`
+		noInput = `{"widget":true,"input":false,"max":null,"button":true}`
+	)
+	lines := []string{
+		sp(0, "T1", full),
+		sp(100, "", noInput), sp(200, "", noInput),
+		sp(300, "", `{"widget":true,"input":true,"max":"0","button":true}`),
+		sp(400, "", `{"widget":true,"input":true,"max":"","button":true}`),
+		sp(500, "T2", full),
+	}
+	check(t, segsOf(t, lines...), "paused/T1 — A/首/1", "paused 无进度条//空/2/无歌", `paused max="0"//空/1/无歌`, `paused max=""//空/1/无歌`, "paused/T2 — A/新/1")
+	recs, err := readRecords(strings.NewReader(strings.Join(lines, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	writeSummary(&b, recs)
+	for _, s := range []string{"state=paused 无进度条  song=(空)(空)  [没有歌]", `state=paused max="0"  song=(空)(空)  [没有歌]`, `state=paused max=""  song=(空)(空)  [没有歌]`} {
+		if !strings.Contains(b.String(), s) {
+			t.Errorf("汇总缺 %q：\n%s", s, b.String())
+		}
+	}
+}
+
 // 同毫秒的记录按落盘先后归段：事件写在新段首个读数之前的，归上一段；首个读数之前同毫秒的事件归「首个读数之前」。
 //
 // 变异自证（2026-12-01）：段间的 flush 改回按毫秒比较（列到下一段首个读数的 mono_ms 之前）时第一处断言变红（事件

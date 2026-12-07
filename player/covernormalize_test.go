@@ -84,26 +84,26 @@ func TestCoverPassesThrough800(t *testing.T) {
 // 非 800×800 的都缩放到 800×800（非正方形先居中裁切）编成 JPEG：缩小、放大、只差一边、PNG 源（第 4～6、8 条）。
 //
 // 变异自证：放行条件改成「宽或高是 800」，800×600、600×800、801×800、800×799 四例红；改成「宽是 800 且高不小于 800」，800×801、800×1200 两例红（主会话补的反例）；尺寸上限改成
-// `>= coverMaxSide`，三个边长 1600 的例子红。
+// `>= coverMaxSide`，三个边长 3200 的例子红。
 func TestCoverResizesTo800(t *testing.T) {
 	sizes := [][2]int{{1200, 1200}, {1080, 1080}, {640, 640}, {300, 300}, {120, 120}, {1, 1},
-		{800, 600}, {600, 800}, {801, 800}, {800, 799}, {800, 801}, {800, 1200}, {1200, 800}, {1600, 1600}, {1600, 1}}
+		{800, 600}, {600, 800}, {801, 800}, {800, 799}, {800, 801}, {800, 1200}, {1200, 800}, {1600, 1600}, {1600, 1}, {3200, 3200}, {3200, 1}}
 	for _, s := range sizes {
 		w, h := s[0], s[1]
 		t.Run(fmt.Sprintf("JPEG %dx%d", w, h), func(t *testing.T) {
 			assertResized(t, photoJPEG(t, w, h), "image/jpeg")
 		})
 	}
-	for _, s := range [][2]int{{1414, 1414}, {640, 640}, {1600, 1600}} {
+	for _, s := range [][2]int{{1414, 1414}, {640, 640}, {1600, 1600}, {3200, 3200}} {
 		t.Run(fmt.Sprintf("PNG %dx%d", s[0], s[1]), func(t *testing.T) {
 			assertResized(t, photoPNG(t, s[0], s[1]), "image/png")
 		})
 	}
 }
 
-// 单边超过 1600、宽或高为 0 的不解码，原样退回（第 8 条）。
+// 单边超过 3200、宽或高为 0 的不解码，原样退回（第 8 条）。
 //
-// 变异自证：上限改成 `> coverMaxSide+1`，三个 1601 的例子红；下限改成 `w < 0 || h < 0`，宽或高为 0 的
+// 变异自证：上限改成 `> coverMaxSide+1`，三个 3201 的例子红；下限改成 `w < 0 || h < 0`，宽或高为 0 的
 // 两例进入解码并返回成功而红。
 func TestCoverSizeLimits(t *testing.T) {
 	jpg := photoJPEG(t, 64, 64)
@@ -111,9 +111,9 @@ func TestCoverSizeLimits(t *testing.T) {
 		name string
 		src  []byte
 	}{
-		{"1601x10", photoJPEG(t, 1601, 10)},
-		{"10x1601", photoJPEG(t, 10, 1601)},
-		{"1601x1601 PNG", photoPNG(t, 1601, 1601)},
+		{"3201x10", photoJPEG(t, 3201, 10)},
+		{"10x3201", photoJPEG(t, 10, 3201)},
+		{"3201x3201 PNG", photoPNG(t, 3201, 3201)},
 		{"SOF 宽为 0", withSOFSize(t, jpg, 0, 64)},
 		{"SOF 高为 0", withSOFSize(t, jpg, 64, 0)},
 	}

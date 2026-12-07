@@ -8,21 +8,25 @@ import (
 )
 
 // MemTestSnapshot 是跨包会话集成测试向真实内存模式 *Reader 注入的酷狗内存状态快照，字段与内部 memSnapshot 对齐。
+// 换歌屏障比对的歌词管理器 8 项（reader.go 的 lyricMgrState）与 TaskID 都在其中，跨包测试能构造与屏障相同或失配的快照。
 type MemTestSnapshot struct {
 	SongID             uint32
 	ListIdx            uint32
 	ListPtr            uintptr
 	IsMV               bool
 	CurrentSongHash    string
+	ImplPtr            uintptr
 	CLyricPtr          uintptr
 	TaskID             uint32
 	KrcID              uint32
+	SearchDone         bool
 	NoLyricFound       bool
 	IsUserUnassociated bool
 	AssocPath          string
 	LyricOffsetMs      int
 	VecBegin           uintptr
 	VecEnd             uintptr
+	FormatType         uint32
 	LyricFilePath      string
 }
 
@@ -62,15 +66,18 @@ func (s *funcMemSource) ReadSnapshot() (memSnapshot, memStatus) {
 		},
 		IsMV:               ms.IsMV,
 		CurrentSongHash:    ms.CurrentSongHash,
+		ImplPtr:            ms.ImplPtr,
 		CLyricPtr:          ms.CLyricPtr,
 		TaskID:             ms.TaskID,
 		KrcID:              ms.KrcID,
+		SearchDone:         ms.SearchDone,
 		NoLyricFound:       ms.NoLyricFound,
 		IsUserUnassociated: ms.IsUserUnassociated,
 		AssocPath:          ms.AssocPath,
 		LyricOffsetMs:      ms.LyricOffsetMs,
 		VecBegin:           ms.VecBegin,
 		VecEnd:             ms.VecEnd,
+		FormatType:         ms.FormatType,
 		LyricFilePath:      ms.LyricFilePath,
 	}, memStatusOK
 }

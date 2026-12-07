@@ -207,6 +207,10 @@ func New(sink AudioSink, status func(name string) string, normResolver func(play
 	}
 }
 
+// reportRecovered 上报本包四处本地 recover 接住的 panic、不再抛出（issue #121，见 telemetry.ReportRecovered）；
+// 测试换成桩。
+var reportRecovered = telemetry.ReportRecovered
+
 // reportToSentry 是 Manager.report 的默认实现。
 func reportToSentry(ev TelemetryEvent) {
 	telemetry.ReportOnce(ev.Key, ev.Message, ev.Tags, ev.Extra)
@@ -271,7 +275,7 @@ func (m *Manager) isPlayerPlayingNoLock(player string) bool {
 //
 // 起手 defer teardownHelper：panic 展开时同样拆除 helper，不让捕获残留到主进程退出；stop 路径
 // 已拆除时它是空操作。不调 Stop：Run 被恢复后 idleKeepalive 仍按契约推空闲帧。此 defer
-// 不 recover，panic 由调用方（main.go 的 localRecover）恢复并记日志。
+// 不 recover，panic 由调用方（main.go 的 localRecover）恢复、记日志并上报。
 func (m *Manager) Run() {
 	defer m.teardownHelper()
 	m.sweepOrphans()
@@ -315,6 +319,7 @@ func (m *Manager) idleKeepalive() {
 	defer func() {
 		if r := recover(); r != nil {
 			managerLog.Warn("[idle-keepalive] panic recovered locally: %v", r)
+			reportRecovered("audio-idle-keepalive", r)
 		}
 	}()
 	ticker := time.NewTicker(idleKeepaliveInterval)
@@ -657,6 +662,7 @@ func (m *Manager) demux(hp *helperProc, stdout io.Reader) {
 	defer func() {
 		if r := recover(); r != nil {
 			managerLog.Warn("[demux] panic recovered locally: %v", r)
+			reportRecovered("audio-demux", r)
 		}
 	}()
 
@@ -717,6 +723,7 @@ func (m *Manager) pumpHelperStderr(r *os.File, tail *tailBuffer, gen uint64) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			managerLog.Warn("[stderr-pump] panic recovered locally: %v", rec)
+			reportRecovered("audio-stderr-pump", rec)
 		}
 	}()
 	out := m.stderrOut
@@ -833,6 +840,7 @@ func (m *Manager) reportLater(build func() TelemetryEvent) {
 		defer func() {
 			if r := recover(); r != nil {
 				managerLog.Warn("[telemetry-report] panic recovered locally: %v", r)
+				reportRecovered("audio-telemetry-report", r)
 			}
 		}()
 		if m.shutdown.Load() {

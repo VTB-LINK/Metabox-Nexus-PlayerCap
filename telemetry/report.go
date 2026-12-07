@@ -4,7 +4,7 @@ package telemetry
 //
 // # 这个包只报两类东西
 //
-//	1. 崩溃（panic → Guard，见 panic.go）
+//	1. 崩溃（panic → Guard；音频子系统本地 recover 的 → ReportRecovered，不再抛出。均见 panic.go）
 //	2. 预期之外的事件（本文件）
 //
 // 第二类是主动的、有意的上报点，不是错误日志的转发。**别把 ReportOnce 接到 logger 上。**
@@ -54,19 +54,14 @@ var (
 // 就那几个值，正好用来看「野外最多的是哪个版本」）；**高基数或只供人读的进 extra**
 // （exe 路径、歌名样本——放进 tag 会把面炸成一堆值，还怕上限）。
 func ReportOnce(key, message string, tags map[string]string, extra map[string]any) {
-	if !Enabled() {
+	if !Enabled() || !firstReport(key) {
 		return
 	}
 
-	reportedMu.Lock()
-	if reported[key] {
-		reportedMu.Unlock()
-		return
-	}
-	reported[key] = true
-	reportedMu.Unlock()
-
-	sentry.WithScope(func(scope *sentry.Scope) {
+	// 在克隆的 hub 上设本事件的字段，不用 sentry.WithScope：全局 hub 的 scope 栈各 goroutine 共享，压上去的
+	// 临时 scope 在发送途中会被并发的上报（ReportRecovered、Guard、另一个 ReportOnce）当成栈顶读到。
+	hub := sentry.CurrentHub().Clone()
+	hub.ConfigureScope(func(scope *sentry.Scope) {
 		// Warning 而不是 Error：这些事件本身不是故障 —— 程序按设计降级了，
 		// 主播那边也有明确提示。它们是**给我们的情报**，不是待修的崩溃。
 		scope.SetLevel(sentry.LevelWarning)
@@ -88,9 +83,19 @@ func ReportOnce(key, message string, tags map[string]string, extra map[string]an
 			// 那种），context 没这些限制。
 			scope.SetContext(key, extra)
 		}
-
-		sentry.CaptureMessage(message)
 	})
+	hub.CaptureMessage(message)
+}
+
+// firstReport 在 key 本进程第一次出现时记下它并返回真，此后返回假。ReportOnce 与 ReportRecovered 共用。
+func firstReport(key string) bool {
+	reportedMu.Lock()
+	defer reportedMu.Unlock()
+	if reported[key] {
+		return false
+	}
+	reported[key] = true
+	return true
 }
 
 // SetPlayerVersion 把某个播放器检测到的版本设成全局 tag（`<player>.version`）。此后这台

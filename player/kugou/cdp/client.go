@@ -222,7 +222,7 @@ func (c *Client) evaluateAsync(expr string, timeout time.Duration) (string, erro
 	}
 
 	if err := c.conn.WriteJSON(req); err != nil {
-		c.closed = true
+		c.markClosed()
 		return "", i18n.Errorf("write: %w", err)
 	}
 
@@ -230,7 +230,7 @@ func (c *Client) evaluateAsync(expr string, timeout time.Duration) (string, erro
 	for {
 		var res cdpResult
 		if err := c.conn.ReadJSON(&res); err != nil {
-			c.closed = true
+			c.markClosed()
 			return "", i18n.Errorf("read: %w", err)
 		}
 		if res.ID != id {
@@ -247,14 +247,20 @@ func (c *Client) evaluateAsync(expr string, timeout time.Duration) (string, erro
 	}
 }
 
-// Close closes the WebSocket connection.
-func (c *Client) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// markClosed 置已断标志并关闭底层连接（幂等）。调用方须已持有 c.mu。读写失败的路径须经它，不得只置标志：Close 见已断
+// 即跳过，只置标志的连接在 runSession 退出后关不掉，滞留到酷狗退出或被回收（issue #261）。
+func (c *Client) markClosed() {
 	if !c.closed {
 		c.conn.Close()
 		c.closed = true
 	}
+}
+
+// Close closes the WebSocket connection.
+func (c *Client) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.markClosed()
 }
 
 // IsClosed returns whether the connection is closed.

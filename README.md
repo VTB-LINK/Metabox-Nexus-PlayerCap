@@ -69,7 +69,7 @@
 **QQ 音乐 `qqmusic`**
 
 - 本地文件 `⚠`：歌词跟随 QQ 音乐里的关联，用 QQ 音乐里手动关联的、或 QQ 音乐自动匹配到的那份；没有关联的本地文件没有歌词。QQ 音乐把本地文件匹配成在线歌曲时，歌词同样跟随这个文件的关联（首次播放这首、QQ 音乐改名之后的那段除外）。
-- 在线歌曲：在 QQ 音乐里改过歌词（关联本地歌词，或在「搜索歌词」里选了一份）的，歌词与 QQ 音乐显示的一致；只在 `22.16`、`22.22`、`22.26`、`22.31`、`22.41`、`22.60`、`22.71`、`22.76`、`22.81`、`22.82` 上生效。
+- 在线歌曲：在 QQ 音乐里改过歌词（关联本地歌词，或在「搜索歌词」里选了一份）的，歌词与 QQ 音乐显示的一致；只在 `21.81`、`22.16`、`22.22`、`22.26`、`22.31`、`22.41`、`22.52`、`22.60`、`22.71`、`22.76`、`22.81`、`22.82` 上生效。
 
 **酷狗音乐 `kugou`**
 
@@ -111,7 +111,8 @@
 - ✅ **进程断线重连** — 播放器退出后回到等待状态，重新启动后自动恢复
 - ✅ **跨重启稳定** — 不依赖固定的内存地址，播放器重启后重新定位
 - ✅ **酷狗自动接入** — 自动检测并修补 `libcef.dll` 以开启 CDP 端口，按需提权并重启酷狗
-- ✅ **歌曲信息提取** — 歌名、歌手、封面 URL 与封面 Base64（统一为 800×800，非正方形居中裁切；不是 JPEG / PNG、宽或高超过 1600 等处理不了的原样发出）
+- ✅ **歌曲信息提取** — 歌名、歌手、封面 URL 与封面 Base64（统一为 800×800，非正方形居中裁切；不是 JPEG / PNG、宽或高超过 3200 等处理不了的原样发出）
+- ✅ **封面跟随系统代理** — 各播放器的 https 封面下载跟随 Windows 系统代理与 `HTTPS_PROXY` 环境变量，代理连不上时直连一次；以自动配置脚本（PAC）方式设置的代理不识别
 - ✅ **实时歌词推送** — 广播当前歌词行与播放进度，轮询频率可调
 - ✅ **逐字歌词** — 每个字的时间戳与持续时间（`text_detailed`），可做卡拉 OK 式逐字高亮
 - ✅ **翻译、音译与振假名** — 译文（`sub_text`）、音译（`roma_text`）、逐字音译（`roma_text_detailed`）与日语汉字振假名（`furigana`），各播放器的支持情况见能力对照
@@ -258,7 +259,7 @@ VTB-TOOLS Metabox Nexus-PlayerCap 多播放器歌词实时推送服务
    播放器: qqmusic (*offset=-100ms poll=30ms idle-hide=0s audio-normalize=true)
    播放器: kugou (*offset=-430ms poll=30ms idle-hide=0s audio-normalize=true)
    播放器: sodamusic (*offset=-340ms poll=30ms → 200ms idle-hide=0s audio-normalize=true)
-   播放器: applemusic (*offset=-900ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
+   播放器: applemusic (*offset=-250ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
    播放器: spotify (offset=-200ms poll=30ms → 200ms idle-hide=0s audio-normalize=true)
    播放器: kuwo (*offset=-380ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
    * = 显式设置（config.yml 或命令行）；a → b = 写下 a，实际生效 b

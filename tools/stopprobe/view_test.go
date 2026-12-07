@@ -4,6 +4,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -151,7 +153,25 @@ func TestKuwoTarget(t *testing.T) {
 	}
 }
 
+// 时长为 0 的来由附在 state 后：进度条 input 不在、input 在而 max 为 "0" 或空串各成一段；不带 dom 的读数（早于该字段的
+// 录制）照旧。
+//
+// 变异自证（2026-12-02）：spotifyView 不看 dom 时、不分「无进度条」与 max 原文（两者都附同一标签）时，时长为 0 的
+// 8 例与「进度条不存在与 max 为 0 应分段」一处变红；附 max 不看时长是否为 0 时两个「不附」例变红；各连同
+// TestSegmentsSpotifyDuration0 变红，还原后转绿。
 func TestSpotifyView(t *testing.T) {
+	sp := func(title, state string, dur float64, dom string) string {
+		s := fmt.Sprintf(`{"ok":true,"title":%q,"artists":["A"],"durationMs":%v,"state":%q`, title, dur, state)
+		if dom != "" {
+			s += `,"dom":` + dom
+		}
+		return s + "}"
+	}
+	const (
+		full    = `{"widget":true,"input":true,"max":"215000","button":true}`
+		noInput = `{"widget":true,"input":false,"max":null,"button":true}`
+		max0    = `{"widget":true,"input":true,"max":"0","button":true}`
+	)
 	runViews(t, spotifyView, []viewCase{
 		{"在播", `{"ok":true,"title":"T","artists":["A","B"],"durationMs":1000,"positionMs":5,"state":"playing"}`, key{State: "playing", Song: "T — A, B"}},
 		{"歌名为空即没有歌，不论时长", `{"ok":true,"title":"","artists":["A"],"durationMs":1000,"state":"paused"}`, key{State: "paused", NoSong: true}},
@@ -159,7 +179,65 @@ func TestSpotifyView(t *testing.T) {
 		{"图标不认识", `{"ok":true,"title":"T","state":"unknown"}`, key{State: "unknown", Song: "T — "}},
 		{"快照失败", `{"ok":false,"err":"snapshot unsuccessful: x"}`, key{State: "<快照失败>"}},
 		{"坏读数", `[]`, key{State: "<无法解析>"}},
+		{"各项都在、时长非零：不附", sp("T", "playing", 215000, full), key{State: "playing", Song: "T — A"}},
+		{"歌名为空而时长非零：不附", sp("", "playing", 215000, full), key{State: "playing", NoSong: true}},
+		{"底栏不在而时长非零：不附", sp("", "playing", 215000, `{"widget":false,"input":true,"max":"215000","button":true}`), key{State: "playing", NoSong: true}},
+		{"底栏在而进度条不在", sp("", "paused", 0, noInput), key{State: "paused 无进度条", NoSong: true}},
+		{"进度条在而 max 为 \"0\"", sp("", "paused", 0, max0), key{State: `paused max="0"`, NoSong: true}},
+		{"max 为空串", sp("", "paused", 0, `{"widget":true,"input":true,"max":"","button":true}`), key{State: `paused max=""`, NoSong: true}},
+		{"max 认不出（页面 Number 得 NaN、序列化为 null）", `{"ok":true,"title":"","durationMs":null,"state":"paused","dom":{"widget":true,"input":true,"max":"abc","button":true}}`, key{State: `paused max="abc"`, NoSong: true}},
+		{"播放按钮不在", sp("", "missing", 0, `{"widget":true,"input":true,"max":"0","button":false}`), key{State: `missing max="0"`, NoSong: true}},
+		{"底栏不在而进度条在", sp("", "paused", 0, `{"widget":false,"input":true,"max":"0","button":true}`), key{State: `paused 无底栏 max="0"`, NoSong: true}},
+		{"三项都不在", sp("", "missing", 0, `{"widget":false,"input":false,"max":null,"button":false}`), key{State: "missing 无底栏 无进度条", NoSong: true}},
+		{"歌名在而进度条不在", sp("T", "playing", 0, noInput), key{State: "playing 无进度条", Song: "T — A"}},
+		{"不带 dom 的旧读数照旧", sp("", "paused", 0, ""), key{State: "paused", NoSong: true}},
+		{"快照失败而带 dom", `{"ok":false,"err":"x","dom":` + noInput + `}`, key{State: "<快照失败>"}},
 	})
+	a, b := spotifyView(json.RawMessage(sp("", "paused", 0, noInput))), spotifyView(json.RawMessage(sp("", "paused", 0, max0)))
+	if a.key == b.key || a.Detail != b.Detail {
+		t.Errorf("进度条不存在与 max 为 0 应分段、时长说明相同：%+v / %+v", a, b)
+	}
+}
+
+// 一拍求值的回复 → 读数 → JSONL 一行：dom 四项照记，max 原文不解析；快照自身失败连同 dom 照记；求值出错、空回复、
+// 不是 JSON 的记在 err、没有 dom。
+//
+// 变异自证（2026-12-02）：parseSpotify 解析失败时不记 err（返回零值）时「空回复」「不是 JSON」两例变红；不截断 max
+// 时「max 超长」一例变红；还原后转绿。
+func TestParseSpotify(t *testing.T) {
+	snap := `"ok":true,"err":"","title":"","artists":[],"cover":"","durationMs":0,"positionMs":0,"state":"paused"`
+	long := strings.Repeat("9", maxRawBytes+1)
+	for _, c := range []struct {
+		name, out string
+		err       error
+		want      string // JSONL 一行里应有的片段
+		wantErr   string // 空串为应无 err
+	}{
+		{"各项都在", `{"ok":true,"err":"","title":"T","artists":["A"],"cover":"c","durationMs":215000,"positionMs":5,"state":"playing","dom":{"widget":true,"input":true,"max":"215000","button":true}}`, nil,
+			`"title":"T","artists":["A"],"cover":"c","durationMs":215000,"positionMs":5,"state":"playing","dom":{"widget":true,"input":true,"max":"215000","button":true}`, ""},
+		{"底栏在而进度条不在", `{` + snap + `,"dom":{"widget":true,"input":false,"max":null,"button":true}}`, nil, `"dom":{"widget":true,"input":false,"max":null,"button":true}`, ""},
+		{"max 为 \"0\"", `{` + snap + `,"dom":{"widget":true,"input":true,"max":"0","button":true}}`, nil, `"dom":{"widget":true,"input":true,"max":"0","button":true}`, ""},
+		{"max 为空串", `{` + snap + `,"dom":{"widget":true,"input":true,"max":"","button":true}}`, nil, `"dom":{"widget":true,"input":true,"max":"","button":true}`, ""},
+		{"max 带空白原样", `{` + snap + `,"dom":{"widget":true,"input":true,"max":" 0 ","button":true}}`, nil, `"max":" 0 "`, ""},
+		{"播放按钮不在", `{` + snap + `,"dom":{"widget":true,"input":true,"max":"0","button":false}}`, nil, `"button":false}`, ""},
+		{"max 超长截断", `{` + snap + `,"dom":{"widget":true,"input":true,"max":"` + long + `","button":true}}`, nil, `"max":"` + long[:maxRawBytes] + `"`, ""},
+		{"快照失败照记 dom", `{"ok":false,"err":"boom","dom":{"widget":false,"input":false,"max":null,"button":false}}`, nil, `"ok":false,"err":"boom"`, "boom"},
+		{"求值出错", "", errors.New("evaluation exception: x"), `"ok":false`, "evaluation exception: x"},
+		{"空回复", "", nil, `"ok":false`, "回复解析失败"},
+		{"不是 JSON", "x", nil, `"ok":false`, "回复解析失败"},
+	} {
+		rd := parseSpotify(c.out, c.err)
+		ln := string(encodeLine(record{Src: "spotify", T: testT, R: marshalBounded(rd)}))
+		if !strings.Contains(ln, c.want) {
+			t.Errorf("%s：一行里缺 %.120s\n%.400s", c.name, c.want, ln)
+		}
+		if (c.wantErr == "") != (rd.Err == "") || !strings.Contains(rd.Err, c.wantErr) {
+			t.Errorf("%s：err=%q，期望含 %q", c.name, rd.Err, c.wantErr)
+		}
+		if hasDOM := strings.Contains(ln, `"dom":`); hasDOM != strings.Contains(c.out, `"dom":`) {
+			t.Errorf("%s：dom 有无不符\n%s", c.name, ln)
+		}
+	}
 }
 
 func TestCloudmusicView(t *testing.T) {
@@ -430,24 +508,52 @@ func TestPickNowPlayingInSync(t *testing.T) {
 	}
 }
 
+// 照抄的 snapshotJS 与两个图标常量与生产逐字相同；每拍的表达式内嵌 snapshotJS 原样，存在性所用的三个选择器各在
+// snapshotJS 里出现一次、在存在性部分出现一次。
+//
+// 变异自证（2026-12-02）：本工具 snapshotJS 改动一字时第一处变红；iconPausedPrefix 改动一字时第二处变红；存在性部分的
+// 进度条选择器改为 '[data-testid="progress-bar"] input' 时末一处变红；还原后转绿。
+func TestSpotifySnapshotJSInSync(t *testing.T) {
+	const rel = "player/spotify/cdp/client.go"
+	if p, mine := funcSource(t, filepath.Join("..", "..", rel), "snapshotJS"), funcSource(t, "spotify.go", "snapshotJS"); p != mine {
+		t.Errorf("snapshotJS 与生产不是逐字相同：\n生产 %s\n本工具 %s", p, mine)
+	}
+	for name, mine := range map[string]string{"iconPlayingPrefix": iconPlayingPrefix, "iconPausedPrefix": iconPausedPrefix} {
+		if prod := prodString(t, rel, name); prod != mine {
+			t.Errorf("%s 与 %s 不同步：\n生产 %s\n本工具 %s", name, rel, prod, mine)
+		}
+	}
+	expr := spotifyExpr()
+	if !strings.Contains(expr, "JSON.parse("+snapshotJS()+")") {
+		t.Errorf("表达式未内嵌 snapshotJS 原样：%s", expr)
+	}
+	for _, sel := range []string{`'[data-testid="now-playing-widget-v2"]'`, `'[data-testid="playback-progressbar"] input'`, `'[data-testid="control-button-playpause"]'`} {
+		if n := strings.Count(expr, sel); n != 2 {
+			t.Errorf("选择器 %s 在表达式里出现 %d 次，期望 2（snapshotJS 与存在性各一次）", sel, n)
+		}
+	}
+}
+
 // qqCheck.check 照抄的是 ReadAllMetadata 与 ssoFromBuf 里这几处读取；生产改了它们，本用例提醒跟着改。
+//
+// 变异自证（2026-12-03）：生产结构 1 的歌手改读 128 个码元、readFull 的读满判据改为 r != 0 || got > 0 时各报一处，还原后转绿。
 func TestQQCheckInSync(t *testing.T) {
 	prod := filepath.Join("..", "..", "player", "qqmusic", "mem.go")
 	for name, wants := range map[string][]string{
 		"ReadAllMetadata": {
 			"buf := m.ReadBytes(addr, 24)",
 			"namePtr := m.ReadUint32(struct1 + m.offsets.NameOff)",
-			"name1 = m.ReadWideString(uintptr(namePtr), 256)",
+			"name1, _ = m.ReadWideString(uintptr(namePtr), 256)",
 			"singerPtr := m.ReadUint32(struct1 + m.offsets.SingerOff)",
-			"singer1 = m.ReadWideString(uintptr(singerPtr), 256)",
+			"singer1, _ = m.ReadWideString(uintptr(singerPtr), 256)",
 			"name1 = extractSSO(struct1 + m.offsets.NameOff)",
 			"singer1 = extractSSO(struct1 + m.offsets.SingerOff)",
 			"songId = m.ReadUint32(struct1 + m.offsets.SongIDOff)",
 			"struct2 := uintptr(m.ReadUint32(m.qqmusicDllBase + m.offsets.Struct2Ptr))",
 			"namePtr := m.ReadUint32(struct2 + 0x64)",
-			"name2 = m.ReadWideString(uintptr(namePtr), 256)",
+			"name2, _ = m.ReadWideString(uintptr(namePtr), 256)",
 			"singerPtr := m.ReadUint32(struct2 + 0x68)",
-			"singer2 = m.ReadWideString(uintptr(singerPtr), 256)",
+			"singer2, _ = m.ReadWideString(uintptr(singerPtr), 256)",
 		},
 		"ssoFromBuf": {
 			"if capacity > 15 {",
@@ -455,7 +561,8 @@ func TestQQCheckInSync(t *testing.T) {
 			"if ptr := binary.LittleEndian.Uint32(buf[0x00:0x04]); ptr > 0x10000 {",
 			"readHeap(ptr, length)",
 		},
-		"ReadWideString": {"buf := m.ReadBytes(addr, maxLen*2)"},
+		"ReadWideString": {"return ReadWide(m.readFull, addr, maxLen)"},
+		"readFull":       {"return buf, r != 0 && got == uintptr(n)"},
 	} {
 		src := funcSource(t, prod, name)
 		for _, w := range wants {

@@ -2,7 +2,7 @@ package qqmusic
 
 // 本文件只测会话一侧写详情结果的三个纯函数（设计 §6.4 第 2 步「交接」、§6.9）：applyDetail 在 fetchCoverURL 返回之后按所查
 // 编号与状态转移决定写不写，exhaustDetail 在补取窗口用尽时把尚无记为已失败，unconfirmedDetail 决定会话一侧打不打「核验不过」
-// 的 Detail。runSession 里的调用处由 assocwiring_test.go 守形状，控制流由 detailhandoff_test.go 复述。
+// 的 Detail。runSession 里的调用处由 assocwiring_test.go 守形状，会话级的行为由 detailhandoff_test.go 在真 runSession 上守。
 
 import "testing"
 
@@ -20,8 +20,8 @@ func detailKey(d songDetail) songKey {
 // 状态转移：尚无 → 已得或已失败；已失败 → 已得。已得不被覆盖（已失败与另一个已得都不行），已失败到已失败不写（seen 不换），
 // 所给为尚无不写。所查编号与 k 的不同（上一首的 songid、songmid 不同、v20.05 的结构体伪 songid）一律不写。写与不写，gen、reopen
 // 与其余字段都原样。
-// 变异自证（实测）：允许已得被已失败覆盖，「已得 + 已失败」红；不比所查编号，所查编号不同的六例红（TestDetailHandoffGenIsolation
-// 同红）。
+// 变异自证（实测）：允许已得被已失败覆盖，「已得 + 已失败」红；不比所查编号，所查编号不同的六例红（#220 之后的副本里实测
+// TestDetailHandoffBackfillSwitchesIDs 同红；TestDetailHandoffGenIsolation 不再红：上一首迟到的封面结果先被作废拦下）。
 func TestApplyDetail(t *testing.T) {
 	v2005 := songKey{gen: 3, reopen: 2, songMid: "MidA", name: "百"} // v20.05：结构体 songid 是伪值，assocKey 只记 songmid
 	for _, c := range []struct {

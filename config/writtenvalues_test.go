@@ -20,6 +20,10 @@ import (
 
 // TestClampPollsKeepsWritten 越界的全局与 per-player poll：运行值照旧钳制，写下的值保留原值；
 // 未设覆盖的播放器继承全局写下的值（不是全局钳制后的值）。
+//
+// 变异自证（实测）：clampPolls 全局一支不调 noteWritten → 全局写下值与 qqmusic 继承的写下值得 10 而红；每播放器
+// 一支不调 noteWritten → kugou-poll 写下值得 2000 而红；WrittenPlayerPoll 对无覆盖的播放器不取全局写下值 →
+// qqmusic 一项得 10 而红。
 func TestClampPollsKeepsWritten(t *testing.T) {
 	cfg := Config{
 		Poll: 5,
@@ -76,6 +80,9 @@ func TestClampPollsInRangeLeavesNoRecord(t *testing.T) {
 }
 
 // TestClampAudioNormalizeKeepsWritten 越界的 target / max-gain：运行值照旧钳制，写下的值保留原值。
+//
+// 变异自证（实测）：clampAudioNormalize 的 target 一支或 max-gain 一支不调 noteWritten → 对应写下值得钳制后的
+// 0 而红。
 func TestClampAudioNormalizeKeepsWritten(t *testing.T) {
 	cfg := Config{AudioNormalizeTarget: 10, AudioNormalizeMaxGain: -5}
 	clampAudioNormalize(&cfg)

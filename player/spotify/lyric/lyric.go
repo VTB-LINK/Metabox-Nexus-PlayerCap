@@ -5,6 +5,9 @@
 //   - 带 Bearer 时有歌词的曲目都能取：`/color-lyrics/v2/track/<base62 id>` 200，**连 /image/ 段都不需要**；
 //     平台没有歌词的曲目回 404（2026-10-13 真机日志，见 IsNotFound）；
 //   - 不带 Bearer 一律 401，与 cookie 无关（HTTP-only cookie 在这一路上不被接受）；
+//   - 缺 app-platform 头回 400，且取值受校验：WebPlayer、Win32_x86_64 均 200，随意取值 400（2026-12-03，1.3.12.2781）；
+//   - Go 侧直发时 User-Agent 须是浏览器形态：Go 默认的 Go-http-client 被 Spotify 边缘回 403（正文 Forbidden），
+//     换成页面的 UA 即 200；cookie、client-token、spotify-app-version 都不需要（同日实测）；
 //   - syncType 实测全部是 LINE_SYNCED，lines[].syllables 恒为空数组。
 //
 // **逐字（syllables）有意不使用**：真机上没抓到任何一份 SYLLABLE_SYNCED 的样本，其
@@ -29,6 +32,10 @@ import (
 // endpoint 是歌词端点。format=json 与 market=from_token 照抄 App 自己的请求（实测原样可用）；
 // vocalRemoval=false 是 App 每次都带的开关，保持同形以免将来服务端按它分流。
 const endpoint = "https://spclient.wg.spotify.com/color-lyrics/v2/track/%s?format=json&vocalRemoval=false&market=from_token"
+
+// DefaultAppPlatform 是没抓到页面的 app-platform 头时用的兜底值（缺这个头服务端回 400）。取 WebPlayer 是因为
+// 1.3.12.2781 的 App 自己发的就是它（2026-12-03 实测；1.3.4.258 发的是 Win32_x86_64，两值现在都 200）。
+const DefaultAppPlatform = "WebPlayer"
 
 // maxBodyBytes 是响应体上限。真机歌词 JSON 在 2~8KB 量级，256KB 足够宽容又能挡住异常响应。
 const maxBodyBytes = 256 * 1024
@@ -96,9 +103,11 @@ func TrackIDFromURI(uri string) string {
 	return id
 }
 
-// Fetch 取一份歌词。token 是页面上抓到的 Bearer（形如 "Bearer BQ..."）；
-// platform / version 是同源抓到的两个请求头，可为空。
-func Fetch(trackID, token, platform, version string, timeout time.Duration) (*Response, error) {
+// Fetch 在 Go 侧直取一份歌词（取词的第一层，自 #264 起停用，见 spotify.go 的 fetchLyricsWithSource）。
+// token 是页面上抓到的 Bearer（形如 "Bearer BQ..."）；platform / version 是同源抓到的两个请求头，platform 为空时用
+// DefaultAppPlatform，version 为空不发；userAgent 是页面的 User-Agent（cdp.Client.UserAgent），为空时发出的是
+// Go 默认的 UA，会被回 403。代理只认环境变量（http.DefaultTransport），不随系统代理与 Spotify 的代理设置。
+func Fetch(trackID, token, platform, version, userAgent string, timeout time.Duration) (*Response, error) {
 	if trackID == "" {
 		return nil, i18n.Errorf("empty track id")
 	}
@@ -111,11 +120,15 @@ func Fetch(trackID, token, platform, version string, timeout time.Duration) (*Re
 	}
 	req.Header.Set("Authorization", token)
 	req.Header.Set("Accept", "application/json")
-	if platform != "" {
-		req.Header.Set("app-platform", platform)
+	if platform == "" {
+		platform = DefaultAppPlatform
 	}
+	req.Header.Set("app-platform", platform)
 	if version != "" {
 		req.Header.Set("spotify-app-version", version)
+	}
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
 	}
 
 	client := &http.Client{Timeout: timeout}

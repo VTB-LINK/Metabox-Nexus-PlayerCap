@@ -7,7 +7,7 @@ package qqmusic
 //      命中后清零显示行并保留提示原文进 lyricPrint.hint；且先判定提示再判定 #248 waitLocal 未决态；
 //   3. 换歌拍与补取拍两条路径经 emitNoLyrics 发出空 all_lyrics 与 index:-1 的 lyric_update，Text 原样保留提示句（不含歌名行）。
 //
-// 变异自证（在隔离临时副本中实测变红，详见 task-4-report.md）：
+// 变异自证（在隔离临时副本中实测变红）：
 //   - 删掉 scanLRC 的三段冒号分支 → 三段冒号提示语用例因 Text=="" 而红；
 //   - lyricState.refresh 去掉 pureMusicHint → 全部提示语被当作第 0 行歌词而红；
 //   - emitNoLyrics 忽略 hint 传空串 "" → Text 断言全红；

@@ -3,6 +3,7 @@ package qqmusic
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,10 +25,23 @@ import (
 // **必须有超时**：不设 Timeout 字段的 http.Client 其 Timeout 零值为 0，走 DefaultTransport（只有
 // DialContext 30s + TLSHandshakeTimeout 10s，无 ResponseHeaderTimeout）——握手成功但对端
 // 不再吐数据时（强制门户 / 挂死透明代理照常 ACK 但不转发），Do()/io.ReadAll 无界阻塞。
-// 而 fetchLRC / fetchCoverURL 在 qqmusic.go 的 poll 循环体内**同步**调用，卡死后该
-// goroutine 再也回不到 StopCh 检查；更坏的是 router 对卡死的 playing 状态永不过期，
-// qqmusic 会变成 activeNames 里的永久幽灵，只能重启进程恢复。10s 足够覆盖慢网络。
+// fetchLRC / fetchCoverURL 在 fetchJobs 的尝试 goroutine 里执行（#220），随会话 ctx 取消；超时仍是必须的：
+// 没有它，卡住的尝试一直在飞，这首歌不再补取（补取块在有尝试在飞时不发起下一次）；读取者的编号兜底请求
+// （fetchSongMidByID、fetchSongIDByMid，不带会话 ctx）同样只靠它返回。10s 足够覆盖慢网络。
 var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// readBody 读完取词、取封面请求的响应体。ctx 已取消（读的期间或读完之后）即返回 ctx.Err()：尝试已作废，调用方不解析、不写日志、
+// 不上报（设计 §6.2、§6.9）；读取出错即返回该错误，不拿读到的部分去解析。
+func readBody(ctx context.Context, r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(r)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, i18n.Errorf("read: %w", err)
+	}
+	return body, nil
+}
 
 // errNotCiphertext 表示输入**根本不是** QRC 密文（连 hex 或 DES 分组长度都不满足），
 // 区别于「确实是密文、但解不开」。这两类必须区分对待：
@@ -380,9 +394,9 @@ func isHexString(s string) bool {
 
 // fetchLRCBySongMid 使用老版 fcg API 通过 songMid 获取歌词（无需认证）
 // 适用于 v20.05: fcg_query_lyric_new.fcg?songmid=<MID>&format=json&nobase64=1
-func fetchLRCBySongMid(songMid string, durationMs uint32) ([]lyricLine, string, string, error) {
+func fetchLRCBySongMid(ctx context.Context, songMid string, durationMs uint32) ([]lyricLine, string, string, error) {
 	url := "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=" + songMid + "&g_tk=5381&format=json&nobase64=1"
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, "", "", i18n.Errorf("create request: %w", err)
 	}
@@ -394,7 +408,10 @@ func fetchLRCBySongMid(songMid string, durationMs uint32) ([]lyricLine, string, 
 		return nil, "", "", i18n.Errorf("http request: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBody(ctx, resp.Body)
+	if err != nil {
+		return nil, "", "", err
+	}
 
 	var fcgResp struct {
 		Retcode int    `json:"retcode"`
@@ -421,9 +438,9 @@ func fetchLRCBySongMid(songMid string, durationMs uint32) ([]lyricLine, string, 
 
 // fetchLRC fetches lyrics using QQ Music's native client API (musicu.fcg)
 // When songMid is non-empty (v20.05), uses fcg_query_lyric_new.fcg instead.
-func fetchLRC(songID uint32, songMid string, cookie string, durationMs uint32) ([]lyricLine, string, string, error) {
+func fetchLRC(ctx context.Context, songID uint32, songMid string, cookie string, durationMs uint32) ([]lyricLine, string, string, error) {
 	if songMid != "" {
-		return fetchLRCBySongMid(songMid, durationMs)
+		return fetchLRCBySongMid(ctx, songMid, durationMs)
 	}
 	// Build the same request QQ Music client sends internally
 	payload := map[string]interface{}{
@@ -452,7 +469,7 @@ func fetchLRC(songID uint32, songMid string, cookie string, durationMs uint32) (
 	}
 
 	jsonPayload, _ := json.Marshal(payload)
-	req, err := http.NewRequest("POST", "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(jsonPayload))
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(jsonPayload))
 	if err != nil {
 		return nil, "", "", i18n.Errorf("create request: %w", err)
 	}
@@ -469,7 +486,10 @@ func fetchLRC(songID uint32, songMid string, cookie string, durationMs uint32) (
 		return nil, "", "", i18n.Errorf("http request: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBody(ctx, resp.Body)
+	if err != nil {
+		return nil, "", "", err
+	}
 
 	var musicuResp musicuResponse
 	if err := json.Unmarshal(body, &musicuResp); err != nil {
@@ -931,13 +951,20 @@ type songDetailResponse struct {
 // fetchCoverURLBySongMid 通过 songMid 获取封面 URL（v20.05 使用）
 // 使用 fcg_play_single_song.fcg?songmid=<MID> 获取 album mid 后构建封面 URL。
 // 另从同一响应经 detailFromSingle 核验并交出 songid（设计 §6.4 第 2 步）；封面的取用不看核验结果。
-func fetchCoverURLBySongMid(songMid string) (string, songDetail) {
-	resp, err := httpClient.Get("https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=" + songMid + "&g_tk=5381&format=json")
+func fetchCoverURLBySongMid(ctx context.Context, songMid string) (string, songDetail) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid="+songMid+"&g_tk=5381&format=json", nil)
+	if err != nil {
+		return "", songDetail{state: detailFailed}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", songDetail{state: detailFailed}
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBody(ctx, resp.Body)
+	if err != nil {
+		return "", songDetail{state: detailFailed}
+	}
 
 	var result struct {
 		Code int `json:"code"`
@@ -1006,7 +1033,7 @@ func fetchSongIDByMid(mid string) (uint32, error) {
 // fetchSongMidByID 按 songid 查 songmid：与 fetchCoverURL 同一请求（get_song_detail_yqq），经 detailFromTrack 核验，
 // 不是已得即报错。供读取者在会话的封面请求已失败时兜底（设计 §6.4 第 2 步「兜底」）。
 func fetchSongMidByID(songID uint32) (string, error) {
-	detail, err := fetchSongDetail(songID)
+	detail, err := fetchSongDetail(context.Background(), songID)
 	if err != nil {
 		return "", err
 	}
@@ -1019,7 +1046,7 @@ func fetchSongMidByID(songID uint32) (string, error) {
 }
 
 // fetchSongDetail 按 songid 请求 get_song_detail_yqq 并解析响应；请求失败、JSON 解不开报错，code 由调用方判。
-func fetchSongDetail(songID uint32) (*songDetailResponse, error) {
+func fetchSongDetail(ctx context.Context, songID uint32) (*songDetailResponse, error) {
 	payload := map[string]interface{}{
 		"comm": map[string]interface{}{
 			"ct": 19,
@@ -1035,7 +1062,7 @@ func fetchSongDetail(songID uint32) (*songDetailResponse, error) {
 	}
 
 	jsonPayload, _ := json.Marshal(payload)
-	req, err := http.NewRequest("POST", "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(jsonPayload))
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://u.y.qq.com/cgi-bin/musicu.fcg", bytes.NewReader(jsonPayload))
 	if err != nil {
 		return nil, i18n.Errorf("http request: %w", err)
 	}
@@ -1047,7 +1074,10 @@ func fetchSongDetail(songID uint32) (*songDetailResponse, error) {
 		return nil, i18n.Errorf("http request: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBody(ctx, resp.Body)
+	if err != nil {
+		return nil, err
+	}
 
 	var detail songDetailResponse
 	if err := json.Unmarshal(body, &detail); err != nil {
@@ -1061,11 +1091,11 @@ func fetchSongDetail(songID uint32) (*songDetailResponse, error) {
 // Returns the cover URL (800x800) or empty string on failure, and the other id taken from the same response and
 // verified against the queried one (detailFromTrack / detailFromSingle, design §6.4 step 2). The cover does not
 // depend on the verification.
-func fetchCoverURL(songID uint32, songMid string) (string, songDetail) {
+func fetchCoverURL(ctx context.Context, songID uint32, songMid string) (string, songDetail) {
 	if songMid != "" {
-		return fetchCoverURLBySongMid(songMid)
+		return fetchCoverURLBySongMid(ctx, songMid)
 	}
-	detail, err := fetchSongDetail(songID)
+	detail, err := fetchSongDetail(ctx, songID)
 	if err != nil {
 		return "", songDetail{state: detailFailed}
 	}

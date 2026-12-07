@@ -1,11 +1,17 @@
 package qqmusic
 
 // 本文件只测换歌前进度归零的暂扣（#202，doc/design/qqmusic-switch-zero-design.md）：判定函数 startsHold 与
-// 暂扣状态 switchHold，经 sessionreplay_test.go 的复述回放设计 §7.3 的各组情形（S 组：暂扣与放行；F 组：补取
-// 的重读；C 组：认领的重读），并以源码扫描钉住 runSession 里的接线形状（§7.4）。
+// 暂扣状态 switchHold，经 sessionreplay_test.go 的会话夹具（真 runSession）回放设计 §7.3 的各组情形（S 组：暂扣与
+// 放行；F 组：补取与暂扣；补取与认领处取词之后重读的 F1～F4、F6 与 C 组随 #220 删去重读一并删去），并以源码扫描钉住
+// runSession 里的接线形状（§7.4）。
 //
-// 变异在一份分离的工作区副本里逐条注入、跑完即还原，结果记在各用例的注释里（均实测）。「复述里」指只改
-// sessionreplay_test.go 的复述（runSession 里对应的写法由文件末的源码扫描守形状）；未注明的改的是 qqmusic.go。
+// 变异在一份隔离副本里逐条注入、跑完即删，结果记在各用例的注释里（均实测）。注明「qqmusic.go 里」的改的是 runSession
+// 本身（#220 起回放跑在真会话上，原先「复述里」的各条在 runSession 里复测，另记文件末的源码扫描是否同报）；未注明的
+// 改的是 qqmusic.go 里被调用的函数（startsHold、switchHold 等）。
+//
+// #220（取词改为异步）之后，S 组认领新歌的预期只差 doc/design/qqmusic-async-fetch-220-design.md §6.8 写明的一处：认领拍只发
+// 空的 all_lyrics（位置照旧），歌词与第 0 行（N 为 index:-1）在下一拍（取词桩耗时为 0）落地、位置为锚点插值（多一拍）。
+// 序列里每次认领因此多一条 all，按序号核对的事件随之后移。F 组按异步流程改写（各例注释）。
 
 import (
 	"fmt"
@@ -70,7 +76,7 @@ func firstTick(ms int) int { return (ms + tick - 1) / tick * tick }
 // evFrom 返回不早于 ms 那一拍发出的事件。
 func evFrom(r *replay, ms int) []replayEvent {
 	var out []replayEvent
-	for _, e := range r.evs {
+	for _, e := range r.events() {
 		if e.ms >= ms {
 			out = append(out, e)
 		}
@@ -185,23 +191,24 @@ func TestSwitchHoldTiming(t *testing.T) {
 // ---------------------------------------------------------------- 回放：暂扣与放行（S 组）
 
 // TestReplaySwitchZeroAbsorbed：录音里的 8 次归零（§7.3 S1）。上一首在 80s，T 读数归零、歌名未变，间隔之后歌名
-// 换成 B（读数 0）。期望：从 T 到认领 B 之间上一首没有任何事件，B 在间隔之后的第一拍认领、第 0 行同拍。上一首
-// 取有歌词的 A 与无歌词的 N 各一组。
+// 换成 B（读数 0）。期望：从 T 到认领 B 之间上一首没有任何事件，B 在间隔之后的第一拍认领（#220 起认领拍的 all_lyrics
+// 为空，歌词与第 0 行在下一拍）。上一首取有歌词的 A 与无歌词的 N 各一组。
 //
 // 变异自证（均实测），以下各条都使 14 个子例全红：step 的触发恒假（不暂扣：上一首在 T 发 resume(0)，有歌词时另有
-// 第 0 行）；drop 不清空（认领之后仍在暂扣，B 的第 0 行推到放行拍）；复述里暂扣判定挪到换歌分支之前（B 的认领推到
-// 放行拍）；复述里认领不调 drop。
+// 第 0 行）；drop 不清空（认领之后仍在暂扣，B 的第 0 行推到放行拍）；qqmusic.go 里暂扣判定挪到换歌分支之前（B 的认领推到
+// 放行拍）；qqmusic.go 里认领不调 drop。这两条文件末的源码扫描同报。
 func TestReplaySwitchZeroAbsorbed(t *testing.T) {
 	const T = 3100
 	for _, old := range []string{"A", "N"} {
 		for _, gap := range []int{31, 51, 60, 61, 62, 105, 249} {
 			t.Run(fmt.Sprintf("%s 间隔 %dms", old, gap), func(t *testing.T) {
-				r := newReplay(-0.4, zeroSongs())
+				r := newReplay(t, -0.4, zeroSongs())
 				r.run(0, T+gap+600, tick, segs(playTo(t, old, 80000, T), seg{T, old, 0, false}, seg{T + gap, "B", 0, false}))
 				claim := firstTick(T + gap)
-				evs := expectFrom(t, r, T, "all lu0")
+				evs := expectFrom(t, r, T, "all all lu0")
 				expectAt(t, evs[0], "all_lyrics", "B", claim, 0)
-				expectAt(t, evs[1], "lyric_update", "B", claim, -1)
+				expectAt(t, evs[1], "all_lyrics", "B", claim+tick, float32(tick)/1000)
+				expectAt(t, evs[2], "lyric_update", "B", claim+tick, -1)
 			})
 		}
 	}
@@ -216,14 +223,14 @@ func TestReplaySwitchZeroNameAtReleaseTick(t *testing.T) {
 	const T = 5000
 	base := seg{0, "A", 80000 - (T - 50), true}
 
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+800, 50, segs(base, seg{T, "A", 0, false}, seg{T + 400, "B", 0, false}))
-	evs := expectFrom(t, r, T, "all lu0")
+	evs := expectFrom(t, r, T, "all all lu0")
 	expectAt(t, evs[0], "all_lyrics", "B", T+400, 0)
 
-	r = newReplay(-0.4, zeroSongs())
+	r = newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+800, 50, segs(base, seg{T, "A", 0, false}, seg{T + 450, "B", 0, false}))
-	evs = expectFrom(t, r, T, "resume lu0 all lu0")
+	evs = expectFrom(t, r, T, "resume lu0 all all lu0")
 	expectAt(t, evs[0], "playback_resume", "A", T+400, 0)
 	expectAt(t, evs[1], "lyric_update", "A", T+400, -1)
 	expectAt(t, evs[2], "all_lyrics", "B", T+450, 0)
@@ -239,10 +246,10 @@ func TestReplaySwitchZeroConfirmWindow(t *testing.T) {
 	cases := []struct {
 		gap  int
 		want string
-	}{{390, "all lu0"}, {410, "resume lu0 all lu0"}}
+	}{{390, "all all lu0"}, {410, "resume lu0 all all lu0"}}
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("间隔 %dms", c.gap), func(t *testing.T) {
-			r := newReplay(-0.4, zeroSongs())
+			r := newReplay(t, -0.4, zeroSongs())
 			r.run(0, T+1000, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", 0, false}, seg{T + c.gap, "B", 0, false}))
 			evs := expectFrom(t, r, T, c.want)
 			if c.gap == 410 {
@@ -260,11 +267,11 @@ func TestReplaySwitchZeroConfirmWindow(t *testing.T) {
 // 现行在 T 发 resume，T + 1s 后另有一对暂停与恢复（#172）。
 //
 // 变异自证（均实测）：step 的触发恒假，本例红（resume 在 T，随后另有一对暂停与恢复）；暂扣时长改为 300ms，红；
-// 复述里放行拍不复位行号，红（resume 之后没有第 0 行）；复述里暂扣的拍照样更新读数与锚点，红（放行拍读数等于
-// 上一次读数，不发 resume）。
+// qqmusic.go 里放行拍不复位行号，红（resume 之后没有第 0 行）；qqmusic.go 里暂扣的拍照样更新读数与锚点，红（放行拍读数等于
+// 上一次读数，不发 resume），源码扫描同报。
 func TestReplaySwitchZeroDragToStart(t *testing.T) {
 	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+3000, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", 300, false}, seg{T + 1200, "A", 1368, true}))
 	evs := expectFrom(t, r, T, "resume lu0")
 	expectAt(t, evs[0], "playback_resume", "A", T+403, 0.3)
@@ -274,11 +281,11 @@ func TestReplaySwitchZeroDragToStart(t *testing.T) {
 // TestReplaySwitchZeroLoopToStart：单曲循环回到开头（§7.3 S5，录音的形状：停 2072ms，首步 1648）。期望：放行拍
 // resume(0) 与第 0 行；距放行拍超过 1s 的第一拍判暂停（#172 的误判照旧、晚约 0.4s）；首步那一拍判恢复。
 //
-// 变异自证（均实测）：step 的触发恒假，本例红（resume 在 T、pause 在 T + 1023）；暂扣时长改为 300ms、复述里放行拍
-// 不复位行号、复述里暂扣的拍照样更新读数与锚点，各自红。
+// 变异自证（均实测）：step 的触发恒假，本例红（resume 在 T、pause 在 T + 1023）；暂扣时长改为 300ms、qqmusic.go 里放行拍
+// 不复位行号、qqmusic.go 里暂扣的拍照样更新读数与锚点，各自红；后一条源码扫描同报。
 func TestReplaySwitchZeroLoopToStart(t *testing.T) {
 	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+2500, tick, segs(playTo(t, "A", 188000, T), seg{T, "A", 0, false}, seg{T + 2077, "A", 1648, true}))
 	evs := expectFrom(t, r, T, "resume lu0 pause resume")
 	expectAt(t, evs[0], "playback_resume", "A", T+403, 0)
@@ -298,7 +305,7 @@ func TestReplaySwitchZeroBand(t *testing.T) {
 	}{{1000, T}, {999, T + 403}, {1500, T}, {30000, T}}
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("拖到 %dms", c.to), func(t *testing.T) {
-			r := newReplay(-0.4, zeroSongs())
+			r := newReplay(t, -0.4, zeroSongs())
 			r.run(0, T+900, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", c.to, false}))
 			expectAt(t, r.find(t, "playback_resume", 0), "playback_resume", "A", c.want, float32(c.to)/1000)
 		})
@@ -323,7 +330,7 @@ func TestReplaySwitchZeroShortBack(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newReplay(-0.4, zeroSongs())
+			r := newReplay(t, -0.4, zeroSongs())
 			r.run(0, c.T+1000, tick, segs(playTo(t, "A", c.from, c.T), seg{c.T, "A", c.to, false}))
 			evs := expectFrom(t, r, c.T, c.want)
 			if c.want != "" {
@@ -336,10 +343,10 @@ func TestReplaySwitchZeroShortBack(t *testing.T) {
 // TestReplaySwitchZeroDragWhilePaused：暂停中拖回开头（§7.3 S8）。期望：放行拍 resume(0.300) 判恢复、第 0 行；
 // 读数不动，距放行拍超过 1s 再判暂停。
 //
-// 变异自证（均实测）：step 的触发恒假，本例红（resume 在 T）；暂扣时长改为 300ms、复述里放行拍不复位行号，各自红。
+// 变异自证（均实测）：step 的触发恒假，本例红（resume 在 T）；暂扣时长改为 300ms、qqmusic.go 里放行拍不复位行号，各自红。
 func TestReplaySwitchZeroDragWhilePaused(t *testing.T) {
 	const T = 2015
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+1500, tick, segs(seg{0, "A", 50000, false}, seg{T, "A", 300, false}))
 	if e := r.find(t, "playback_pause", 0); e.ms >= T {
 		t.Fatalf("拖动之前应已判暂停：%v", e)
@@ -351,12 +358,12 @@ func TestReplaySwitchZeroDragWhilePaused(t *testing.T) {
 
 // TestReplaySwitchZeroWhilePaused：上一首已判暂停时换歌、读数先归零（§7.3 S9）。期望：上一首没有事件，认领 B。
 //
-// 变异自证（均实测）：step 的触发恒假，本例红（A 的 resume(0) 与第 0 行）；复述里暂扣判定挪到换歌分支之前，红。
+// 变异自证（均实测）：step 的触发恒假，本例红（A 的 resume(0) 与第 0 行）；qqmusic.go 里暂扣判定挪到换歌分支之前，红。
 func TestReplaySwitchZeroWhilePaused(t *testing.T) {
 	const T = 2015
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+600, tick, segs(seg{0, "A", 50000, false}, seg{T, "A", 0, false}, seg{T + 61, "B", 0, false}))
-	evs := expectFrom(t, r, T, "all lu0")
+	evs := expectFrom(t, r, T, "all all lu0")
 	expectAt(t, evs[0], "all_lyrics", "B", T+62, 0)
 }
 
@@ -364,13 +371,13 @@ func TestReplaySwitchZeroWhilePaused(t *testing.T) {
 // T + 186 读数变为 X。放行拍（T + 403）读数低于 80000 即按回跳补发；不低于交给前跳判据（经过时间 434ms，门槛
 // 80000 + 434 + 2000 = 82434），接着走不发事件。
 //
-// 变异自证（均实测，前五条改的是复述里放行拍的判据；runSession 里同一行由源码扫描守形状）：
-//   - 放行低于暂扣前读数时不强制（重新比较 2s 门槛）：「低于 1ms」「暂扣中起步」两例红。
-//   - 放行一律按回跳补发（第 1 版的 `seekDetected := released`）：「接着走」「恰为前跳门槛」两例红。
-//   - 强制的判据改为 `<=`：等价、不红。读数等于暂扣前读数时不进变化分支，「停住」照绿。
+// 变异自证（均实测；前五条改的是 runSession 里放行拍的判据，#220 起在真会话上复测）：
+//   - 放行低于暂扣前读数时不强制（重新比较 2s 门槛）：「低于 1ms」「暂扣中起步」两例红，源码扫描同报。
+//   - 放行一律按回跳补发（第 1 版的 `seekDetected := released`）：「接着走」「恰为前跳门槛」两例红，源码扫描同报。
+//   - 强制的判据改为 `<=`：等价、回放不红（读数等于暂扣前读数时不进变化分支，「停住」照绿），源码扫描报出。
 //   - 前跳门槛 `>` 改为 `>=`：「恰为前跳门槛」红。
-//   - 补发位置取暂扣起点的读数：「拖到 0.5s」「低于 1ms」「暂扣中起步」三例红。
-//   - 复述里放行拍不复位行号：「拖到 0.5s」「低于 1ms」「暂扣中起步」三例红。
+//   - 补发位置取暂扣起点的读数：「拖到 120s」「拖到 0.5s」「前跳门槛外 1ms」「低于 1ms」「暂扣中起步」五例红。
+//   - qqmusic.go 里放行拍不复位行号：「拖到 0.5s」「低于 1ms」「暂扣中起步」三例红。
 //   - step 的触发恒假：全部红；暂扣时长改为 300ms：除「停住」「接着走」外全部红。
 func TestReplaySwitchZeroReleaseRule(t *testing.T) {
 	const T = 3100
@@ -391,7 +398,7 @@ func TestReplaySwitchZeroReleaseRule(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newReplay(-0.4, zeroSongs())
+			r := newReplay(t, -0.4, zeroSongs())
 			ss := append([]seg{playTo(t, "A", 80000, T), {T, "A", 0, false}}, c.after...)
 			r.run(0, T+1000, tick, segs(ss...))
 			evs := expectFrom(t, r, T, c.want)
@@ -407,7 +414,7 @@ func TestReplaySwitchZeroReleaseRule(t *testing.T) {
 	// 暂扣中起步：A 在 2.3s 归零，T + 310 读数 400。400 + 2000 不低于 2300，重新比较不构成回跳；按放行规则补发。
 	t.Run("暂扣中起步：2300 → 0 → 400", func(t *testing.T) {
 		const T = 2325
-		r := newReplay(-0.4, zeroSongs())
+		r := newReplay(t, -0.4, zeroSongs())
 		r.run(0, T+900, tick, segs(playTo(t, "A", 2300, T), seg{T, "A", 0, false}, seg{T + 310, "A", 400, false}))
 		evs := expectFrom(t, r, T, "resume lu0")
 		expectAt(t, evs[0], "playback_resume", "A", T+403, 0.4)
@@ -417,20 +424,20 @@ func TestReplaySwitchZeroReleaseRule(t *testing.T) {
 // TestReplaySwitchZeroNoPauseWhileHeld：暂扣的拍不判暂停（§7.3 S11）。A 停在 50s 已 837ms（未判暂停），T 归零：暂扣中
 // 距 A 最后一次变化超过 1s，不判暂停。换歌则认领 B；歌名不变则放行补发，再停走超过 1s 才判暂停。
 //
-// 变异自证（均实测）：复述里暂扣的拍照常判暂停，两例都红（T + 186 发 pause(50)）；step 的触发恒假，两例都红（T 发
-// resume(0)）；复述里暂扣判定挪到换歌分支之前，换歌一例红。
+// 变异自证（均实测）：qqmusic.go 里暂扣的拍照常判暂停，两例都红（T + 186 发 pause(50)），本文件与 playstate_test.go 的
+// 源码扫描同报；step 的触发恒假，两例都红（T 发 resume(0)）；qqmusic.go 里暂扣判定挪到换歌分支之前，换歌一例红。
 func TestReplaySwitchZeroNoPauseWhileHeld(t *testing.T) {
 	const T = 3100
 	stalled := []seg{{0, "A", 50000 - (T - 837), true}, {T - 806, "A", 50000, false}, {T, "A", 0, false}}
 
 	t.Run("换歌", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
+		r := newReplay(t, -0.4, zeroSongs())
 		r.run(0, T+600, tick, segs(append(stalled, seg{T + 249, "B", 0, false})...))
-		evs := expectFrom(t, r, T, "all lu0")
+		evs := expectFrom(t, r, T, "all all lu0")
 		expectAt(t, evs[0], "all_lyrics", "B", T+279, 0)
 	})
 	t.Run("歌名不变", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
+		r := newReplay(t, -0.4, zeroSongs())
 		r.run(0, T+1500, tick, segs(stalled...))
 		evs := expectFrom(t, r, T, "resume lu0 pause")
 		expectAt(t, evs[0], "playback_resume", "A", T+403, 0)
@@ -441,37 +448,37 @@ func TestReplaySwitchZeroNoPauseWhileHeld(t *testing.T) {
 // TestReplaySwitchZeroRapidSwitches：快速连续换歌（§7.3 S12）。A 归零换 B；B 停在 0 时换 N（读数 0，不是回跳）；
 // N 放到约 3s 归零、60ms 后换回 B。期望全程没有 resume。
 //
-// 变异自证（均实测）：step 的触发恒假，本例红（A 与 N 各一条 resume(0)）；drop 不清空、复述里认领不调 drop、复述里
+// 变异自证（均实测）：step 的触发恒假，本例红（A 与 N 各一条 resume(0)）；drop 不清空、qqmusic.go 里认领不调 drop、qqmusic.go 里
 // 暂扣判定挪到换歌分支之前，各自红。
 func TestReplaySwitchZeroRapidSwitches(t *testing.T) {
 	const T = 3100
 	const T2 = T + 3751
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T2+400, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", 0, false}, seg{T + 61, "B", 0, false},
 		seg{T + 700, "N", 0, false}, seg{T + 744, "N", 0, true}, seg{T2, "N", 0, false}, seg{T2 + 60, "B", 0, false}))
-	evs := expectFrom(t, r, T, "all lu0 all lu-1 all lu0")
+	evs := expectFrom(t, r, T, "all all lu0 all all lu-1 all all lu0")
 	expectAt(t, evs[0], "all_lyrics", "B", T+62, 0)
-	expectAt(t, evs[2], "all_lyrics", "N", T+713, 0)
-	expectAt(t, evs[4], "all_lyrics", "B", T2+62, 0)
+	expectAt(t, evs[3], "all_lyrics", "N", T+713, 0)
+	expectAt(t, evs[6], "all_lyrics", "B", T2+62, 0)
 }
 
 // TestReplaySwitchZeroResumeMidway：归零后新歌从 5s 续播（§7.3 S13c）。暂扣期间 lastMemProgress 保持上一首的读数，
 // progressCarriedOver 以它比较，B 当拍认领。现行回跳那拍已把它改成 0，要等满 2s 才认领。
 //
-// 变异自证（均实测）：step 的触发恒假，本例红（B 等满 2s 才认领）；复述里暂扣的拍照样更新读数与锚点，红（同上）；
-// drop 不清空、复述里认领不调 drop、复述里暂扣判定挪到换歌分支之前，各自红。
+// 变异自证（均实测）：step 的触发恒假，本例红（B 等满 2s 才认领）；qqmusic.go 里暂扣的拍照样更新读数与锚点，红（同上）；
+// drop 不清空、qqmusic.go 里认领不调 drop、qqmusic.go 里暂扣判定挪到换歌分支之前，各自红。
 func TestReplaySwitchZeroResumeMidway(t *testing.T) {
 	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+400, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", 0, false}, seg{T + 62, "B", 5000, true}))
-	evs := expectFrom(t, r, T, "all lu0")
+	evs := expectFrom(t, r, T, "all all lu0")
 	expectAt(t, evs[0], "all_lyrics", "B", T+62, 5)
 }
 
 // TestReplaySwitchZeroShortPrev：上一首不足 2s 时换歌不是回跳、不暂扣；2.5s 时暂扣并随认领丢弃（§7.3 S14）。两例都
 // 没有 resume。
 //
-// 变异自证（均实测）：step 的触发恒假，2.5s 一例红（A 的 resume(0) 与第 0 行）；复述里暂扣判定挪到换歌分支之前，
+// 变异自证（均实测）：step 的触发恒假，2.5s 一例红（A 的 resume(0) 与第 0 行）；qqmusic.go 里暂扣判定挪到换歌分支之前，
 // 2.5s 一例红。
 func TestReplaySwitchZeroShortPrev(t *testing.T) {
 	cases := []struct {
@@ -480,9 +487,9 @@ func TestReplaySwitchZeroShortPrev(t *testing.T) {
 	}{{1500, 1519}, {2500, 2511}}
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("上一首在 %dms", c.from), func(t *testing.T) {
-			r := newReplay(-0.4, zeroSongs())
+			r := newReplay(t, -0.4, zeroSongs())
 			r.run(0, c.T+600, tick, segs(playTo(t, "A", c.from, c.T), seg{c.T, "A", 0, false}, seg{c.T + 61, "B", 0, false}))
-			evs := expectFrom(t, r, c.T, "all lu0")
+			evs := expectFrom(t, r, c.T, "all all lu0")
 			expectAt(t, evs[0], "all_lyrics", "B", c.T+62, 0)
 		})
 	}
@@ -492,11 +499,11 @@ func TestReplaySwitchZeroShortPrev(t *testing.T) {
 // （不足 2s，不是回跳，不发事件），再拖到 100s：当拍发 resume。全程两条 resume，没有 pause。
 //
 // 变异自证（均实测）：放行后不清空暂扣，本例红（之后每拍都算放行，往回 1.5s 那一拍被强制补发 resume）；step 的触发
-// 恒假、暂扣时长改为 300ms、复述里暂扣的拍照样更新读数与锚点，各自红。
+// 恒假、暂扣时长改为 300ms、qqmusic.go 里暂扣的拍照样更新读数与锚点，各自红。
 func TestReplaySwitchZeroClearedAfterRelease(t *testing.T) {
 	const T = 3100
 	const T3 = T + 5022
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T3+300, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", 300, false}, seg{T + 1200, "A", 1368, true},
 		seg{T + 3007, "A", 1675, true}, seg{T3, "A", 100000, true}))
 	var resumes []replayEvent
@@ -518,128 +525,81 @@ func TestReplaySwitchZeroClearedAfterRelease(t *testing.T) {
 // TestReplaySwitchZeroBlankName：归零后歌名为空串直到期满（§7.3 S16）。放行不要求歌名，期满补发上一首的回跳（同现行，
 // 晚 400ms），随后认领 B。
 //
-// 变异自证（均实测）：复述里期满且歌名为空时继续暂扣，本例红（没有 A 的 resume）；step 的触发恒假、暂扣时长改为
-// 300ms、复述里放行拍不复位行号，各自红。
+// 变异自证（均实测）：qqmusic.go 里期满且歌名为空时跳过放行拍（该拍照暂扣拍 continue），本例红（放行拍没有 A 的 resume），
+// 源码扫描同报；step 的触发恒假、暂扣时长改为
+// 300ms、qqmusic.go 里放行拍不复位行号，各自红。
 func TestReplaySwitchZeroBlankName(t *testing.T) {
 	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+900, tick, segs(playTo(t, "A", 80000, T), seg{T, "A", 0, false}, seg{T + 31, "", 0, false}, seg{T + 500, "B", 0, false}))
-	evs := expectFrom(t, r, T, "resume lu0 all lu0")
+	evs := expectFrom(t, r, T, "resume lu0 all all lu0")
 	expectAt(t, evs[0], "playback_resume", "A", T+403, 0)
 	expectAt(t, evs[2], "all_lyrics", "B", T+527, 0)
 }
 
-// ---------------------------------------------------------------- 回放：取词之后的重读（F、C 组）
+// ---------------------------------------------------------------- 回放：补取与暂扣（F 组）
 
-// fillRun 先跑到补取那一拍 fillTick（含），跳过取词耗时 fetchMs，再从其后的第一拍跑到 end。
-func fillRun(r *replay, fillTick, fetchMs, end int, at func(int) (string, uint32)) {
-	r.run(0, fillTick, tick, at)
-	r.run(fillTick+fetchMs+tick, end, tick, at)
+// pAt 返回 zeroSongs，其中待补取的 P 自 idsAt 起读得到编号，第 k 次取词的回应为 tries[k]。
+func pAt(idsAt int, tries ...replayTry) map[string]replaySong {
+	songs := zeroSongs()
+	p := songs["P"]
+	p.idsAt, p.tries = idsAt, tries
+	songs["P"] = p
+	return songs
 }
 
-// TestReplayFillRereadZero：补取的取词期间读数归零（§7.3 F1、F2，设计审第 1 轮 R1 的反例）。P 在播，上一拍读数 5000，
-// 本拍（T）首读 5031，补取成功，取词 150ms，重读 P/0。期望补取拍不采用重读：按首读发补取结果（位置外推过取词
-// 耗时 5.181）与第 1 行；取词之后第一拍（T + 181）读到 0，相对 5031 构成触发，开始暂扣。换歌则认领 B，从读到 P/0
-// 到认领 B 之间 P 没有 resume、没有第 0 行；歌名不变则期满（T + 584）补发 resume(0) 与第 0 行。
-//
-// 变异自证（均实测）：rereadSameSong 去掉 !startsHold，两例都红（补取拍发 all(0)、resume(0)、第 0 行）；step 的触发
-// 恒假，两例都红；复述里暂扣判定挪到换歌分支之前，换歌一例红。
-func TestReplayFillRereadZero(t *testing.T) {
-	const T = 3100
-	fill := replayFill{song: "P", from: T, ok: true, lines: coastLyrics(), fetchMs: 150, rereadName: "P", rereadMs: 0}
-
-	t.Run("随后换歌", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.fills = []replayFill{fill}
-		fillRun(r, T, 150, T+800, segs(seg{0, "P", 1931, true}, seg{T + 1, "P", 0, false}, seg{T + 250, "B", 0, false}))
-		evs := expectFrom(t, r, T, "all lu1 all lu0")
-		expectAt(t, evs[0], "all_lyrics", "P", T, 5.181)
-		expectAt(t, evs[1], "lyric_update", "P", T, -1)
-		expectAt(t, evs[2], "all_lyrics", "B", T+274, 0)
-	})
-	t.Run("歌名不变", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.fills = []replayFill{fill}
-		fillRun(r, T, 150, T+900, segs(seg{0, "P", 1931, true}, seg{T + 1, "P", 0, false}))
-		evs := expectFrom(t, r, T, "all lu1 resume lu0")
-		expectAt(t, evs[2], "playback_resume", "P", T+584, 0)
-		expectAt(t, evs[3], "lyric_update", "P", T+584, -1)
-	})
+// fillCall 返回 r 里歌 song 的第一次取词请求；没有即报错。
+func fillCall(t *testing.T, r *replay, song string) replayCall {
+	t.Helper()
+	for _, c := range r.calls() {
+		if c.kind == "lrc" && c.song == song {
+			return c
+		}
+	}
+	t.Fatalf("没有 %s 的取词请求：%+v", song, r.calls())
+	return replayCall{}
 }
 
-// TestReplayFillFailedRereadZero：同上，取词失败（§7.3 F3）。补取拍不发事件，T + 181 开始暂扣；换歌则认领 B；歌名
-// 不变则期满只有 resume(0)（尚无歌词行），其后的下一次补取（成功、重读不回退）在其拍发 all_lyrics 与第 0 行。
+// TestReplayFillAfterRelease：补取在暂扣中到期（§7.3 F5，代码审第 1 轮 P2 改写；#220 改按异步写）。P 在 80s（歌词未到），
+// T 拖到 0.3s，暂扣；编号自 T + 31 起可读。暂扣中不补取，放行拍（T + 403）也不补取，当拍发 resume(0.300)；下一拍（T + 434）
+// 才发起补取（取词 100ms，在后台），结果在 T + 534 之后的第一拍（T + 558）落地，按锚点插值发 all_lyrics(0.455) 与第 0 行
+// （doc/design/qqmusic-async-fetch-220-design.md §6.3、§6.5）。补取按 500 ms 节流（#227）：自认领拍 0 起的重试拍为 0、527、…、
+// 2635，T + 434 距 2635 已满 500 ms。
 //
-// 变异自证（均实测）：rereadSameSong 去掉 !startsHold，两例都红（补取拍发 resume(0)）；step 的触发恒假，两例都红。
-func TestReplayFillFailedRereadZero(t *testing.T) {
-	const T = 3100
-	failed := replayFill{song: "P", from: T, fetchMs: 150, rereadName: "P", rereadMs: 0}
-
-	t.Run("随后换歌", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.fills = []replayFill{failed}
-		fillRun(r, T, 150, T+800, segs(seg{0, "P", 1931, true}, seg{T + 1, "P", 0, false}, seg{T + 250, "B", 0, false}))
-		evs := expectFrom(t, r, T, "all lu0")
-		expectAt(t, evs[0], "all_lyrics", "B", T+274, 0)
-	})
-	t.Run("歌名不变，之后补取成功", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.fills = []replayFill{failed,
-			{song: "P", from: T + 700, ok: true, lines: coastLyrics(), rereadName: "P", rereadMs: 0}}
-		fillRun(r, T, 150, T+900, segs(seg{0, "P", 1931, true}, seg{T + 1, "P", 0, false}))
-		evs := expectFrom(t, r, T, "resume all lu0")
-		expectAt(t, evs[0], "playback_resume", "P", T+584, 0)
-		expectAt(t, evs[1], "all_lyrics", "P", T+708, 0)
-	})
-}
-
-// TestReplayFillRereadForward：重读正常前进（§7.3 F4）：照现行采用，补取结果的位置是重读的读数 5.100（不是首读的
-// 外推值 5.181）。
-//
-// 变异自证（均实测）：rereadSameSong 改为一律不采用，本例红（位置 5.181）。
-func TestReplayFillRereadForward(t *testing.T) {
-	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
-	r.fills = []replayFill{{song: "P", from: T, ok: true, lines: coastLyrics(), fetchMs: 150, rereadName: "P", rereadMs: 5100}}
-	fillRun(r, T, 150, T+600, segs(seg{0, "P", 1931, true}, seg{T + 181, "P", 5131, true}))
-	evs := expectFrom(t, r, T, "all lu1")
-	expectAt(t, evs[0], "all_lyrics", "P", T, 5.1)
-}
-
-// TestReplayFillAfterRelease：补取在暂扣中到期（§7.3 F5，代码审第 1 轮 P2 改写）。P 在 80s（歌词未到），T 拖到 0.3s，
-// 暂扣；补取登记在 T + 31。暂扣中不补取，放行拍（T + 403）也不补取，当拍发 resume(0.300)；下一拍（T + 434）才取词
-// （100ms），重读 P/300 相对 lastMemProgress（已是放行拍的 300）不构成触发，采用，发 all_lyrics(0.300) 与第 0 行。
-//
-// 变异自证（均实测）：复述里放行拍照常补取，本例红（补取结果在放行拍、排在 resume 之前）；复述里暂扣判定挪到补取块
-// 之后，红（暂扣中 T + 31 即补取）；rereadSameSong 改为一律不采用，红（位置 0.400）；放行后不清空暂扣，红（此后每拍
-// 都算放行而不补取）；step 的触发恒假、暂扣时长改为 300ms、复述里暂扣的拍更新读数与锚点，各自红。
+// 变异自证（隔离副本实测，#220 切换之前）：qqmusic.go 里放行拍照常补取（补取块去掉 !released），本例红（补取结果在放行拍、
+// 排在 resume 之前）；qqmusic.go 里暂扣判定挪到补取块之后，红（暂扣中即补取）；这两条文件末的源码扫描同报。showLyrics 的补发
+// 不看 isPaused，红（播放中补取多出一条 pause），playstate_test.go 与 assocwiring_test.go 的源码扫描同报。放行后不清空暂扣、
+// step 的触发恒假、暂扣时长改为 300ms、qqmusic.go 里暂扣的拍照样更新读数与锚点，各自红。旧注释里「rereadSameSong 改为一律
+// 不采用」一条以取词之后的重读为前提，随 #220 删去重读一并删去。
 func TestReplayFillAfterRelease(t *testing.T) {
 	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
-	r.fills = []replayFill{{song: "P", from: T + 31, ok: true, lines: coastLyrics(), fetchMs: 100, rereadName: "P", rereadMs: 300}}
-	fillRun(r, T+434, 100, T+900, segs(seg{0, "P", 76931, true}, seg{T, "P", 300, false}))
+	r := newReplay(t, -0.4, pAt(T+31, replayTry{lines: coastLyrics(), fetchMs: 100}))
+	r.run(0, T+900, tick, segs(seg{0, "P", 76931, true}, seg{T, "P", 300, false}))
 	evs := expectFrom(t, r, T, "resume all lu0")
 	expectAt(t, evs[0], "playback_resume", "P", T+403, 0.3)
-	expectAt(t, evs[1], "all_lyrics", "P", T+434, 0.3)
-	expectAt(t, evs[2], "lyric_update", "P", T+434, 0.431)
+	expectAt(t, evs[1], "all_lyrics", "P", T+558, 0.455)
+	expectAt(t, evs[2], "lyric_update", "P", T+558, 0.455)
+	if c := fillCall(t, r, "P"); c.at != T+434 || c.end != T+534 {
+		t.Errorf("补取的取词 %+v，期望 %dms 发起、%dms 返回", c, T+434, T+534)
+	}
 }
 
-// TestReplayReleaseNotBlockedByFill：放行拍即使补取到期也不阻塞（代码审第 1 轮 P2 的反例）。P 在 80s（歌词未到），
-// T 拖到 0.3s，暂扣；补取登记在 T + 31、取词耗时 1s。补发的 resume 必须在放行拍（墙钟 T + 403）发出，补取顺延到下一拍
-// （T + 434，墙钟 T + 1434 才返回）。取词失败与成功各一例；拖动之后读数从 T + 404 起随时间走，免得叠上 #172 的
-// 起步停顿误判暂停。
+// TestReplayReleaseNotBlockedByFill：放行拍即使补取到期也不阻塞（代码审第 1 轮 P2 的反例；#220 改按异步写）。P 在 80s
+// （歌词未到），T 拖到 0.3s，暂扣；编号自 T + 31 起可读、取词耗时 1s。补发的 resume 必须在放行拍（T + 403）当即发出；补取在
+// 下一拍（T + 434）发起，取词在后台进行（T + 1434 返回），其间照常出拍，结果在其后的第一拍（T + 1457）落地、当拍发出。取词
+// 失败与成功各一例；拖动之后读数从 T + 404 起随时间走，免得叠上 #172 的起步停顿误判暂停。
 //
-// 变异自证（均实测）：复述里放行拍照常补取，两例都红（resume 的墙钟是 T + 1403：放行拍先取词 1s 才发跳转）；复述里
-// 暂扣判定挪到补取块之后，两例都红；放行后不清空暂扣，成功一例红；step 的触发恒假、暂扣时长改为 300ms、复述里暂扣
-// 的拍更新读数与锚点，各自红。runSession 里补取块的 `!released` 由文件末的源码扫描钉住。
+// 变异自证（隔离副本实测，#220 切换之前）：qqmusic.go 里放行拍照常补取，两例都红（放行拍先取词 1s 才发跳转）；qqmusic.go 里
+// 暂扣判定挪到补取块之后，两例都红；这两条文件末的源码扫描同报，runSession 里补取块的 `!released` 由它钉住。showLyrics 的补发
+// 不看 isPaused、放行后不清空暂扣，成功一例红；step 的触发恒假、暂扣时长改为 300ms、qqmusic.go 里暂扣的拍照样更新读数与锚点，
+// 各自红（两例）。
 func TestReplayReleaseNotBlockedByFill(t *testing.T) {
 	const T = 3100
 	at := segs(seg{0, "P", 76931, true}, seg{T, "P", 300, false}, seg{T + 404, "P", 300, true})
 	for _, ok := range []bool{false, true} {
 		t.Run(fmt.Sprintf("取词成功=%v", ok), func(t *testing.T) {
-			r := newReplay(-0.4, zeroSongs())
-			r.fills = []replayFill{{song: "P", from: T + 31, ok: ok, lines: coastLyrics(), fetchMs: 1000, rereadName: "P", rereadMs: 1330}}
-			fillRun(r, T+434, 1000, T+1700, at)
+			r := newReplay(t, -0.4, pAt(T+31, replayTry{lrcErr: !ok, lines: coastLyrics(), fetchMs: 1000}))
+			r.run(0, T+1700, tick, at)
 			want := "resume"
 			if ok {
 				want = "resume all lu0"
@@ -647,108 +607,54 @@ func TestReplayReleaseNotBlockedByFill(t *testing.T) {
 			evs := expectFrom(t, r, T, want)
 			expectAt(t, evs[0], "playback_resume", "P", T+403, 0.3)
 			if evs[0].at != T+403 {
-				t.Errorf("resume 的墙钟 %dms，期望在放行拍当即发出（%dms）", evs[0].at, T+403)
+				t.Errorf("resume 的时刻 %dms，期望在放行拍当即发出（%dms）", evs[0].at, T+403)
+			}
+			if c := fillCall(t, r, "P"); c.at != T+434 || c.end != T+1434 {
+				t.Errorf("补取的取词 %+v，期望 %dms 发起、%dms 返回", c, T+434, T+1434)
 			}
 			if ok {
-				expectAt(t, evs[1], "all_lyrics", "P", T+434, 1.33)
-				if evs[1].at != T+1434 {
-					t.Errorf("补取结果的墙钟 %dms，期望取词 1s 之后（%dms）", evs[1].at, T+1434)
+				expectAt(t, evs[1], "all_lyrics", "P", T+1457, 1.353)
+				if evs[1].at != T+1457 {
+					t.Errorf("补取结果的时刻 %dms，期望在落地拍当即发出（%dms），不阻塞轮询", evs[1].at, T+1457)
 				}
 			}
 		})
 	}
 }
 
-// TestReplayFillOutOfBandFirstRead：设计审第 2 轮 R1 的反例（§7.3 F6）。上一次读数 5000，本拍首读 2000（拖到 2s，带外
-// 回跳，不暂扣），补取期间归零、重读 P/0，随后换歌。以 lastMemProgress 为参照不采用重读：补取拍按首读依次发补取
-// 结果（2.150）、resume(2.000) 与第 1 行（P 的歌词取第 1 行起点 1.0s 的一组，2s 处不在第 0 行）；下一拍读到 0，
-// 相对 2000 不构成回跳，只重锚；随后认领 B。P 恰一条 resume，没有 resume(0)，归零之后没有第 0 行。
+// TestReplayFillAfterReleaseContinuing：放行拍接着走，下一拍发起补取，补取在飞时读数归零、暂扣、认领 B（§7.3 F7，代码审第 1 轮
+// P2 改写；#220 改按异步写）。P 在 80s（歌词未到），T 归零、暂扣；T + 186 回到 80000 接着走。放行拍（T + 403，读数 80217）
+// 不补取、不发跳转。下一拍（T + 434，读数 80248）发起补取（取词 100ms）；T + 465 读到 0，相对 80248 构成触发，开始新的暂扣，
+// P 的取词在 T + 534 返回，结果在暂扣拍不落地（设计 §6.3）；T + 620 认领 B，暂扣随之丢弃，P 的尝试随之作废、结果丢弃（设计
+// §6.2、§7.4 S19）。P 全程没有 resume、没有歌词，B 认领拍只发空的 all_lyrics，歌词与第 0 行在 T + 651 落地。（#220 之前取词
+// 阻塞 100ms，P 的结果在 T + 434 当拍发出、其后的拍格后移，B 在 T + 627 认领；真会话读不到 switchHold，由「P 没有 resume、
+// 没有歌词，B 在 T + 620 认领」核对。）
 //
-// 变异自证（均实测）：复述里补取处的参照改回本拍首读（第 3 版的写法），本例红（补取拍发 all(0)、resume(0)、第 0 行）；
-// rereadSameSong 去掉 !startsHold，同样红；带宽改为无穷大，红（首读 2000 即被暂扣）。
-func TestReplayFillOutOfBandFirstRead(t *testing.T) {
-	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
-	r.fills = []replayFill{{song: "P", from: T, ok: true, lines: linesAt(0, 1, 3, 6, 10), fetchMs: 150, rereadName: "P", rereadMs: 0}}
-	fillRun(r, T, 150, T+800, segs(seg{0, "P", 1931, true}, seg{T, "P", 2000, false}, seg{T + 1, "P", 0, false}, seg{T + 250, "B", 0, false}))
-	evs := expectFrom(t, r, T, "all resume lu1 all lu0")
-	expectAt(t, evs[0], "all_lyrics", "P", T, 2.15)
-	expectAt(t, evs[1], "playback_resume", "P", T, 2)
-	expectAt(t, evs[2], "lyric_update", "P", T, -1)
-	expectAt(t, evs[3], "all_lyrics", "B", T+274, 0)
-}
-
-// TestReplayFillAfterReleaseContinuing：放行拍接着走，下一拍补取、取词期间换歌归零（§7.3 F7，代码审第 1 轮 P2 改写）。
-// P 在 80s（歌词未到），T 归零、暂扣；T + 186 回到 80000 接着走。放行拍（T + 403，读数 80217）不补取、不发跳转，
-// lastMemProgress 成为 80217。下一拍（T + 434，首读 80248）补取，重读 P/0 相对 80217 构成触发、不采用：按首读发补取
-// 结果（外推 80.348）与第 16 行，不发跳转。取词之后第一拍（T + 565）读到 0，相对 80248 构成触发，开始新的暂扣（断言
-// 起点与读数）；T + 627 认领 B，暂扣随之丢弃。P 全程没有 resume，没有第 0 行。
+// 变异自证（隔离副本实测，#220 切换之前）：qqmusic.go 里放行一律按回跳补发，红（放行拍发 resume(80.217)）；qqmusic.go 里放行拍
+// 照常补取、暂扣判定挪到补取块之后、认领不调 drop、暂扣判定挪到换歌分支之前，各自红；以上五条文件末的源码扫描同报。showLyrics
+// 的补发不看 isPaused，红。放行后不清空暂扣、drop 不清空、step 的触发恒假、暂扣时长改为 300ms，各自红。旧注释里「rereadSameSong
+// 去掉 !startsHold」一条以取词之后的重读为前提，随 #220 删去重读一并删去。
 //
-// 变异自证（均实测）：rereadSameSong 去掉 !startsHold，本例红（补取拍发 all(0)、resume(0)、第 0 行）；放行后不清空
-// 暂扣，红（此后每拍都算放行而不补取）；复述里放行一律按回跳补发，红（放行拍发 resume(80.217)）；复述里放行拍照常
-// 补取，红；复述里暂扣判定挪到补取块之后，红；drop 不清空、复述里认领不调 drop、复述里暂扣判定挪到换歌分支之前、
-// step 的触发恒假、暂扣时长改为 300ms，各自红。
+// 变异自证（隔离副本实测，#220 切换之后）：qqmusic.go 里取词结果的落地点挪到暂扣判定之前（V12）：P 的结果在暂扣中的 T + 558 那一拍
+// 落地、发出 P 的 all_lyrics，本例红；fetchwiring_test.go 的 TestRunSessionFetchWiring 以 W5 同报。
 func TestReplayFillAfterReleaseContinuing(t *testing.T) {
 	const T = 3100
-	r := newReplay(-0.4, zeroSongs())
-	r.fills = []replayFill{{song: "P", from: T + 31, ok: true, lines: coastLyrics(), fetchMs: 100, rereadName: "P", rereadMs: 0}}
-	at := segs(seg{0, "P", 76931, true}, seg{T, "P", 0, false}, seg{T + 186, "P", 80000, true},
-		seg{T + 435, "P", 0, false}, seg{T + 603, "B", 0, false})
-	fillRun(r, T+434, 100, T+596, at)
-	if want := r.t0.Add((T + 565) * time.Millisecond); !r.hold.since.Equal(want) || r.hold.fromMs != 80248 || r.hold.toMs != 0 {
-		t.Fatalf("T + 596 时的暂扣 %+v，期望起点 T + 565、由 80248 回退到 0", r.hold)
+	r := newReplay(t, -0.4, pAt(T+31, replayTry{lines: coastLyrics(), fetchMs: 100}))
+	r.run(0, T+900, tick, segs(seg{0, "P", 76931, true}, seg{T, "P", 0, false}, seg{T + 186, "P", 80000, true},
+		seg{T + 435, "P", 0, false}, seg{T + 603, "B", 0, false}))
+	evs := expectFrom(t, r, T, "all all lu0")
+	expectAt(t, evs[0], "all_lyrics", "B", T+620, 0)
+	expectAt(t, evs[1], "all_lyrics", "B", T+651, float32(tick)/1000)
+	expectAt(t, evs[2], "lyric_update", "B", T+651, -1)
+	if c := fillCall(t, r, "P"); c.at != T+434 || c.end != T+534 || c.canceled {
+		t.Errorf("P 的补取 %+v，期望 %dms 发起、%dms 返回（结果送达而不落地）", c, T+434, T+534)
 	}
-	r.run(T+627, T+900, tick, at)
-	evs := expectFrom(t, r, T, "all lu16 all lu0")
-	expectAt(t, evs[0], "all_lyrics", "P", T+434, 80.348)
-	expectAt(t, evs[1], "lyric_update", "P", T+434, -1)
-	expectAt(t, evs[2], "all_lyrics", "B", T+627, 0)
-}
-
-// TestReplayClaimReread：认领那一拍取词之后的重读（§7.3 C1～C3）。
-//
-// 变异自证（均实测）：复述里认领处的重读一律采用，C1 两例红（宣告位置 0，随后 resume(0)）；rereadSameSong 改为一律
-// 不采用，C2、C3 红（宣告位置 0.950、80.200）；rereadSameSong 去掉带宽（只要构成回跳即不采用），C3 红；rereadSameSong
-// 去掉 !startsHold，C1 两例红；带宽改为无穷大，C3 红；触发不要求构成回跳，C2 红；复述里暂扣判定挪到换歌分支之前，
-// C1 换歌一例红。
-func TestReplayClaimReread(t *testing.T) {
-	t.Run("C1 会话第一首在 80s，取词期间归零，随后换歌", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.claimRereads[0] = replayReread{fetchMs: 200, name: "B", ms: 0}
-		fillRun(r, 0, 200, 700, segs(seg{0, "B", 80000, false}, seg{1, "B", 0, false}, seg{300, "C", 0, false}))
-		evs := expectFrom(t, r, 0, "all lu14 all lu0")
-		expectAt(t, evs[0], "all_lyrics", "B", 0, 80.2)
-		expectAt(t, evs[2], "all_lyrics", "C", 324, 0)
-	})
-	t.Run("C1 变体：歌名不变", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.claimRereads[0] = replayReread{fetchMs: 200, name: "B", ms: 0}
-		fillRun(r, 0, 200, 900, segs(seg{0, "B", 80000, false}, seg{1, "B", 0, false}))
-		evs := expectFrom(t, r, 0, "all lu14 resume lu0")
-		expectAt(t, evs[0], "all_lyrics", "B", 0, 80.2)
-		expectAt(t, evs[2], "playback_resume", "B", 634, 0)
-	})
-	t.Run("C2 认领时 750、重读 40：采用", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.claimRereads[0] = replayReread{fetchMs: 200, name: "B", ms: 40}
-		r.run(0, 0, tick, segs(seg{0, "B", 750, false}))
-		evs := expectFrom(t, r, 0, "all lu0")
-		expectAt(t, evs[0], "all_lyrics", "B", 0, 0.04)
-	})
-	t.Run("C3 认领时 80s、重读 30s（带外）：采用并当拍发回跳", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.claimRereads[0] = replayReread{fetchMs: 200, name: "B", ms: 30000}
-		r.run(0, 0, tick, segs(seg{0, "B", 80000, false}))
-		evs := expectFrom(t, r, 0, "all resume lu5")
-		expectAt(t, evs[0], "all_lyrics", "B", 0, 30)
-		expectAt(t, evs[1], "playback_resume", "B", 0, 30)
-	})
 }
 
 // ---------------------------------------------------------------- 接线门禁（§7.4）
 
 // switchZeroWiringProblems 按设计 §7.4 检查 src（qqmusic.go 的源码）里 runSession 的接线形状，返回发现的问题。
-// runSession 要真进程、没有离线夹具，回放是复述；这里只查形状，不替代读代码。
+// 回放跑在真 runSession 上（sessionreplay_test.go），守行为；这里只查接线的形状，与回放互补，不替代读代码。
 func switchZeroWiringProblems(src string) []string {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "qqmusic.go", src, 0)
@@ -849,19 +755,6 @@ func switchZeroWiringProblems(src string) []string {
 		probs = append(probs, fmt.Sprintf("hold.drop 应恰在换歌分支里调一次，换歌分支里 %d 次", n))
 	}
 
-	rereads := calls(fn, "", "rereadSameSong")
-	inSwitch := calls(loop.Body.List[switchIdx], "", "rereadSameSong")
-	inFill := calls(loop.Body.List[fillIdx], "", "rereadSameSong")
-	if len(rereads) != 2 || len(inSwitch) != 1 || len(inFill) != 1 {
-		probs = append(probs, fmt.Sprintf("rereadSameSong 应恰有两处（换歌分支、补取块各一），实得 %d（换歌分支 %d、补取块 %d）",
-			len(rereads), len(inSwitch), len(inFill)))
-	}
-	for _, c := range rereads {
-		if len(c.Args) != 4 || !isIdent(c.Args[3], "lastMemProgress") {
-			probs = append(probs, "rereadSameSong 的参照应为 lastMemProgress："+types.ExprString(c))
-		}
-	}
-
 	seekInit := ""
 	for _, s := range loop.Body.List[changeIdx].(*ast.IfStmt).Body.List {
 		if a, ok := s.(*ast.AssignStmt); ok && a.Tok == token.DEFINE && len(a.Lhs) == 1 && isIdent(a.Lhs[0], "seekDetected") {
@@ -885,8 +778,8 @@ func readQQMusicSource(t *testing.T) string {
 
 // TestRunSessionSwitchZeroWiring 钉住 runSession 里 #202 的接线形状（§7.4）：暂扣判定在换歌分支之后、补取与变化
 // 分支之前，紧跟 if held { continue }；补取块的条件含 !released（放行拍不补取，代码审第 1 轮 P2）；hold.drop 恰在
-// 换歌分支里；两处重读都经 rereadSameSong、参照为 lastMemProgress；变化分支里 seekDetected 以放行与低于暂扣前
-// 读数起始。门禁自身的变异见下一条。
+// 换歌分支里；变化分支里 seekDetected 以放行与低于暂扣前读数起始。原先「两处重读都经 rereadSameSong、参照为
+// lastMemProgress」一条随 #220 删去取词之后的重读而删去。门禁自身的变异见下一条。
 func TestRunSessionSwitchZeroWiring(t *testing.T) {
 	if probs := switchZeroWiringProblems(readQQMusicSource(t)); len(probs) > 0 {
 		t.Fatalf("runSession 的 #202 接线不符：\n  %s", strings.Join(probs, "\n  "))
@@ -897,9 +790,8 @@ func TestRunSessionSwitchZeroWiring(t *testing.T) {
 // 报出问题。改写找不到原文时自报失效（源码变了，门禁的这条自测要跟着改）。
 //
 // 变异自证（均实测，改的是上面的 switchZeroWiringProblems）：去掉次序检查，「挪到补取块之后」「挪到换歌分支之前」
-// 红；不查重读的参照，两条「改传本拍首读」红；不查 seekDetected 的初值，「改回只看放行」红；不查 hold.drop，
-// 「去掉 hold.drop」红；暂扣判定不看第一个实参，「暂扣判定改传本拍首读」红；不查补取块的 !released，「放行拍照常
-// 补取」红。
+// 红；不查 seekDetected 的初值，「改回只看放行」红；不查 hold.drop，「去掉 hold.drop」红；暂扣判定不看第一个实参，
+// 「暂扣判定改传本拍首读」红；不查补取块的 !released，「放行拍照常补取」红。「两处重读改传本拍首读」两条随 #220 删去重读而删去。
 func TestSwitchZeroWiringCatchesKnownHoles(t *testing.T) {
 	src := readQQMusicSource(t)
 	stepBlock := "\t\theld, released := hold.step(lastMemProgress, meta.ProgressMs, sampleTime)\n\t\tif held {\n\t\t\tcontinue\n\t\t}\n"
@@ -914,7 +806,7 @@ func TestSwitchZeroWiringCatchesKnownHoles(t *testing.T) {
 	replace := func(old, new string, n int) func(string) string {
 		return func(s string) string { return strings.Replace(s, old, new, n) }
 	}
-	rereadArg := "rereadSameSong(fresh, rerr, lastName, lastMemProgress)"
+	const fillCond = "if lyricsPending && !released && !jobs.inFlight() && meta.Name == lastName"
 	cases := []struct {
 		name   string
 		mutate func(string) string
@@ -923,17 +815,11 @@ func TestSwitchZeroWiringCatchesKnownHoles(t *testing.T) {
 		{"暂扣判定挪到补取块之后", move(changeHead), stepBlock},
 		{"暂扣判定挪到换歌分支之前", move(switchHead), stepBlock},
 		{"去掉 hold.drop", replace("hold.drop(sampleTime)", "_ = sampleTime", 1), "hold.drop(sampleTime)"},
-		{"认领处的重读改传本拍首读", replace(rereadArg, "rereadSameSong(fresh, rerr, lastName, meta.ProgressMs)", 1), rereadArg},
-		{"补取处的重读改传本拍首读", func(s string) string {
-			i := strings.LastIndex(s, rereadArg)
-			return s[:i] + "rereadSameSong(fresh, rerr, lastName, meta.ProgressMs)" + s[i+len(rereadArg):]
-		}, rereadArg},
 		{"seekDetected 改回只看放行", replace("seekDetected := released && meta.ProgressMs < lastMemProgress", "seekDetected := released", 1),
 			"seekDetected := released && meta.ProgressMs < lastMemProgress"},
 		{"暂扣判定改传本拍首读", replace("hold.step(lastMemProgress,", "hold.step(meta.ProgressMs,", 1), "hold.step(lastMemProgress,"},
 		{"去掉 if held { continue }", replace("\t\tif held {\n\t\t\tcontinue\n\t\t}\n", "\t\t_ = held\n", 1), "\t\tif held {\n\t\t\tcontinue\n\t\t}\n"},
-		{"放行拍照常补取（补取块去掉 !released）", replace("if lyricsPending && !released && meta.Name == lastName", "if lyricsPending && meta.Name == lastName", 1),
-			"if lyricsPending && !released && meta.Name == lastName"},
+		{"放行拍照常补取（补取块去掉 !released）", replace(fillCond, strings.Replace(fillCond, "!released && ", "", 1), 1), fillCond},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -94,8 +94,16 @@ func TestCoverDataURIWithOutcomeClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("3200x3200 正常缩放走 resized_800", func(t *testing.T) {
+		raw := photoJPEG(t, 3200, 3200)
+		uri, out := CoverDataURIWithOutcome("Test", raw, "image/jpeg")
+		if uri == "" || out.Action != CoverActionResized800 || out.FallbackReason != "" {
+			t.Fatalf("got len(uri)=%d out=%+v", len(uri), out)
+		}
+	})
+
 	t.Run("超尺寸走 dimension_out_of_range", func(t *testing.T) {
-		raw := withSOFSize(t, photoJPEG(t, 16, 16), 2000, 2000)
+		raw := withSOFSize(t, photoJPEG(t, 16, 16), 3201, 3201)
 		uri, out := CoverDataURIWithOutcome("Test", raw, "image/jpeg")
 		if uri == "" || out.Action != CoverActionFallbackRaw || out.FallbackReason != "dimension_out_of_range" {
 			t.Fatalf("got len(uri)=%d out=%+v", len(uri), out)

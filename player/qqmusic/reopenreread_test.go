@@ -1,539 +1,172 @@
 package qqmusic
 
-// 本文件测取词之后的重读与同一首重开（设计 §6.8「重开」、§8），以及换歌认领时的改名证据（第 5 版，设计 §6.8「改名证据」）：
-// 载入值可能只出现在阻塞的取词之后被采用的重读里。
-// runSession 要真进程、没有离线夹具，这里照它复述与重开、改名证据相关的几步（reopenReplay.beat）：loadOpen 由
-// newLoadEdge(轮询间隔) 建出；整拍元数据读失败即补记一次读不成、结束这一拍；每拍开头算一次 loadUsable、以首读 step（传读数
-// 时刻）并按载入支写入；换歌认领时先取上一首采纳的本地文件、求改名证据（claim），经 excludeFor 交 excludeLocal，再 reset 与
-// 写入；换歌认领与补取两处取词之后被采用的重读同样交给 loadOpen（传重读时刻）、按载入支写入；补取块编号由缺到有时 gen 加一、
-// 不改 excludeLocal；暂扣与暂扣支；每拍至多写入一次；每拍取一条结果。判定函数（loadingUsable、loadEdge 与其窗口、
-// reopenGuard、excludeFor、rereadSameSong、switchHold）、歌词状态机、takeResult 与（部分用例里的）读取者都是真的。
-// runSession 与这份复述是否一致由 assocwiring_test.go 的源码扫描守形状。
+// 本文件测同一首重开的每拍去重（设计 §6.8「重开」、#245 增补设计 §3.3）、认领拍编号就绪时读取者的本地文件结果与在线结果的先后
+// （设计 §6.5 第 6 步），以及换歌认领时的改名证据（第 5 版，设计 §6.8「改名证据」）。全部经 sessionreplay_test.go 的夹具驱动真
+// runSession：loadEdge、reopenGuard、excludeFor、switchHold、歌词状态机与读取者都是真的，读取者的依赖是 readerEnv 的桩。
+//
+// 会话的局部变量（assocKey、lyricSt、loadOpen）读不到：重开从「Same song reopened」两条 Detail 观察（每次写入重开恰打一条）；改名
+// 证据从换歌认领时的「Song changed; … previous local file …」Detail 观察（上一首采纳过本地文件才打，带不成立的原因与窗口里的最长读数
+// 间隔）；交给读取者的 excludeLocal 从读取者的结果观察（是否再认出 QQ 仍开着的上一首的本地文件）。
+//
+// #220 起取词与取封面在后台进行、取词之后不再重读，载入值只在每拍拍首读到，读数间隔只因内存扫描（FindCookie、FindSongMid）
+// 拉长（doc/design/qqmusic-async-fetch-220-design.md §6.10「#245」「改名证据」、§6.11）。原先只为「取词之后的重读」而设的用例随
+// 重读删去。
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
+
+	"Metabox-Nexus-PlayerCap/i18n"
 )
 
-// reopenRead 是一次元数据读数：歌名、进度与播放状态字段（ok 为假即播放状态读失败）；metaFail 为真即整拍元数据读失败
-// （runSession 补记一次读不成后 continue，其余字段不看）。
-type reopenRead struct {
-	name     string
-	ms       uint32
-	state    uint32
-	ok       bool
-	metaFail bool
-}
-
-func rr(name string, ms, state uint32) reopenRead {
-	return reopenRead{name: name, ms: ms, state: state, ok: true}
-}
-
-// reopenFetch 是一拍里的取词（换歌认领且编号已知，或补取）：先调 during（如 QQ 在取词期间从另一入口重开、改写假内存里的
-// 记录），耗时 dur 后重读到 reread（nil 即重读失败）；ok 为取词成功，补取成功后取封面耗时 cover。
-type reopenFetch struct {
-	during func()
-	dur    time.Duration
-	reread *reopenRead
-	ok     bool
-	cover  time.Duration
-}
-
-// reopenWrite 是一次写入重开：第几拍（自 1 起）、信号是不是载入值（假即暂扣放行）。
-type reopenWrite struct {
-	beat      int
+// reopenLog 是一次写入重开：所在的拍与信号是不是载入值（假即 R2、R3 的兜底）。
+type reopenLog struct {
+	ms        int
 	byLoading bool
 }
 
-type reopenReplay struct {
-	r     *assocReader // nil 即没有读取者（Submit 什么也不做，取不到结果）
-	spec  playStateSpec
-	poll  time.Duration
-	bad   bool    // 本会话已判标志不可信（judge.bad）
-	ids   songKey // 当前歌曲的编号，认领时写进 key
-	beats int
-
-	loadOpen loadEdge
-	reopenG  reopenGuard
-	hold     switchHold
-	lastName string
-	lastMem  uint32
-	pending  bool // lyricsPending：在线取词还在补取
-	key      songKey
-	st       lyricState
-	shown    []string   // 最近给出的行（原文|翻译）
-	shows    [][]string // 每次要求重发时给出的行，即发出的各次歌词
-	writes   []reopenWrite
-	excludes []string         // 每次写入新 gen（换歌认领、补取块编号由缺到有）时 songKey 的 excludeLocal
-	evidence []renameEvidence // 每次换歌认领求得的改名证据
+// reopenLogs 返回会话写入的各次重开（reopenSong 每次恰打一条 Detail）。
+func reopenLogs(r *replay) []reopenLog {
+	loading := i18n.T("Same song reopened (QQ Music entered loading)")
+	fallback := i18n.T("Same song reopened (progress returned to the start)")
+	out := []reopenLog{}
+	for _, l := range r.logLines() {
+		switch {
+		case strings.Contains(l.line, loading):
+			out = append(out, reopenLog{l.ms, true})
+		case strings.Contains(l.line, fallback):
+			out = append(out, reopenLog{l.ms, false})
+		}
+	}
+	return out
 }
 
-func (p *reopenReplay) reopenSong(byLoading bool, progressMs uint32) {
-	p.reopenG.noteReopen(progressMs)
-	p.key.reopen++
-	p.st.reopened(p.key.reopen)
-	p.r.Submit(p.key)
-	p.writes = append(p.writes, reopenWrite{p.beats, byLoading})
-}
-
-func (p *reopenReplay) show(lines []lyricLine, changed bool) {
-	if changed {
-		p.shown = lineTexts(lines)
-		p.shows = append(p.shows, p.shown)
-	}
-}
-
-// beat 照 runSession 复述一拍：first 为首读，f 非 nil 时这一拍取词。换歌认领且编号已知时取词；补取只在补取进行中、未放行、
-// 歌名为已认领的、编号已知（p.ids）且用例给了 f 的拍做（runSession 里补取的节流由 backfillWindow 管，这里由用例给定）。
-// loadOpen 在第一拍按此时的轮询间隔建出（同 runSession 在轮询循环之前，用例可在第一拍之前改 p.poll）。
-func (p *reopenReplay) beat(first reopenRead, f *reopenFetch) {
-	time.Sleep(p.poll)
-	p.beats++
-	if p.beats == 1 {
-		p.loadOpen = newLoadEdge(p.poll)
-	}
-	if first.metaFail { // 整拍元数据读失败：补记一次读不成，结束这一拍
-		p.loadOpen.missed()
-		return
-	}
-	meta := first
-	sampleTime := time.Now()
-
-	loadUsable := p.spec.loadingUsable(p.bad, p.poll)
-	reopenedThisTick := false
-	if edge := p.loadOpen.step(p.spec, meta.state, meta.ok, sampleTime); p.reopenG.shouldReopenByLoading(loadUsable, edge, meta.name, p.lastName, p.key.hasIDs()) && !reopenedThisTick {
-		reopenedThisTick = true
-		p.reopenSong(true, meta.ms)
-	} else if !reopenedThisTick && p.reopenG.shouldReopenByFallback(false, meta.name, p.lastName, p.key.hasIDs()) {
-		reopenedThisTick = true
-		p.reopenSong(false, meta.ms)
-	}
-	// fetch 做一次取词与其后的重读，返回重读是否被采用（采用时读数与播放状态换成重读的）。
-	fetch := func() bool {
-		if f.during != nil {
-			f.during()
-		}
-		time.Sleep(f.dur)
-		var fresh *SongMetadata
-		var rerr error = errFakeNoAccess
-		if f.reread != nil {
-			fresh, rerr = &SongMetadata{Name: f.reread.name, ProgressMs: f.reread.ms, PlayState: f.reread.state, PlayStateOK: f.reread.ok}, nil
-		}
-		if !rereadSameSong(fresh, rerr, p.lastName, p.lastMem) {
-			return false
-		}
-		sampleTime = time.Now()
-		meta.ms, meta.state, meta.ok = fresh.ProgressMs, fresh.PlayState, fresh.PlayStateOK
-		return true
-	}
-
-	if meta.name != p.lastName && meta.name != "" && !strings.HasPrefix(meta.name, "QQ音乐") {
-		p.hold.drop(sampleTime)
-		p.lastName, p.lastMem = meta.name, meta.ms
-		p.reopenG.reset()
-		// 同 runSession 的换歌分支：上一首采纳的本地文件在 reset 之前取，改名证据成立时交空（第 5 版）
-		prevLocal := p.st.localPath()
-		renamed := p.loadOpen.claim(loadUsable, p.spec, p.poll)
-		p.evidence = append(p.evidence, renamed)
-		p.key = songKey{gen: p.key.gen + 1, songID: p.ids.songID, songMid: p.ids.songMid, name: meta.name, excludeLocal: excludeFor(prevLocal, renamed)}
-		p.excludes = append(p.excludes, p.key.excludeLocal)
-		p.st.reset(p.key.gen, false, time.Time{})
-		p.r.Submit(p.key)
-		p.pending = true
-		if p.key.hasIDs() && f != nil {
-			if fetch() {
-				if edge := p.loadOpen.step(p.spec, meta.state, meta.ok, sampleTime); p.reopenG.shouldReopenByLoading(loadUsable, edge, meta.name, p.lastName, p.key.hasIDs()) && !reopenedThisTick {
-					reopenedThisTick = true
-					p.reopenSong(true, meta.ms)
-				}
-			}
-			if f.ok {
-				// 同 runSession 的换歌拍：先按已接受的结果折算，取到本代次有变化的结果即换成它，合并后照现状发一次。
-				p.pending = false
-				p.st.setOnlineRaw(shiftFixture())
-				lines, _ := p.st.refresh(p.key.hasIDs(), stateOffsetSec)
-				if l, changed := takeResult(&p.st, p.r.Results(), p.key.hasIDs(), stateOffsetSec); changed {
-					lines = l
-				}
-				p.show(lines, true)
-			}
-		} else {
-			p.st.refresh(p.key.hasIDs(), stateOffsetSec)
-		}
-		f = nil
-	}
-
-	held, released := p.hold.step(p.lastMem, meta.ms, sampleTime)
-	if held {
-		return
-	}
-	if p.pending && !released && meta.name == p.lastName && f != nil && p.ids.hasIDs() {
-		if !p.key.hasIDs() {
-			// 同 runSession 的补取块：编号由缺到有时 gen 加一、reopen 归零、reset 并写入，excludeLocal 沿用认领时的，不求改名证据
-			p.key.gen++
-			p.key.reopen = 0
-			p.key.songID, p.key.songMid = p.ids.songID, p.ids.songMid
-			p.st.reset(p.key.gen, false, time.Time{})
-			p.r.Submit(p.key)
-			p.excludes = append(p.excludes, p.key.excludeLocal)
-		}
-		if fetch() {
-			if edge := p.loadOpen.step(p.spec, meta.state, meta.ok, sampleTime); p.reopenG.shouldReopenByLoading(loadUsable, edge, meta.name, p.lastName, p.key.hasIDs()) && !reopenedThisTick {
-				reopenedThisTick = true
-				p.reopenSong(true, meta.ms)
-			}
-		}
-		if f.ok {
-			p.pending = false
-			p.st.setOnlineRaw(shiftFixture())
-			p.show(p.st.refresh(p.key.hasIDs(), stateOffsetSec))
-			p.show(takeResult(&p.st, p.r.Results(), p.key.hasIDs(), stateOffsetSec))
-			time.Sleep(f.cover)
-		}
-	}
-	if meta.ms != p.lastMem {
-		seekDetected := released && meta.ms < p.lastMem
-		if p.lastMem > 0 && seekBack(p.lastMem, meta.ms) {
-			seekDetected = true
-		}
-		if seekDetected {
-			if p.reopenG.shouldReopenByFallback(released && meta.ms < p.lastMem, meta.name, p.lastName, p.key.hasIDs()) && !reopenedThisTick {
-				reopenedThisTick = true
-				p.reopenSong(false, meta.ms)
-			}
-		}
-		p.lastMem = meta.ms
-	}
-	p.reopenG.stepProgress(meta.ms, held, p.loadOpen.loading)
-	if p.lastName != "" {
-		p.show(takeResult(&p.st, p.r.Results(), p.key.hasIDs(), stateOffsetSec))
-	}
-}
-
-func newReopenReplay(r *assocReader) *reopenReplay {
-	return &reopenReplay{r: r, spec: knownVersions["22.82"].PlayState, poll: 50 * time.Millisecond,
-		ids: songKey{songID: 100, songMid: "003M"}}
-}
-
-func wantWrites(t *testing.T, p *reopenReplay, want ...reopenWrite) {
-	t.Helper()
-	if !slices.Equal(p.writes, want) {
-		t.Fatalf("写入重开 %+v，want %+v", p.writes, want)
-	}
-	if p.key.reopen != uint64(len(want)) {
-		t.Fatalf("会话的 reopen %d，want %d", p.key.reopen, len(want))
-	}
-}
-
-// 终审反例：22.82、轮询 50 ms、编号已知，读取者已按 mid 键记录认出并显示关联 A，在线取词还在补取。某拍首读为在播值 3、
-// 进度 800 ms，随即补取；取词期间 QQ 从专辑页重开同一首（记录改为 id 键），取词返回后重读到载入值 2、进度 0，被采用（回退
-// 不足 2 秒）；取封面耗时 500 ms，长过载入的持续时间，下一拍读到 3。重读里的载入值由无到有即写入一次重开，读取者重读记录，
-// 最终显示关联 B。本代次第 1 秒的复扫（1.05 s）落在取词期间、同样认出 id 键，不重开也会换上 B，所以重开与否靠写入的断言区分。
-// 变异自证（实测，改的是本复述）：补取重读处不交给 loadOpen（即修复之前的接线），只见到 3、3，不写重开而红。
-func TestReopenSeenInFillReread(t *testing.T) {
-	e := reopenEnv(midURL("003M"))
-	runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-		p := newReopenReplay(r)
-		p.beat(rr("百", 0, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr("百", 100, 3))}) // 认领，在线取词失败
-		for ms := uint32(150); ms <= 750; ms += 50 {
-			p.beat(rr("百", ms, 3), nil)
-		}
-		if !slices.Equal(p.shown, assocLines) {
-			t.Fatalf("重开之前显示 %q，want 关联 A", p.shown)
-		}
-		p.beat(rr("百", 800, 3), &reopenFetch{during: func() { reopenRecord(e, idURL(100)) }, dur: 300 * time.Millisecond,
-			reread: ptr(rr("百", 0, 2)), ok: true, cover: 500 * time.Millisecond})
-		p.beat(rr("百", 900, 3), nil)
-		p.beat(rr("百", 950, 3), nil)
-		wantWrites(t, p, reopenWrite{15, true})
-		if !slices.Equal(p.shown, assocLines2) {
-			t.Fatalf("重开之后显示 %q，want 关联 B", p.shown)
-		}
-		// 认领那一拍（50 ms）、本代次第 1 秒的复扫（1.05 s）与重读写入重开之时（850 ms 起取词 300 ms）各扫一次
-		wantTimes(t, "扫描", e.mem.scanTimes(), []time.Duration{50 * time.Millisecond, 1050 * time.Millisecond, 1150 * time.Millisecond})
-	})
-}
-
-func ptr[T any](v T) *T { return &v }
-
-// 终审第 2 轮的反例：认领拍首读为新歌、进度 100 ms、在播值 3，认领时已写入读取者。阻塞的取词期间读取者先按 mid 键记录认出
-// 关联 A，随后 QQ 从另一入口重开同一首（记录改为 id 键，关联 B）；取词返回后重读同名、进度 0、载入值 2，下一拍仍为 2，之后为 3。
-// 认领重读里的载入值由无到有即写一次重开，读取者再扫一轮，最终显示 B；（1，0）的 A 在认领拍被拒、一次也不显示。
-// 变异自证（实测，改的是本复述）：换歌重读处只交给 loadOpen、不写（第 1 轮的接线），reopen 一直为 0、显示 A 而红。
-func TestReopenSeenInClaimReread(t *testing.T) {
-	e := reopenEnv(midURL("003M"))
-	runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-		p := newReopenReplay(r)
-		p.beat(rr("百", 100, 3), &reopenFetch{during: func() {
-			synctest.Wait() // 读取者处理认领时的写入：扫描、认出 A、发出（1，0）的结果
-			wantTimes(t, "认领时的扫描", e.mem.scanTimes(), []time.Duration{50 * time.Millisecond})
-			reopenRecord(e, idURL(100))
-		}, dur: 200 * time.Millisecond, reread: ptr(rr("百", 0, 2)), ok: true})
-		p.beat(rr("百", 50, 2), nil)
-		p.beat(rr("百", 100, 3), nil)
-		p.beat(rr("百", 150, 3), nil)
-		wantWrites(t, p, reopenWrite{1, true})
-		if !slices.Equal(p.shown, assocLines2) {
-			t.Fatalf("显示 %q，want 关联 B", p.shown)
-		}
-		for _, s := range p.shows {
-			if slices.Equal(s, assocLines) {
-				t.Fatalf("显示过关联 A：%q", p.shows)
-			}
-		}
-		wantTimes(t, "扫描", e.mem.scanTimes(), []time.Duration{50 * time.Millisecond, 250 * time.Millisecond})
-	})
-}
-
-// 换歌认领取词之后的重读：首读不是载入值、重读才见到，即认领之后开始了一次新的载入，按由无到有写一次重开，下一拍仍为载入值
-// 不再写，gen 仍为 1。反例：首读已是载入值、重读仍为载入值（step 已记下首读），不写；重读与其后各拍都是在播值，不写；首读为
-// 载入值而重读被拒（歌名不同），不看重读，下一拍仍为载入值也不写。
-// 变异自证（实测，改的是本复述）：换歌重读处只交给 loadOpen、不写，第一例不写而红；换歌重读处不交给 loadOpen，第一例到下一拍
-// 才写、拍号不符而红。
-func TestReopenOnClaimReread(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		first  reopenRead
-		reread reopenRead
-		then   uint32 // 其后两拍的播放状态（之后一拍为 3）
-		want   []reopenWrite
-	}{
-		{"首读为在播值、重读为载入值", rr("百", 0, 3), rr("百", 50, 2), 2, []reopenWrite{{1, true}}},
-		{"首读即为载入值、重读仍为载入值", rr("百", 0, 2), rr("百", 50, 2), 2, nil},
-		{"重读与其后都是在播值", rr("百", 0, 3), rr("百", 50, 3), 3, nil},
-		{"首读为载入值、重读被拒（歌名不同）", rr("百", 0, 2), rr("千", 50, 2), 2, nil},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				p := newReopenReplay(nil)
-				p.beat(c.first, &reopenFetch{dur: 200 * time.Millisecond, reread: ptr(c.reread), ok: true})
-				p.beat(rr("百", 100, c.then), nil)
-				p.beat(rr("百", 150, c.then), nil)
-				p.beat(rr("百", 200, 3), nil)
-				wantWrites(t, p, c.want...)
-				if p.key.gen != 1 {
-					t.Fatalf("gen %d，want 1", p.key.gen)
-				}
-			})
-		})
-	}
-}
-
-// QQ 先换歌名、后开始载入（新歌自己的载入只出现在认领重读里）时，新歌在认领拍多写一次重开：读取者多扫一轮，与重读为在播值
-// （不写）的同一首相比，最终显示相同（关联 A）。只断言最终显示与扫描次数：多写一次时此前的关联结果因代次不符被拒，认领拍先发
-// 在线歌词、关联歌词晚这一轮出现，两者发出的中间序列不同。
-// 变异自证（实测，改的是本复述）：重开不写入读取者，多写一次的那一例最终只显示在线歌词而红。
-func TestClaimRereadExtraReopenSameResult(t *testing.T) {
-	run := func(t *testing.T, state uint32) (*reopenReplay, []time.Duration) {
-		var p *reopenReplay
-		var scans []time.Duration
-		e := reopenEnv(midURL("003M"))
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			p = newReopenReplay(r)
-			p.beat(rr("百", 100, 3), &reopenFetch{dur: 200 * time.Millisecond, reread: ptr(rr("百", 0, state)), ok: true})
-			for ms := uint32(50); ms <= 500; ms += 50 {
-				p.beat(rr("百", ms, 3), nil)
-			}
-			scans = e.mem.scanTimes()
-		})
-		return p, scans
-	}
-	extra, extraScans := run(t, 2)
-	plain, plainScans := run(t, 3)
-	wantWrites(t, extra, reopenWrite{1, true})
-	wantWrites(t, plain)
-	for _, c := range []struct {
-		name string
-		p    *reopenReplay
-	}{{"多写一次重开", extra}, {"不写重开", plain}} {
-		if !slices.Equal(c.p.shown, assocLines) {
-			t.Fatalf("%s：最终显示 %q，want 关联 A", c.name, c.p.shown)
-		}
-	}
-	if len(extraScans) != 2 || len(plainScans) != 1 {
-		t.Fatalf("扫描次数：多写一次的 %v，不写的 %v；want 2 次与 1 次", extraScans, plainScans)
-	}
-}
-
-// 每拍至多写入一次：拍首已因载入值写过重开，补取之后的重读仍是载入值，不再写；重读为在播值、下一拍又是在播值也不再写。
-// 拍首写过之后重读不可能再见到由无到有（拍首的 step 已记下载入值），所以「本拍一次」的约束在这里只是兜底：本复述去掉它，
-// 本例仍绿（实测）；runSession 里去掉它由 assocwiring_test.go 的门禁报出。
+// 每拍至多写入一次重开（#245 增补设计 §3.3；runSession 的 reopenedThisTick 与 reopenGuard.consumed）：有标志（22.82），「百」编号
+// 就绪。拍首的 R1（载入值由无到有）与同一拍的 R2（暂扣放行按回跳补发）或 R3（暂停在开头 1 秒以内后恢复）都成立时只写一次，为 R1：
+//   - R1 与 R2 同拍：读数自 30 s 走，400 ms 回到开头，暂扣 400 ms，800 ms 放行；800 ms 那一拍标志由在播变为载入。
+//   - R1 与 R3 同拍：300 ms 暂停（读数停在 300），600 ms 标志由暂停变为载入、读数前进 600（一步不小于 500 即判恢复），锚点 900 落在
+//     开头 1 秒以内。
+//
+// 反例（对照）：同样的读数，那一拍标志不是载入值（在播）时 R1 不成立，由 R2、R3 写入一次兜底的重开，证明这两条在那一拍确实成立。
+//
+// 变异自证（隔离副本实测）：两道守卫互为兜底。qqmusic.go 里 R2、R3 两支去掉 && !reopenedThisTick：本例绿（reopenG.consumed 拦下），
+// assocwiring_test.go 的 TestRunSessionAssocWiring 报出；loadwindow.go 的 noteReopen 不置 consumed（生产函数）：本例绿
+// （reopenedThisTick 拦下），reopenguard_test.go 多例红；两处同时改：「R1 与 R2 同拍」「R1 与 R3 同拍」各写两次而红，两个对照绿。
 func TestReopenAtMostOncePerBeat(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		reread reopenRead
-	}{
-		{"重读仍是载入值", rr("百", 850, 2)},
-		{"重读为在播值", rr("百", 850, 3)},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				p := newReopenReplay(nil)
-				p.beat(rr("百", 0, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr("百", 100, 3))})
-				p.beat(rr("百", 800, 2), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(c.reread)})
-				p.beat(rr("百", 900, 3), nil)
-				wantWrites(t, p, reopenWrite{2, true})
-			})
-		})
-	}
-}
-
-// 补取之后的重读被拒（歌名不同；回退超过 2 秒而落在开头 1 秒内，会触发暂扣），重读里的载入值不交给 loadOpen：这一拍不写
-// 重开，下一拍首读为载入值时才按由无到有写入（若交给了 loadOpen，下一拍就不是由无到有）。
-// 变异自证（实测，改的是本复述）：重读不经 rereadSameSong、一律采用，两例都在重读那一拍写了重开而红。
-func TestReopenIgnoresRejectedFillReread(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		before uint32
-		reread reopenRead
-		next   reopenRead
-	}{
-		{"歌名不同", 800, rr("千", 50, 2), rr("百", 850, 2)},
-		{"回退超过 2 秒、落在开头", 30000, rr("百", 500, 2), rr("百", 500, 2)},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				p := newReopenReplay(nil)
-				p.beat(rr("百", 0, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr("百", 100, 3))})
-				p.beat(rr("百", c.before, 3), nil)
-				p.beat(rr("百", c.before, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(c.reread)})
-				wantWrites(t, p)
-				p.beat(c.next, nil)
-				wantWrites(t, p, reopenWrite{4, true})
-			})
-		})
-	}
-}
-
-// 认领拍编号已知、关联表另有本地条目 F 且被 QQ 打开（设计 §6.5 第 6 步「显示的转移与事件」，第 5 版）：读取者（真的，配占用
-// 查询桩）在取词返回之前给出本地文件的结果 → 换歌拍直接发本地歌词，发出的只有本地那一份；占用查询在取词期间阻塞、取词返回之后
-// 才给出 → 换歌拍先发在线，下一拍换成本地。两例都不读当前歌曲记录（第 0 秒的认定先于读记录）。
-func TestClaimTakesLocalResultWithIDs(t *testing.T) {
-	setup := func(e *readerEnv) {
-		e.fs.put(testTablePath, tableDat(append(slices.Clone(reopenTables), widItemF)...))
-		e.fs.put(widF, []byte("audio"))
-		e.fs.put(widLyrF, []byte(widLRC))
-	}
-	t.Run("取词返回之前给出", func(t *testing.T) {
-		e := reopenEnv(midURL("003M"))
-		setup(e)
-		e.rm.fn = openBy([]string{widF}, testQQPID)
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			p := newReopenReplay(r)
-			p.beat(rr("百", 0, 3), &reopenFetch{dur: 200 * time.Millisecond, reread: ptr(rr("百", 50, 3)), ok: true})
-			for ms := uint32(100); ms <= 500; ms += 50 {
-				p.beat(rr("百", ms, 3), nil)
-			}
-			if len(p.shows) != 1 || !slices.Equal(p.shows[0], widLines) {
-				t.Fatalf("发出的歌词 %q，want 只有本地那一份", p.shows)
-			}
-			wantTimes(t, "扫描", e.mem.scanTimes(), nil)
-		})
-	})
-	t.Run("取词返回之后给出", func(t *testing.T) {
-		e := reopenEnv(midURL("003M"))
-		setup(e)
-		var g gate
-		e.beforeStart = g.arm
-		e.rm.fn = func(paths []string) ([]uint32, error) {
-			g.wait()
-			return openBy([]string{widF}, testQQPID)(paths)
-		}
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			p := newReopenReplay(r)
-			p.beat(rr("百", 0, 3), &reopenFetch{dur: 200 * time.Millisecond, reread: ptr(rr("百", 50, 3)), ok: true})
-			if len(p.shows) != 1 || !slices.Equal(p.shows[0], onlineTexts) {
-				t.Fatalf("换歌拍发出的歌词 %q，want 在线", p.shows)
-			}
-			g.release()
-			p.beat(rr("百", 100, 3), nil)
-			if len(p.shows) != 2 || !slices.Equal(p.shows[1], widLines) {
-				t.Fatalf("下一拍发出的歌词 %q，want 换成本地", p.shows)
-			}
-			for ms := uint32(150); ms <= 500; ms += 50 {
-				p.beat(rr("百", ms, 3), nil)
-			}
-			if len(p.shows) != 2 {
-				t.Fatalf("发出的歌词 %q，want 只有在线与本地两次", p.shows)
-			}
-			wantTimes(t, "扫描", e.mem.scanTimes(), nil)
-		})
-	})
-}
-
-// 载入信号不可用（本会话已判标志不可信；实际轮询超过 1 秒）：补取之后的重读见到载入值也不写重开；随后进度回到开头、暂扣
-// 放行按回跳补发时由暂扣支写入一次。
-// 变异自证（实测，改的是本复述）：补取重读的载入支去掉 loadUsable，两例在重读那一拍多写一次而红。
-func TestReopenFillRereadUnusable(t *testing.T) {
-	for _, c := range []struct {
 		name string
-		bad  bool
-		poll time.Duration
+		set  func(r *replay, playing, paused, loading int)
+		want []reopenLog
 	}{
-		{"已判不可信", true, 50 * time.Millisecond},
-		{"轮询超过 1 秒", false, 1500 * time.Millisecond},
+		{"R1 与 R2 同拍", func(r *replay, playing, _, loading int) {
+			r.stateAt = flags(0, playing, 800, loading, 900, playing)
+			r.run(0, 1500, 100, segs(seg{0, "百", 30000, true}, seg{400, "百", 0, true}))
+		}, []reopenLog{{800, true}}},
+		{"对照：只有 R2", func(r *replay, playing, _, _ int) {
+			r.stateAt = flags(0, playing)
+			r.run(0, 1500, 100, segs(seg{0, "百", 30000, true}, seg{400, "百", 0, true}))
+		}, []reopenLog{{800, false}}},
+		{"R1 与 R3 同拍", func(r *replay, playing, paused, loading int) {
+			r.stateAt = flags(0, playing, 300, paused, 600, loading, 700, playing)
+			r.run(0, 1500, 100, segs(seg{0, "百", 0, true}, seg{300, "百", 300, false}, seg{600, "百", 900, true}))
+		}, []reopenLog{{600, true}}},
+		{"对照：只有 R3", func(r *replay, playing, paused, _ int) {
+			r.stateAt = flags(0, playing, 300, paused, 600, playing)
+			r.run(0, 1500, 100, segs(seg{0, "百", 0, true}, seg{300, "百", 300, false}, seg{600, "百", 900, true}))
+		}, []reopenLog{{600, false}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				p := newReopenReplay(nil)
-				p.bad, p.poll = c.bad, c.poll
-				p.beat(rr("百", 0, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr("百", 100, 3))})
-				p.beat(rr("百", 30000, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr("百", 30100, 2))})
-				wantWrites(t, p)
-				for range 12 {
-					p.beat(rr("百", 0, 3), nil)
-				}
-				if len(p.writes) != 1 || p.writes[0].byLoading {
-					t.Fatalf("写入重开 %+v，want 暂扣支写入一次", p.writes)
-				}
-			})
+			r := newReplay(t, 0, map[string]replaySong{"百": {durMs: 200000, singer: "S", sid: 100,
+				tries: []replayTry{{lines: linesA, coverMs: 50}}}})
+			playing, paused := flagged(r)
+			c.set(r, playing, paused, int(r.spec.Loading[0]))
+			if got := reopenLogs(r); !slices.Equal(got, c.want) {
+				t.Fatalf("写入的重开 %+v，期望 %+v", got, c.want)
+			}
 		})
 	}
 }
 
-// adoptLocal 以本代次来源为本地文件 path 的结果经状态机造出「上一首采纳过的本地文件」。
-func adoptLocal(t *testing.T, p *reopenReplay, path string) {
-	t.Helper()
-	p.st.apply(assocResult{gen: p.key.gen, reopen: p.key.reopen, kind: resDesired, source: srcLocal, localPath: path}, p.key.hasIDs(), stateOffsetSec)
-	if p.st.localPath() != path {
-		t.Fatalf("采纳的本地文件 %q，want %q —— 夹具失效", p.st.localPath(), path)
-	}
-}
-
-// renameFirstPlay 复述 11-24 的首次放（设计 §2.5、§6.5 第 5 步）：认领文件名（编号缺位）的那一拍读到 2，随即造出采纳的本地文件
-// X（widF）；第 2～15 拍歌名不变、读到 3（mid 可改写其中的读数）；第 16 拍（约 0.75 秒后）歌名变为匹配名，QQ 改名，这一拍读到
-// renameState；随后编号落位，第 17 拍补取块写入新 gen 并取词。
-func renameFirstPlay(t *testing.T, p *reopenReplay, renameState uint32, mid func(beat int, r reopenRead) reopenRead) {
-	t.Helper()
-	p.ids = songKey{}
-	p.beat(rr(widStem, 0, 2), nil)
-	adoptLocal(t, p, widF)
-	for i := 2; i <= 15; i++ {
-		r := rr(widStem, uint32(i-1)*50, 3)
-		if mid != nil {
-			r = mid(i, r)
-		}
-		p.beat(r, nil)
-	}
-	p.beat(rr(widMatch, 750, renameState), nil)
-	p.ids = songKey{songID: widID}
-	p.beat(rr(widMatch, 800, 3), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr(widMatch, 900, 3)), ok: true})
-}
-
-// 换歌认领时的改名证据（设计 §6.5 第 5 步、§6.8「改名证据」、§7「会话」的「改名证据」），照 runSession 复述：真的歌词状态机与
-// loadEdge，记下每次写入新 gen 的 excludeLocal（认领、补取块编号由缺到有）。各例断言写入的 excludeLocal 序列与改名那次认领的原因。
-//   - 现行版本表（22.82，G 为 0）：11-24 首次放的序列 → 改名那次交 X、编号落位之后仍为 X，原因为门槛为 0，与第 4 版逐事件相同。
-//   - 注入 G = 100 ms 的同一序列 → 改名那次交空、编号落位之后仍为空。
-//   - 注入 G 而没有证据，交 X：改名那一拍读到 2；其间有一拍整拍元数据读失败；轮询 500 ms；补取的取词阻塞 400 ms、其间真实
-//     换到别的歌（状态 3→2→3 都落在取词期间），取词之后的重读因歌名不同被拒，下一拍首读即为新歌（第 5 版第 1 轮设计审的反例）。
-//   - 真实换歌（反例，真读取者配占用查询桩）：上一首为本地文件 X，换到在线歌曲 Y，换歌那一拍读到 2 → 交 X；QQ 仍开着 X，读取者
-//     不认定它，Y 为在线。
+// 认领拍编号已知、关联表另有本地条目 F 且 QQ 开着它（设计 §6.5 第 6 步「显示的转移与事件」，第 5 版；#220 设计 §6.4 第 6 步、
+// §6.8 T～M 行）：认领拍一律先发空的 all_lyrics（不带 index:-1）。读取者（真的，占用查询经 gate 阻塞到放行）的本地结果
+//   - 先于在线结果（250 ms 放行，在线取词 1000 ms）：300 ms 发本地那一份，在线落地不重发，带行的只有这一条；
+//   - 晚于在线结果（在线取词 300 ms，650 ms 放行）：300 ms 先发在线，700 ms 换成本地，两条。
 //
-// 变异自证（实测）：claim 不看 sawGap，「补取的取词阻塞 400 ms」红；claim 不比轮询间隔与门槛，「轮询 500 ms」红；excludeFor 反过来，
-// 各例红；给 22.82 填 100 ms，「现行版本表」红。
+// 两例都不读当前歌曲记录（第 0 秒的本地认定先于读记录）。
+//
+// 变异自证（隔离副本实测）：qqmusic.go 里取词成功一律重发（V9）：「取词返回之前给出」一例在线落地时重发本地那一份而红；
+// TestRunSessionAssocWiring 同报。
+func TestClaimTakesLocalResultWithIDs(t *testing.T) {
+	online := []string{"L0|", "L1|"} // 夹具写出的在线两行
+	for _, c := range []struct {
+		name      string
+		fetchMs   int
+		releaseAt int
+		want      [][]string
+		at        []int
+	}{
+		{"取词返回之前给出", 1000, 250, [][]string{widLines}, []int{300}},
+		{"取词返回之后给出", 300, 650, [][]string{online, widLines}, []int{300, 700}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := reopenEnv(midURL("003M"))
+			e.fs.put(testTablePath, tableDat(append(slices.Clone(reopenTables), widItemF)...))
+			e.fs.put(widF, []byte("audio"))
+			e.fs.put(widLyrF, []byte(widLRC))
+			var g gate
+			e.beforeStart = g.arm
+			e.rm.fn = func(paths []string) ([]uint32, error) {
+				g.wait()
+				return openBy([]string{widF}, testQQPID)(paths)
+			}
+			r := newReplay(t, 0, map[string]replaySong{"百": {durMs: 200000, singer: "S", sid: 100, smid: "003M",
+				tries: []replayTry{{lines: linesA, fetchMs: c.fetchMs, coverMs: 50}}}})
+			r.reader = e
+			r.run(0, 2000, 100, steady("百"))
+			r.at(c.releaseAt, g.release)
+			snap := snapReader(r, e, 2000)
+
+			claim := expectTick(t, r, 0, "st:playing info all")
+			if lyricCount(claim[2]) != 0 {
+				t.Errorf("认领拍的 all_lyrics %d 行，期望 0", lyricCount(claim[2]))
+			}
+			var at []int
+			for _, ev := range lyricAlls(r) {
+				at = append(at, ev.ms)
+			}
+			if got := shownTexts(r); !slices.EqualFunc(got, c.want, slices.Equal) || !slices.Equal(at, c.at) {
+				t.Fatalf("带行的 all_lyrics %q 在 %v，期望 %q 在 %v", got, at, c.want, c.at)
+			}
+			wantTimes(t, "扫描当前歌曲记录", snap.scans, nil)
+		})
+	}
+}
+
+// 换歌认领时的改名证据（设计 §6.5 第 5 步、§6.8「改名证据」、§7「会话」的「改名证据」），在真会话上走 11-24 的首次放（设计 §2.5）：
+// 认领文件名 widStem（编号缺位）的那一拍读到载入值 2，读取者第 0 秒认出 QQ 开着的本地文件 X（widF）并采纳；此后歌名不变、读到在播值
+// 3；第 15 拍歌名变为匹配名 widMatch（QQ 改名），这一拍读到 renameState；编号自下一拍起可读，补取取词成功。改名那次认领打一条
+// Detail：证据成立即「保留上一首的本地文件作候选」，不成立即「排除」并带原因；都带窗口里相邻读数的最长间隔。excludeLocal 从读取者
+// 观察：保留时读取者对 widMatch 再认出 X，最后显示的是 X 的歌词；排除时认不出、编号落位后为在线，最后显示在线的两行（编号补齐不改
+// excludeLocal，#248）。各例：
+//   - 现行版本表（22.82，G 为 0）：排除，原因为本版本没有载入采样门槛；与第 4 版逐事件相同。
+//   - 注入 G = 100 ms 的同一序列：保留。
+//   - 注入 G，改名那一拍读到 2：排除，见到载入值。
+//   - 注入 G，其间有一拍整拍元数据读失败（350 ms）：排除，播放状态读不成；最长间隔 100 ms。
+//   - 注入 G，轮询 500 ms：排除，轮询间隔不小于门槛；最长间隔 500 ms。
+//   - 注入 G，补取拍的堆扫描阻塞 400 ms（第 5 版第 1 轮设计审的反例，#220 起读数间隔只因内存扫描拉长）：widStem 的补取在 500 ms
+//     那一拍经 FindSongMid 扫堆阻塞 400 ms，其间真实换到乙（状态 3→2→3 都落在阻塞之中，读不到），下一拍 950 ms 首读即为乙：排除，
+//     采样缺口，最长间隔 450 ms。
+//   - 真实换歌（反例）：上一首为本地文件 X，换到在线歌曲 widMatch（编号就绪），换歌那一拍读到 2：排除，见到载入值；QQ 仍开着 X，
+//     读取者不认定它，widMatch 显示在线的两行。
+//
+// 认领与补取的取词、取封面各 20 ms：轮询 50 ms 时取封面 50 ms 会恰在拍格上返回（夹具文件头「时间」），与那一拍的先后不确定。
+//
+// 变异自证（隔离副本实测）：claim 不看 sawGap，「补取拍的堆扫描阻塞 400 ms」红；claim 不比轮询间隔与门槛，「轮询 500 ms」红；
+// excludeFor 反过来，七例都红；给 22.82 的 LoadingMinGap 填 100 ms，「现行版本表」红。四条都改在生产函数（loadwindow.go、mem.go），
+// loadwindow_test.go 的 TestLoadEdgeClaim、TestExcludeFor、TestLoadEdgeClaimProductionZero 等各自同红。
 func TestRenameEvidenceReplay(t *testing.T) {
 	const (
 		zeroGate = "no loading sample threshold for this QQ Music version"
@@ -542,92 +175,109 @@ func TestRenameEvidenceReplay(t *testing.T) {
 		unread   = "unreadable play state"
 		gapSeen  = "sampling gap"
 	)
-	check := func(t *testing.T, p *reopenReplay, excludes []string, ok bool, reason string) {
-		t.Helper()
-		if !slices.Equal(p.excludes, excludes) {
-			t.Fatalf("写入的 excludeLocal %q，want %q", p.excludes, excludes)
-		}
-		if len(p.evidence) < 2 || p.evidence[1].ok != ok || p.evidence[1].reason != reason {
-			t.Fatalf("改名证据 %+v，want 第二次认领 ok %v、原因 %q", p.evidence, ok, reason)
-		}
+	online := []string{"L0|", "L1|"}
+	tries := []replayTry{{lines: linesA, fetchMs: 20, coverMs: 20}}
+	newEnv := func() *readerEnv {
+		e := widEnv(widItemF)
+		e.rm.fn = openBy([]string{widF}, testQQPID)
+		return e
 	}
-	for _, c := range []struct {
-		name     string
-		spec     playStateSpec
-		poll     time.Duration
-		state    uint32 // 改名那一拍的播放状态
-		mid      func(int, reopenRead) reopenRead
-		excludes []string
-		ok       bool
-		reason   string
-	}{
-		{"现行版本表（G 为 0）", knownVersions["22.82"].PlayState, 0, 3, nil, []string{"", widF, widF}, false, zeroGate},
-		{"注入 G、有证据", spec100(), 0, 3, nil, []string{"", "", ""}, true, ""},
-		{"注入 G、改名那一拍读到 2", spec100(), 0, 2, nil, []string{"", widF, widF}, false, edgeSeen},
-		{"注入 G、其间有一拍整拍元数据读失败", spec100(), 0, 3, func(i int, r reopenRead) reopenRead {
-			if i == 8 {
-				return reopenRead{metaFail: true}
+	// check 核对改名证据的 Detail 恰一条（reason 为空即保留）、最长间隔 gap，以及最后显示的歌词。
+	check := func(t *testing.T, r *replay, reason string, gap time.Duration, last []string) {
+		t.Helper()
+		keep := i18n.T("Song changed; keeping the previous local file as a candidate (same playback renamed by QQ Music); longest gap between play-state reads %v")
+		drop := i18n.T("Song changed; excluding the previous local file: %s; longest gap between play-state reads %v")
+		want := fmt.Sprintf(keep, gap)
+		if reason != "" {
+			want = fmt.Sprintf(drop, i18n.T(reason), gap)
+		}
+		prefixes := []string{keep[:strings.Index(keep, "%")], drop[:strings.Index(drop, "%")]}
+		var got []string
+		for _, l := range r.logLines() {
+			for _, p := range prefixes {
+				if strings.Contains(l.line, p) {
+					got = append(got, l.line)
+				}
 			}
-			return r
-		}, []string{"", widF, widF}, false, unread},
-		{"注入 G、轮询 500 ms", spec100(), 500 * time.Millisecond, 3, nil, []string{"", widF, widF}, false, slowPoll},
+		}
+		if len(got) != 1 || !strings.Contains(got[0], want) {
+			t.Fatalf("改名证据的 Detail %q，期望恰一条含 %q", got, want)
+		}
+		expectShownLast(t, r, last)
+	}
+
+	for _, c := range []struct {
+		name   string
+		spec   playStateSpec
+		pollMs int
+		state  int // 改名那一拍的播放状态
+		miss   int // 整拍元数据读失败的拍，0 即没有
+		reason string
+		gap    time.Duration
+	}{
+		{"现行版本表（G 为 0）", knownVersions["22.82"].PlayState, 50, 3, 0, zeroGate, 50 * time.Millisecond},
+		{"注入 G、有证据", spec100(), 50, 3, 0, "", 50 * time.Millisecond},
+		{"注入 G、改名那一拍读到 2", spec100(), 50, 2, 0, edgeSeen, 50 * time.Millisecond},
+		{"注入 G、其间有一拍整拍元数据读失败", spec100(), 50, 3, 350, unread, 100 * time.Millisecond},
+		{"注入 G、轮询 500 ms", spec100(), 500, 3, 0, slowPoll, 500 * time.Millisecond},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				p := newReopenReplay(nil)
-				p.spec = c.spec
-				if c.poll > 0 {
-					p.poll = c.poll
-				}
-				renameFirstPlay(t, p, c.state, c.mid)
-				if p.key.gen != 3 || p.key.songID != widID {
-					t.Fatalf("会话的 gen %d、songID %d，want 3、%d（认领、改名、编号落位）", p.key.gen, p.key.songID, widID)
-				}
-				check(t, p, c.excludes, c.ok, c.reason)
+			rename := 15 * c.pollMs
+			r := newReplay(t, 0, map[string]replaySong{
+				widStem:  {durMs: 200000, singer: "歌手甲", pending: true},
+				widMatch: {durMs: 200000, singer: "歌手甲", sid: widID, smid: widMid, pending: true, idsAt: rename + c.pollMs, tries: tries},
 			})
+			r.reader = newEnv()
+			r.spec = c.spec
+			r.stateAt = flags(0, 2, c.pollMs, 3, rename, c.state, rename+c.pollMs, 3)
+			r.run(0, rename+3000, c.pollMs, segs(seg{0, widStem, 0, true}, seg{rename, widMatch, uint32(rename), true}))
+			if c.miss > 0 {
+				r.miss(c.miss)
+			}
+			last := online
+			if c.reason == "" {
+				last = widLines
+			}
+			check(t, r, c.reason, c.gap, last)
 		})
 	}
 
-	t.Run("注入 G、补取的取词阻塞 400 ms（第 5 版第 1 轮设计审）", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			p := newReopenReplay(nil)
-			p.spec = spec100()
-			p.beat(rr("甲", 0, 2), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr("甲", 100, 3))}) // 认领 X，在线取词失败
-			adoptLocal(t, p, widF)
-			for ms := uint32(150); ms <= 350; ms += 50 {
-				p.beat(rr("甲", ms, 3), nil)
-			}
-			p.beat(rr("甲", 400, 3), &reopenFetch{dur: 400 * time.Millisecond, reread: ptr(rr("乙", 0, 3)), ok: true})
-			p.beat(rr("乙", 50, 3), nil)
-			check(t, p, []string{"", widF}, false, gapSeen)
-			if p.evidence[1].maxGap != 450*time.Millisecond {
-				t.Fatalf("最长读数间隔 %v，want 450ms", p.evidence[1].maxGap)
-			}
+	t.Run("注入 G、补取拍的堆扫描阻塞 400 ms（第 5 版第 1 轮设计审）", func(t *testing.T) {
+		r := newReplay(t, 0, map[string]replaySong{
+			widStem: {durMs: 200000, singer: "歌手甲", pending: true},
+			"乙":     {durMs: 200000, singer: "歌手乙", sid: 200, tries: tries},
 		})
+		r.reader = newEnv()
+		r.spec = spec100()
+		r.heapMid = true
+		r.heap = func(at int, _ uint32) (string, int) {
+			if at == 500 {
+				return "", 400
+			}
+			return "", 0
+		}
+		r.stateAt = flags(0, 2, 50, 3, 600, 2, 800, 3)
+		r.run(0, 2000, 50, segs(seg{0, widStem, 0, true}, seg{900, "乙", 0, true}))
+		if got := startsOf(reqs(r, "lrc", "乙")); !slices.Equal(got, []int{950}) {
+			t.Fatalf("乙的取词在 %v，期望 950ms 认领时一次（堆扫描阻塞之后的第一拍）", got)
+		}
+		check(t, r, gapSeen, 450*time.Millisecond, online)
 	})
 
 	t.Run("真实换歌（反例）", func(t *testing.T) {
-		e := widEnv(widItemF) // 表里只有 X 的本地条目，Y 没有条目
-		e.rm.fn = openBy([]string{widF}, testQQPID)
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			p := newReopenReplay(r)
-			p.spec = spec100()
-			p.ids = songKey{}
-			for ms := uint32(0); ms <= 400; ms += 50 {
-				p.beat(rr(widStem, ms, 3), nil) // 本地文件 X，编号缺位，读取者第 0 秒认定 X
-			}
-			if p.st.localPath() != widF {
-				t.Fatalf("上一首采纳的本地文件 %q，want %q", p.st.localPath(), widF)
-			}
-			p.ids = songKey{songID: widID}
-			p.beat(rr(widMatch, 0, 2), &reopenFetch{dur: 100 * time.Millisecond, reread: ptr(rr(widMatch, 100, 2)), ok: true}) // 换到在线歌曲 Y
-			for ms := uint32(150); ms <= 600; ms += 50 {
-				p.beat(rr(widMatch, ms, 3), nil)
-			}
-			check(t, p, []string{"", widF}, false, edgeSeen)
-			if p.st.source() != srcOnline || !slices.Equal(p.shown, onlineTexts) {
-				t.Fatalf("Y 的来源 %v、显示 %q，want 在线 %q", p.st.source(), p.shown, onlineTexts)
-			}
+		r := newReplay(t, 0, map[string]replaySong{
+			widStem:  {durMs: 200000, singer: "歌手甲", pending: true},
+			widMatch: {durMs: 200000, singer: "歌手甲", sid: widID, smid: widMid, tries: tries},
 		})
+		r.reader = newEnv()
+		r.spec = spec100()
+		r.stateAt = flags(0, 3, 450, 2, 500, 3)
+		r.run(0, 1500, 50, segs(seg{0, widStem, 0, true}, seg{450, widMatch, 0, true}))
+		check(t, r, edgeSeen, 50*time.Millisecond, online)
+		for _, ev := range lyricAlls(r) {
+			if ev.ms >= 450 && slices.Equal(lyricsLines(ev), widLines) {
+				t.Errorf("%v：换到 widMatch 之后不应再显示 X 的歌词", ev)
+			}
+		}
 	})
 }

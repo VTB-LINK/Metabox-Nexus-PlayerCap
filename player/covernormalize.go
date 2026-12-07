@@ -14,7 +14,7 @@ import (
 
 const (
 	coverSide    = 800  // cover_base64 的统一边长（issue #101）
-	coverMaxSide = 1600 // 单边超过它的不解码、原样发出：限住解码与缩放的内存与耗时（设计 §6.2）
+	coverMaxSide = 3200 // 单边超过它的不解码、原样发出：覆盖 Apple Music 3200² 封面并限住解码与缩放开销（issue #282，设计 §6.2）
 	coverQuality = 90
 
 	// maxJPEGScans 渐进式 JPEG 允许的 SOS 个数上限（见 jpegScanBudget）。libjpeg 的默认渐进脚本是彩色 10 个、

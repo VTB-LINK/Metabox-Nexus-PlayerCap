@@ -147,6 +147,52 @@ func serveSlow(t *testing.T, body []byte) *httptest.Server {
 	return srv
 }
 
+// arrivalWait 是到达屏障的等待时限：胜者的请求进入服务器后，败者的测速请求须在此时限内到达。
+const arrivalWait = 1500 * time.Millisecond
+
+// arrivalFetchParams 供用了到达屏障的用例。胜者在屏障上等待时收不到字节，测速窗口与低速窗口都须长于
+// arrivalWait：否则败者晚到时，窗口先到期、按字节平局（都为 0）判给 sources[0]，或胜者先被判慢（#262）。
+// 整文件时限仍为 5 s，长于二者。断言「用时短于测速窗口」的用例仍用 testFetchParams。
+var arrivalFetchParams = func() fetchParams {
+	p := testFetchParams
+	p.RaceWindow = 2 * arrivalWait
+	p.SlowWindow = 2 * arrivalWait
+	return p
+}()
+
+// loserDelay 是败者的测速请求进入服务器之后、记为到达之前的等待，模拟负载高时败者的请求晚到；只由
+// TestRaceLateLoser 设置。
+var loserDelay time.Duration
+
+// arrival 返回一个通道与记下到达的函数：后者可重复调用，首次调用时先等 loserDelay、再关闭通道。
+func arrival() (chan struct{}, func()) {
+	ch := make(chan struct{})
+	return ch, sync.OnceFunc(func() {
+		time.Sleep(loserDelay)
+		close(ch)
+	})
+}
+
+// afterArrival 返回先等 arrived 关闭、再交给 h 应答的处理函数；请求被取消即返回；arrivalWait 内等不到即判红、
+// 不应答。
+//
+// 用于测速胜者。胜者一连上就发出 RaceCap 时，负载高时它可能在败者的请求到达服务器之前就收满、判定，败者的
+// 请求随判定取消，服务器一次也没收到（#240、#262）。胜者等败者的请求到达后再应答，判定便总在其后；测速窗口
+// 与低速窗口须长于 arrivalWait（见 arrivalFetchParams），判定才不会先由窗口到期或胜者判慢作出。
+func afterArrival(t *testing.T, arrived <-chan struct{}, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-arrived:
+		case <-r.Context().Done():
+			return
+		case <-time.After(arrivalWait):
+			t.Errorf("胜者的请求进入服务器后 %v 内，败者的测速请求仍未到达", arrivalWait)
+			return
+		}
+		h(w, r)
+	}
+}
+
 func newTestTransfer(p fetchParams, url string, guarded bool) *transfer {
 	return newTransfer(p, updateSource{Name: "test", Prefix: url}, url, guarded)
 }
@@ -909,28 +955,35 @@ func TestRaceSilentVsSlow(t *testing.T) {
 }
 
 // TestRaceLoserCanceled：判定后败者的请求立即取消，服务器看到请求的 context 结束。低速窗口放大到 10 s：
-// 取消只能来自判定，不会来自败者自己的低速判据。
+// 取消只能来自判定，不会来自败者自己的低速判据。快的一边等败者的请求到达后再应答（afterArrival），参数取
+// arrivalFetchParams（测速窗口 3 s）。
 //
-// 变异自证（实测）：败者不取消（判定后既不 cancel 也不 close）→ 1 s 内服务器未看到取消，红。
+// 变异自证（实测）：败者不取消（判定后既不 cancel 也不 close）→ 2.5 s 内服务器未看到取消，红。
 func TestRaceLoserCanceled(t *testing.T) {
 	body := randomBytes(t, testFileSize)
-	p := testFetchParams
+	p := arrivalFetchParams
 	p.SlowWindow = 10 * time.Second
 	canceled := make(chan struct{})
+	arrived, markArrived := arrival()
 	paced := pacedHandler(body, 0, 1<<10, 100*time.Millisecond, nil)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		markArrived()
 		paced(w, r)
 		<-r.Context().Done()
 		close(canceled)
 	}))
 	t.Cleanup(slow.Close)
-	fast, _ := serveFile(t, body)
+	fast := httptest.NewServer(afterArrival(t, arrived, sendAll(body)))
+	t.Cleanup(fast.Close)
 	res, _ := race(t, p, sourceOf(slow), sourceOf(fast))
 	assertWinner(t, res, sourceOf(fast))
+	// 不取消时败者要到自己的低速判据（SlowWindow）或整文件时限（FileTimeout）自发起算才结束；判定至迟在发起后
+	// arrivalWait 左右，时限加上它须短于二者：2.5 s + 1.5 s < 5 s。
+	limit := min(p.SlowWindow, p.FileTimeout) / 2
 	select {
 	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("判定后 1 s 内败者的服务器没有看到请求被取消")
+	case <-time.After(limit):
+		t.Fatalf("判定后 %v 内败者的服务器没有看到请求被取消", limit)
 	}
 }
 
@@ -1117,6 +1170,36 @@ func failOn(name string) func(string, int) http.HandlerFunc {
 	}
 }
 
+// raceOrdered 包装两个来源的 pick（nil 即一次发出全部内容），使测速判定总在 sources[0] 的测速请求到达之后：
+// sources[0] 对 first 的第 1 次请求到达即记下，sources[1] 对 first 的第 1 次请求等记下之后再应答（见 afterArrival）。
+// 用它的用例以 arrivalFetchParams 运行（fetchWith）。
+func raceOrdered(t *testing.T, files map[string][]byte, first string, pick0, pick1 func(string, int) http.HandlerFunc) (func(string, int) http.HandlerFunc, func(string, int) http.HandlerFunc) {
+	arrived, markArrived := arrival()
+	p0 := func(name string, n int) http.HandlerFunc {
+		if name == first && n == 1 {
+			markArrived()
+		}
+		if pick0 == nil {
+			return nil
+		}
+		return pick0(name, n)
+	}
+	p1 := func(name string, n int) http.HandlerFunc {
+		var h http.HandlerFunc
+		if pick1 != nil {
+			h = pick1(name, n)
+		}
+		if name != first || n != 1 {
+			return h
+		}
+		if h == nil {
+			h = sendAll(files[name])
+		}
+		return afterArrival(t, arrived, h)
+	}
+	return p0, p1
+}
+
 // assetNames 是用例里附件的名字，首个为 exe，同 updateIfNeeded 排序后的形状。
 var assetNames = []string{"PlayerCap.exe", "README.html", "PlayerCap.zip"}
 
@@ -1137,8 +1220,14 @@ func makeAssets(t *testing.T, sizes ...int) ([]updateAsset, map[string][]byte) {
 // fetch 以 testFetchParams 对 sources 跑一遍 fetchAssets，写进新的临时目录。
 func fetch(t *testing.T, assets []updateAsset, sources ...updateSource) (string, []string, []updateSource, error) {
 	t.Helper()
+	return fetchWith(t, testFetchParams, assets, sources...)
+}
+
+// fetchWith 同 fetch，以 p 运行。
+func fetchWith(t *testing.T, p fetchParams, assets []updateAsset, sources ...updateSource) (string, []string, []updateSource, error) {
+	t.Helper()
 	dir := t.TempDir()
-	tmp, tried, err := fetchAssets(&http.Client{}, testFetchParams, sources, "v1", assets, dir)
+	tmp, tried, err := fetchAssets(&http.Client{}, p, sources, "v1", assets, dir)
 	return dir, tmp, tried, err
 }
 
@@ -1199,9 +1288,10 @@ func assertDirEmpty(t *testing.T, dir string) {
 // 当前来源仍取 sources[0] → 红；tried 计入测速败者 → 红。
 func TestFetchRaceThenRest(t *testing.T) {
 	assets, files := makeAssets(t, testFileSize, 32<<10, 16<<10)
-	s0 := serveAssets(t, files, slowInRace(files, assets[0].Name))
-	s1 := serveAssets(t, files, nil)
-	dir, tmp, tried, err := fetch(t, assets, s0.src, s1.src)
+	pick0, pick1 := raceOrdered(t, files, assets[0].Name, slowInRace(files, assets[0].Name), nil)
+	s0 := serveAssets(t, files, pick0)
+	s1 := serveAssets(t, files, pick1)
+	dir, tmp, tried, err := fetchWith(t, arrivalFetchParams, assets, s0.src, s1.src)
 	if err != nil {
 		t.Fatalf("fetchAssets: %v", err)
 	}
@@ -1226,7 +1316,7 @@ func TestFetchSwitchMidFile(t *testing.T) {
 	assets, files := makeAssets(t, testFileSize, 32<<10, 16<<10)
 	first := assets[0].Name
 	ranges := make(chan string, 1)
-	s0 := serveAssets(t, files, func(name string, n int) http.HandlerFunc {
+	pick0, pick1 := raceOrdered(t, files, first, func(name string, n int) http.HandlerFunc {
 		if name != first {
 			return nil
 		}
@@ -1240,14 +1330,15 @@ func TestFetchSwitchMidFile(t *testing.T) {
 			}
 			sendAll(files[name])(w, r)
 		}
-	})
-	s1 := serveAssets(t, files, func(name string, _ int) http.HandlerFunc {
+	}, func(name string, _ int) http.HandlerFunc {
 		if name == first {
 			return abortHandler(files[name], 128<<10)
 		}
 		return nil
 	})
-	dir, tmp, tried, err := fetch(t, assets, s0.src, s1.src)
+	s0 := serveAssets(t, files, pick0)
+	s1 := serveAssets(t, files, pick1)
+	dir, tmp, tried, err := fetchWith(t, arrivalFetchParams, assets, s0.src, s1.src)
 	if err != nil {
 		t.Fatalf("fetchAssets: %v", err)
 	}
@@ -1272,9 +1363,10 @@ func TestFetchSwitchMidFile(t *testing.T) {
 // 变异自证（实测）：换源后从第 1 个文件重来 → sources[0] 对第 1 个文件收到 2 次请求，红。
 func TestFetchSwitchOnSecondFile(t *testing.T) {
 	assets, files := makeAssets(t, testFileSize, 32<<10, 16<<10)
-	s0 := serveAssets(t, files, slowInRace(files, assets[0].Name))
-	s1 := serveAssets(t, files, failOn(assets[1].Name))
-	dir, tmp, tried, err := fetch(t, assets, s0.src, s1.src)
+	pick0, pick1 := raceOrdered(t, files, assets[0].Name, slowInRace(files, assets[0].Name), failOn(assets[1].Name))
+	s0 := serveAssets(t, files, pick0)
+	s1 := serveAssets(t, files, pick1)
+	dir, tmp, tried, err := fetchWith(t, arrivalFetchParams, assets, s0.src, s1.src)
 	if err != nil {
 		t.Fatalf("fetchAssets: %v", err)
 	}
@@ -1286,6 +1378,21 @@ func TestFetchSwitchOnSecondFile(t *testing.T) {
 	if n0, n1 := s0.hitsOf(assets[2].Name), s1.hitsOf(assets[2].Name); n0 != 1 || n1 != 0 {
 		t.Fatalf("第 3 个文件：sources[0] 收到 %d 次、sources[1] 收到 %d 次，应为 1 次、0 次", n0, n1)
 	}
+}
+
+// TestRaceLateLoser：败者的测速请求进入服务器后再等 450 ms 才记为到达（晚于 testFetchParams 的 400 ms 测速窗口），
+// 用了到达屏障的四条用例照样通过：判定总在败者到达之后，不会先由窗口到期作出。
+//
+// 变异自证（实测）：arrivalFetchParams 的 RaceWindow 改回 400 ms → 四条全红；其 SlowWindow 改为 400 ms → 后三条红
+// （TestRaceLoserCanceled 自设低速窗口 10 s，不受影响）；loserDelay 改为 2 s（超过 arrivalWait）→ 四条都报「败者的
+// 测速请求仍未到达」。
+func TestRaceLateLoser(t *testing.T) {
+	loserDelay = 450 * time.Millisecond
+	t.Cleanup(func() { loserDelay = 0 })
+	t.Run("TestRaceLoserCanceled", TestRaceLoserCanceled)
+	t.Run("TestFetchRaceThenRest", TestFetchRaceThenRest)
+	t.Run("TestFetchSwitchMidFile", TestFetchSwitchMidFile)
+	t.Run("TestFetchSwitchOnSecondFile", TestFetchSwitchOnSecondFile)
 }
 
 // TestFetchSwitchOnlyOnce：第 2 个文件在 sources[1] 404、换到 sources[0]，第 3 个文件又在 sources[0] 404 → 不再换，

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -13,6 +15,8 @@ import (
 
 	"Metabox-Nexus-PlayerCap/i18n"
 	"Metabox-Nexus-PlayerCap/player/spotify/lyric"
+
+	"github.com/gorilla/websocket"
 )
 
 // 页面里取词的预算必须明显小于 evalTimeout：表达式一旦撞上 evalTimeout，call 会关掉整条会话。
@@ -137,6 +141,119 @@ func TestParseCachedLyricsResult(t *testing.T) {
 	}
 }
 
+// fakePage 起一个本地 CDP 页面桩并连上它：开域照常回复，回复 Network.enable 之前先推一条 Network.requestWillBeSent，
+// 请求头为 headers（nil 则不推；readLoop 按序处理，connect 返回时它已被旁观到）；Runtime.evaluate 的表达式送进返回的通道，
+// 回复的 result 取 reply(表达式)。
+func fakePage(t *testing.T, headers map[string]string, reply func(expr string) string) (*Client, <-chan string) {
+	t.Helper()
+	exprs := make(chan string, 8)
+	base := serve(t, func(w http.ResponseWriter, r *http.Request, _ <-chan struct{}) {
+		if r.URL.Path == "/json/list" {
+			pageList(w, r, "/ws")
+			return
+		}
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var req struct {
+				ID     int    `json:"id"`
+				Method string `json:"method"`
+				Params struct {
+					Expression string `json:"expression"`
+				} `json:"params"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			result := `{}`
+			switch req.Method {
+			case "Network.enable":
+				if headers != nil {
+					ev, _ := json.Marshal(map[string]any{"method": "Network.requestWillBeSent",
+						"params": map[string]any{"request": map[string]any{"headers": headers}}})
+					conn.WriteMessage(websocket.TextMessage, ev)
+				}
+			case "Runtime.evaluate":
+				exprs <- req.Params.Expression
+				result = reply(req.Params.Expression)
+			}
+			conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"id":%d,"result":%s}`, req.ID, result)))
+		}
+	})
+	c, err := connect(context.Background(), base, 5*time.Second)
+	if err != nil {
+		t.Fatalf("连本地页面桩失败：%v", err)
+	}
+	t.Cleanup(c.Close)
+	return c, exprs
+}
+
+// strResult 是 Runtime.evaluate 返回字符串 v 时的 result。
+func strResult(v string) string {
+	return `{"result":{"type":"string","value":` + jsQuote(v) + `}}`
+}
+
+// 页面内取词带出的 app-platform（#264）：旁观到的值原样带出；没旁观到（没有事件、或带 Bearer 的请求没带这个头）时带
+// lyric.DefaultAppPlatform，不再缺头 400；spotify-app-version 只在旁观到时带；头名大小写不影响旁观。
+// 变异自证（均实测）：lyricsFetchJS 改回没抓到就不发这个头，或去掉兜底（空值照发）→ 三个兜底例红；恒用兜底值 →
+// 「旁观到 Win32_x86_64 与版本」「头名大小写不同」红。
+func TestFetchLyricsAppPlatform(t *testing.T) {
+	ok := strResult(`{"ok":true,"status":200,"body":` + jsQuote(lyricsBody) + `,"err":""}`)
+	cases := []struct {
+		name               string
+		headers            map[string]string
+		wantPlat, wantVers string // wantVers 为空 = 不应带 spotify-app-version
+	}{
+		{"旁观到 Win32_x86_64 与版本", map[string]string{"authorization": "Bearer y", "app-platform": "Win32_x86_64", "spotify-app-version": "1.3.4.258"}, "Win32_x86_64", "1.3.4.258"},
+		{"旁观到 WebPlayer、没有版本", map[string]string{"authorization": "Bearer y", "app-platform": "WebPlayer"}, "WebPlayer", ""},
+		{"头名大小写不同", map[string]string{"Authorization": "Bearer y", "App-Platform": "Win32_x86_64"}, "Win32_x86_64", ""},
+		{"带 Bearer 的请求没带 app-platform：兜底", map[string]string{"authorization": "Bearer y", "spotify-app-version": "1.3.12.2781"}, lyric.DefaultAppPlatform, "1.3.12.2781"},
+		{"app-platform 为空串：兜底", map[string]string{"authorization": "Bearer y", "app-platform": ""}, lyric.DefaultAppPlatform, ""},
+		{"没有旁观到任何请求：兜底", nil, lyric.DefaultAppPlatform, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, exprs := fakePage(t, tc.headers, func(string) string { return ok })
+			body, err := c.FetchLyrics("4uLU6hMCjMI75M1A2tKUQC", "Bearer x")
+			if err != nil || body != lyricsBody {
+				t.Fatalf("FetchLyrics = (%q, %v)，期望拿到歌词", body, err)
+			}
+			js := <-exprs
+			if n := strings.Count(js, "'app-platform':"); n != 1 || !strings.Contains(js, "'app-platform':"+strconv.Quote(tc.wantPlat)) {
+				t.Errorf("app-platform 应恰带一个 %q（%d 个）：%s", tc.wantPlat, n, js)
+			}
+			if has := strings.Contains(js, "'spotify-app-version':"); has != (tc.wantVers != "") ||
+				(has && !strings.Contains(js, "'spotify-app-version':"+strconv.Quote(tc.wantVers))) {
+				t.Errorf("spotify-app-version 应为 %q（空 = 不带）：%s", tc.wantVers, js)
+			}
+			if !strings.Contains(js, "authorization:"+strconv.Quote("Bearer x")) {
+				t.Errorf("应带传入的 token：%s", js)
+			}
+		})
+	}
+}
+
+// UserAgent 取页面的 navigator.userAgent（只供已停用的 Go 侧直取）；表达式抛异常时返回空串、会话保留。
+// 变异自证（均实测）：表达式改取 navigator.appVersion，或恒返回空串 → 本例红。
+func TestUserAgent(t *testing.T) {
+	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.178 Safari/537.36 Spotify/1.3.12.2781"
+	c, exprs := fakePage(t, nil, func(string) string { return strResult(ua) })
+	if got := c.UserAgent(); got != ua {
+		t.Errorf("UserAgent() = %q，期望页面的 UA", got)
+	}
+	if js := <-exprs; js != "navigator.userAgent" {
+		t.Errorf("表达式 %q，期望 navigator.userAgent", js)
+	}
+
+	c, _ = fakePage(t, nil, func(string) string { return `{"result":{"type":"object"},"exceptionDetails":{"text":"boom"}}` })
+	if got := c.UserAgent(); got != "" || c.IsClosed() {
+		t.Errorf("表达式抛异常：UserAgent() = %q、会话已断 = %v，期望空串且会话保留", got, c.IsClosed())
+	}
+}
+
 // ---- 以下用 node 跑生成的 JS（带桩 fetch），找不到 node 就跳过 ----
 
 // nodeStubs：hang 返回一个只在 signal 中止时才失败的 promise（与浏览器 fetch 的中止语义同形）。
@@ -226,6 +343,51 @@ func TestLyricsFetchJSBehaviour(t *testing.T) {
 			// 预算一分钟的用例：计时器没被清掉的话 node 要等满一分钟才退出（会撞上 20s 的上限）。
 			if tc.budget == time.Minute && wall > 10*time.Second {
 				t.Fatalf("node lingered %v; timer not cleared", wall)
+			}
+		})
+	}
+}
+
+// 页面里那次 fetch 实际带出的请求头：node 桩照服务端的规则（2026-12-03 实测），缺 app-platform 或取值不认识回 400，
+// 否则把收到的 app-platform 与 spotify-app-version 写进正文。没抓到 app-platform 时带兜底值、不再 400；抓到的值原样带出
+// （认不出的值照样 400，不替它改写）；spotify-app-version 只在抓到时带。
+// 变异自证（均实测）：改回没抓到就不发这个头，或去掉兜底 → 两个「没抓到 app-platform」例回 400、红；恒用兜底值 →
+// 「抓到 Win32_x86_64」「抓到认不出的值」红。
+func TestLyricsFetchJSHeadersBehaviour(t *testing.T) {
+	englishErrors(t)
+	fetch := `function(u,o){var h=(o&&o.headers)||{};var p=h['app-platform'];` +
+		`if(p!=='WebPlayer'&&p!=='Win32_x86_64')return Promise.resolve(resp(400,''));` +
+		`return Promise.resolve(resp(200,JSON.stringify({lyrics:{p:p,v:h['spotify-app-version']||''}})));}`
+	cases := []struct {
+		name, platform, version string
+		wantP, wantV            string // wantP 为空 = 期望 400
+	}{
+		{"没抓到 app-platform：带兜底值", "", "", lyric.DefaultAppPlatform, ""},
+		{"没抓到 app-platform、抓到版本", "", "1.3.12.2781", lyric.DefaultAppPlatform, "1.3.12.2781"},
+		{"抓到 Win32_x86_64", "Win32_x86_64", "1.3.4.258", "Win32_x86_64", "1.3.4.258"},
+		{"抓到 WebPlayer", "WebPlayer", "", "WebPlayer", ""},
+		{"抓到认不出的值：原样带出、400", "bogus", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, _, _, _ := runNode(t, "globalThis.fetch="+fetch+";",
+				lyricsFetchJS("4uLU6hMCjMI75M1A2tKUQC", "Bearer x", tc.platform, tc.version, time.Minute))
+			body, err := parseLyricsFetchResult(v)
+			if tc.wantP == "" {
+				var se *lyric.StatusError
+				if !errors.As(err, &se) || se.Status != 400 {
+					t.Fatalf("got (%q, %v), want HTTP 400", body, err)
+				}
+				return
+			}
+			var got struct {
+				Lyrics struct{ P, V string } `json:"lyrics"`
+			}
+			if err != nil || json.Unmarshal([]byte(body), &got) != nil {
+				t.Fatalf("got (%q, %v), want 200", body, err)
+			}
+			if got.Lyrics.P != tc.wantP || got.Lyrics.V != tc.wantV {
+				t.Fatalf("headers app-platform=%q spotify-app-version=%q, want %q / %q", got.Lyrics.P, got.Lyrics.V, tc.wantP, tc.wantV)
 			}
 		})
 	}

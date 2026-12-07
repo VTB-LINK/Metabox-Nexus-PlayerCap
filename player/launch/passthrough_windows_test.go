@@ -84,6 +84,11 @@ func checkSame(t *testing.T, direct, viaCmd report, wantCwd string) {
 //   - command 不设 cmd.Dir：工作目录变成本进程的当前目录；
 //   - start 加 /min：被启动的进程被要求最小化启动；
 //   - Detached 内部改为直接 exec.Command(...).Start()（仍返回 detached=true）：被启动的进程的父进程是本进程。
+//
+// 变异自证（实测）：去掉 /v:off 本用例仍绿，「路径含感叹号且参数含感叹号变量」照样原样转交：本机 HKCU 没有
+// Command Processor 键、HKLM 的 Command Processor 未设 DelayedExpansion，延迟展开默认关闭。/v:off 只由
+// TestCommandLine 的逐字比对守（去掉即其 8 个子例全红）。不带 /v:off 而延迟展开开启时 !变量! 被展开，以命令行
+// 开关代替注册表另行核对：cmd.exe /d /v:on /s /c "echo !OS!" 输出 Windows_NT，/v:off 与不带开关时输出 !OS!。
 func TestDetachedPassesThrough(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {

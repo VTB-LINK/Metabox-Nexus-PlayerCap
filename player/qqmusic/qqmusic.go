@@ -17,10 +17,6 @@ import (
 
 const PlayerName = "qqmusic"
 
-// errSongMidUnavailable 表示 v20.05 上 songMid 等窗已尽仍为空（多半是本地文件播放）。
-// 走 err 分支即可——那条路径会发标题 + 空歌词，是这种情况下唯一诚实的降级。
-var errSongMidUnavailable = i18n.Sentinel("songMid unavailable (possibly playing a local file)")
-
 func init() { config.RegisterPlayer(PlayerName) }
 
 var log = logger.New("QQMusic")
@@ -202,8 +198,9 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 	var judge judgeState // 暂停与恢复判定的跨拍状态（#172），见 judgeTick
 	var hold switchHold  // 换歌前进度归零的暂扣，见 switchHold
 	var currentTitle string
-	var currentName, currentSinger string // 认领时（或补取按开关取舍后）的歌名与歌手（#228、#229）
-	var currentCoverURL string            // 认领时取到的封面地址，补取作废旧任务且未取到新地址时回退用（#229）
+	var currentName, currentSinger string // 认领时（或取到歌词后按开关取舍后）的歌名与歌手（#228、#229）
+	var currentCoverURL string            // 本首取到的封面地址；封面结果的地址为空时以它在当前代次重下（#229，#220 设计 §6.6 第 2 步）
+	var coverGen uint64                   // 本首封面下载的代次：认领拍产生，取词成功落地时推进（#229，#220 设计 §6.5 第 2 步）
 
 	// 换歌后歌词补取：songID/songMid 落位可能滞后于显示结构体几秒（v22.41 实测），换歌那帧
 	// 常取不到歌词。认领并发标题后，在窗口内持续重试，ID 一落位就补上，避免整首空白。
@@ -224,24 +221,28 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	reader, _ := startAssocReader(ctx, defaultAssocDeps(mem.pid, mem.Version(), newRecordSource(mem)))
-	var lyricSt lyricState             // 本首的在线原始行与采纳的期望状态，代次（gen，reopen）与 assocKey 的相同
-	var assocKey songKey               // 最近写给读取者的当前歌曲
-	var pendingCover backfillCoverGate // 本地认定未决时暂缓的补取封面请求（#248），换歌清零
-	var reopenG reopenGuard            // 同一首重开的统一跨拍守卫（#245），协调 R1/R2/R3 触发与去重
-	var repausePending bool            // 暂停中补发的 playback_pause（随歌词、暂停中跳转）入队失败，仍在暂停中时每拍再试；恢复与换歌时清掉
-	var repausePos float32             // 那条 playback_pause 的位置：它所跟随的 all_lyrics 的位置，或跳转的落点；再试时不变
-	var noSongClear = true             // 本会话首次连上无歌报 waiting_song/no_song 后尚待发出的 clear_song_data；入队成功后置假
+	jobs := newFetchJobs()  // 取词与取封面的尝试（#220 设计 §6.1～§6.3）：只在本 goroutine 发起、作废与落地，随会话 ctx 取消
+	var lyricSt lyricState  // 本首的在线原始行与采纳的期望状态，代次（gen，reopen）与 assocKey 的相同
+	var assocKey songKey    // 最近写给读取者的当前歌曲
+	var reopenG reopenGuard // 同一首重开的统一跨拍守卫（#245），协调 R1/R2/R3 触发与去重
+	var repausePending bool // 暂停中补发的 playback_pause（随歌词、暂停中跳转）入队失败，仍在暂停中时每拍再试；恢复与换歌时清掉
+	var repausePos float32  // 那条 playback_pause 的位置：它所跟随的 all_lyrics 的位置，或跳转的落点；再试时不变
+	var noSongClear = true  // 本会话首次连上无歌报 waiting_song/no_song 后尚待发出的 clear_song_data；入队成功后置假
+	var durUnsent bool      // 本首时长已补读、尚未随 all_lyrics 发出（#277）；认领时清，带上本首时长的 all_lyrics 入队后清
+	var shownNoLyrics bool  // 本首最近一次发出的歌词是无歌词结论（经 emitNoLyrics，紧跟 index:-1），提示为 shownHint；时长补发照此重发（#277）
+	var shownHint string
 
-	// showLyrics 换上歌词状态机给出的行并发出（设计 §6.8「应用期望状态」第 3 步），补取块与每拍的结果共用；行为空即无歌词。
-	// 每次都重置 lastLineIdx：服务端收到 all_lyrics 即清空缓存的当前行，nextLine 只在行号变大时宣告，不重置则仍落在同一行时
-	// 当前行不再宣告。位置由读数 baseSec 与其时刻 at 经 LivePosition 推算。
-	// 在线歌词还在补取而要显示的为空（换歌拍取词失败后读取者给出「在线」），没有结论，不发 index:-1（下游读作没有歌词）：
-	// 显示本就为空时什么也不发，补取成功或超时同现状；否则只发空的 all_lyrics 清掉显示，同换歌拍编号未落位。
+	// showLyrics 换上歌词状态机给出的行并发出（设计 §6.8「应用期望状态」第 3 步），取词结果落地（landFetch）与每拍的读取者结果
+	// （drainAssoc）共用；行为空即无歌词。每次都重置 lastLineIdx：服务端收到 all_lyrics 即清空缓存的当前行，nextLine 只在行号
+	// 变大时宣告，不重置则仍落在同一行时当前行不再宣告。位置由读数 baseSec 与其时刻 at 经 LivePosition 推算。
+	// 在线歌词还没取到而要显示的为空（取词结果落地之前、或取词失败后读取者给出「在线」），没有结论，不发 index:-1（下游读作没有
+	// 歌词）：显示本就为空时什么也不发，补取成功或超时同现状；否则只发空的 all_lyrics 清掉显示，同换歌拍的宣告。
 	// 已判暂停时随后在同一位置 pos（暂停中即读数本身）补发 playback_pause：前端收到 all_lyrics 即开始插值，须再冻结。这是暂停中
-	// 补发（#172，doc/design/qqmusic-start-stall-design.md §6.2 末）的唯一一处，补取与播放中换词都经这里；它紧跟在发出之后，
-	// 早于调用方其后的同步请求（补取块的取封面地址）。不取锚点：暂停后 QQ 补写一次进度的那一拍，补取重读到的是新读数而锚点
-	// 还是旧的，按锚点冻结会把前端拉回一步，与本拍稍后落下的锚点不一致。入队失败由 repausePending 记下、按同一位置每拍再试
-	// （同 kuwo 的 resendPauseIfPending）：这条丢了，前端到恢复为止一直按 all_lyrics 往前插值（lyric_update 只校正锚点、不冻结）。
+	// 补发（#172，doc/design/qqmusic-start-stall-design.md §6.2 末）在歌词发出之后的一处（另一处是时长补发 resendDuration，#277），
+	// 取词结果落地与播放中换词都经这里；它紧跟在发出
+	// 之后。入队失败由 repausePending 记下、按同一位置每拍再试（同 kuwo 的 resendPauseIfPending）：这条丢了，前端到恢复为止
+	// 一直按 all_lyrics 往前插值（lyric_update 只校正锚点、不冻结）。
+	// 发出之后记下这次的形状（是否无歌词结论及其提示），供时长补发照样重发；所发已带上本首时长，待发随之清掉（#277）。
 	showLyrics := func(lines []lyricLine, baseSec float32, at time.Time) {
 		undecided := lyricsUndecided(lines, lyricsPending, lyricSt.source(), lyricSt.undecided())
 		if undecided && len(currentLyrics) == 0 {
@@ -261,6 +262,8 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 				Count: len(items), Lyrics: items,
 			})
 		}
+		shownNoLyrics, shownHint = len(lines) == 0 && !undecided, lyricSt.hint()
+		durUnsent = false
 		if isPaused {
 			repausePos = pos
 			repausePending = !p.emitFrozenPause(repausePos, currentDurationSec)
@@ -282,11 +285,40 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 		}
 	}
 
+	// resendDuration 把本首补读到的时长随 all_lyrics 补发（#277，doc/design/qqmusic-duration-277-design.md §4.1）：照 showLyrics 最近
+	// 一次发出的形状重发，不另作判断——行、行数与标题（R3-19）同前，无歌词结论紧跟同一提示的 index:-1；只有时长、位置与进度不同，
+	// 位置取锚点插值。all_lyrics 入队失败即什么也不改，下一拍再试（同 wesing 的时长纠正）。all_lyrics 入队之后（服务端即清当前行，
+	// 前端即开始插值）置 lastLineIdx = -1，已判暂停时随后在同一位置补发 playback_pause，同 showLyrics，入队失败登记每拍再试；
+	// 随后的 index:-1 也入队才清待发，否则下一拍整组再发。
+	resendDuration := func() {
+		pos := player.LivePosition(float32(anchorProgressMs)/1000.0, anchorTime, time.Now(), !isPaused, currentDurationSec)
+		prog := player.ClampProgress(pos, currentDurationSec)
+		all, lu := false, true // lu：随后的 index:-1 是否入队，不发时为真
+		if shownNoLyrics {
+			all, lu = p.emitNoLyrics(currentTitle, currentDurationSec, pos, prog, shownHint)
+		} else {
+			items := toLyricLines(currentLyrics, offsetSec)
+			all = p.TryEmit(player.EventAllLyrics, &player.AllLyricsData{
+				Title: currentTitle, Duration: currentDurationSec, Position: pos, Progress: prog,
+				Count: len(items), Lyrics: items,
+			})
+		}
+		if !all {
+			return
+		}
+		durUnsent = !lu
+		lastLineIdx = -1
+		if isPaused {
+			repausePos = pos
+			repausePending = !p.emitFrozenPause(repausePos, currentDurationSec)
+		}
+	}
+
 	// reopenSong 写入同一首重开（设计 §6.8「重开」、#245 增补设计 §3.3）：先经 reopenG.noteReopen(progressMs) 统一登记本次重开
 	// 消费（清掉旧挂起边沿与兜底挂起并记录进度读数供跨拍去重），再 reopen 加一，歌词状态只换代次（不 reset，在线原始行与已接受的
 	// 结果保留，新代次的结果按「播放中」应用），写给读取者重读当前歌曲记录；gen 不变。只做加锁赋值与非阻塞唤醒，不等待。调用处有
-	// 六处，每拍由 reopenedThisTick 与 reopenG 共同保证跨拍去重且单拍至多写入一次：R1 载入边沿及占位串挂起兑现（拍首、换歌重读与
-	// 补取重读各一处）、拍首占位串挂起兜底兑现（else if）、R2 暂扣放行按回跳补发（变化分支）与 R3 暂停在开头 1 秒以内恢复（if v.resume）。
+	// 四处，每拍由 reopenedThisTick 与 reopenG 共同保证跨拍去重且单拍至多写入一次：R1 载入边沿及占位串挂起兑现（拍首）、拍首
+	// 占位串挂起兜底兑现（else if）、R2 暂扣放行按回跳补发（变化分支）与 R3 暂停在开头 1 秒以内恢复（if v.resume）。
 	reopenSong := func(byLoading bool, progressMs uint32) {
 		reopenG.noteReopen(progressMs)
 		assocKey.reopen++
@@ -300,7 +332,7 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 		rumSess.onReopen(byLoading, &lyricSt)
 	}
 
-	// noteDetail 在两处 fetchCoverURL 之后打会话一侧的「核验不过」Detail（设计 §6.9，条件见 unconfirmedDetail：收到了响应而核验
+	// noteDetail 在封面结果落地之后打会话一侧的「核验不过」Detail（设计 §6.9，条件见 unconfirmedDetail：收到了响应而核验
 	// 不过才打，请求失败不打），每首至多一条（detailNoted 换歌清掉）。封面的取用照现状，不看核验结果。
 	var detailNoted bool
 	noteDetail := func(queriedID uint32, queriedMid string, d songDetail) {
@@ -310,28 +342,104 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 		}
 	}
 
-	// runBackfillCover 执行补取成功后的封面请求、详情交接与异步下载（设计 §6.4 第 2 步「交接」、#229、#248）。
-	// 补取成功分支开头已由 p.NewSongGen() 产出 coverGen 作废认领封面任务；此处取不到新地址时回退 currentCoverURL，
-	// 并以该 coverGen 经 p.startCover 启动回写。补取之前已失败（封面请求失败或窗口曾用尽）、这次核验通过即改为已得；
-	// 所查编号衔接不上时详情结果仍为尚无，随后由 exhaustDetail 记为已失败并写入，交读取者以 assocKey 已知编号兜底。
-	// 非未决态在补取块内立即调用；本地首轮认定仍未决时由 pendingCover 暂缓到未决解除后的下一非暂扣非放行拍再调，
-	// 避免阻塞 takeResult / expireWait。
-	runBackfillCover := func(coverGen uint64, sid uint32, smid, name, singer, title string) {
-		coverURL, det := fetchCoverURL(sid, smid)
-		if k, ok := applyDetail(assocKey, sid, smid, det); ok {
-			assocKey = k
-			reader.Submit(assocKey)
+	// landFetch 应用当前尝试交回的一条结果（#220 设计 §6.5、§6.6），只在每拍的落地点调用。o 是发起时记下的输入：所查编号与内存
+	// 歌名、歌手、时长都取它，不取落地拍的读数（落地拍可能是歌名为空或占位串的拍，设计 §6.2）。
+	landFetch := func(m fetchMsg, o fetchOrigin) {
+		if m.cover {
+			// 封面结果：详情结果随当前歌曲交给读取者（设计 §6.4 第 2 步「交接」），所查编号等于 assocKey 里的才写；补取尝试每拍重读
+			// 编号，所查编号可以与 assocKey 的不同而衔接不上，另经 exhaustDetail 记为已失败，交读取者以已知编号兜底。
+			if k, ok := applyDetail(assocKey, o.sid, o.smid, m.det); ok {
+				assocKey = k
+				reader.Submit(assocKey)
+			}
+			if o.fill {
+				if k, ok := exhaustDetail(assocKey); ok {
+					assocKey = k
+					reader.Submit(assocKey)
+				}
+			}
+			noteDetail(o.sid, o.smid, m.det)
+			// 下载只在这里起，以当前代次（认领拍产生，取词成功时推进）。取不到地址时以本首已有的地址重下：取词成功推进代次时，
+			// 认领尝试那次下载已作废。
+			url := m.coverURL
+			if url == "" {
+				url = currentCoverURL
+			} else {
+				currentCoverURL = url
+			}
+			rumSess.bindCoverGen(assocKey.gen, coverGen, url != "")
+			p.startCover(realQQCoverOps, coverGen, url, currentName, currentSinger, currentTitle)
+			// 认领尝试取词失败：两个请求都返回之后才开补取窗口（同改动前的同步请求）。
+			if !o.fill && !m.lyricOK {
+				retryCount = 0
+				backfill.arm(time.Now())
+			}
+			return
 		}
-		if k, ok := exhaustDetail(assocKey); ok {
-			assocKey = k
-			reader.Submit(assocKey)
+		if m.err != nil {
+			return // 取词失败：lyricsPending 保持为真；认领尝试在封面结果处开窗，补取尝试由补取块按节流再试
 		}
-		noteDetail(sid, smid, det)
-		if coverURL == "" {
-			coverURL = currentCoverURL // 认领时的任务已作废：取不到新地址时用认领时的地址，这首仍有封面
+		// 先推进下载代次并重新绑定 RUM：本首在飞的下载（认领尝试取词失败后起的那次）就此作废，回写与 RUM 结算都不再认它；本次尝试
+		// 随后必有封面结果，新的下载在那里起。推进不发事件，已上屏的封面保留。
+		coverGen = p.NewSongGen()
+		rumSess.bindCoverGen(assocKey.gen, coverGen, true)
+		lyricsPending = false
+		// 歌名、歌手按 song-info-keep-first 取舍，内存值取发起时记下的；取舍后不变不补发，标题恒为认领时的（#229）。
+		readName, readSinger := m.lrcName, m.lrcSinger
+		if readName == "" {
+			readName = o.name
 		}
-		rumSess.bindCoverGen(assocKey.gen, coverGen, coverURL != "")
-		p.startCover(realQQCoverOps, coverGen, coverURL, name, singer, title)
+		if readSinger == "" {
+			readSinger = o.singer
+		}
+		name, singer, send := landedNames(currentName, currentSinger, o.name, o.singer, m.lrcName, m.lrcSinger)
+		if readName != currentName || readSinger != currentSinger {
+			log.Detail("Song info read after the announcement: %s / %s; sent: %s / %s", readName, readSinger, name, singer)
+		}
+		if o.fill {
+			rumSess.noteSupplement(currentName, currentSinger, readName, readSinger)
+			rumSess.updateIDSource(assocKey.gen, qqIDSource(o.sid, o.smid, o.heapMid))
+		}
+		currentName, currentSinger = name, singer
+		if send {
+			p.Emit(player.EventSongInfoUpdate, &player.SongInfo{Name: name, Singer: singer, Title: currentTitle})
+		}
+		// 歌词经状态机：在线原始行未套 offset；在线双行无歌词提示按歌词标签（为空回退内存）的标题识别，关联与本地来源仍按认领
+		// 标题（#228、#229、#231）。读取者已给出本首的期望状态即按它，如换成关联的歌词。
+		lyricSt.setOnlineTitle(readName + " - " + readSinger)
+		lyricSt.setOnlineRaw(m.lines)
+		shown, changed := lyricSt.refresh(assocKey.hasIDs(), offsetSec)
+		if l, ok := takeResult(&lyricSt, reader.Results(), assocKey.hasIDs(), offsetSec); ok {
+			shown, changed = l, true
+		} else if l, ok := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); ok {
+			shown, changed = l, true
+		}
+		if !changed {
+			shown = currentLyrics
+		}
+		// 本首时长先到先得（#277）：仍为 0 时才采用发起时记下的时长，已有非 0 值不改写。
+		durChanged := currentDurationSec == 0 && o.durMs > 0
+		if durChanged {
+			currentDurationSec = float32(o.durMs) / 1000.0
+		}
+		// 显示的那份不变、显示非空且时长不变时不重发（#244）。位置取锚点插值：本拍的判定事件已在前面发出。
+		if shouldShowLanded(changed, len(currentLyrics) == 0, durChanged) {
+			if len(shown) > 0 {
+				if o.fill {
+					log.Info("Lyrics loaded (backfill): %d lines; per-word: %s", len(shown), detailedFlag(shown))
+				} else {
+					log.Info("Lyrics loaded: %d lines; per-character: %s", len(shown), detailedFlag(shown))
+				}
+			}
+			showLyrics(shown, float32(anchorProgressMs)/1000.0, anchorTime)
+		}
+		if !lyricsUndecided(shown, lyricsPending, lyricSt.source(), lyricSt.undecided()) {
+			var lyricMs int64 // 补取尝试为 0：RUM 按轨次起点补算
+			if !o.fill {
+				lyricMs = time.Since(o.start).Milliseconds()
+			}
+			rumSess.onTrackLyricSettled(assocKey.gen, lyricSt.source(), shown, false, lyricSt.hint(), true, lyricMs)
+		}
 	}
 
 	pollInterval := EffectivePollInterval(p.pollMs)
@@ -365,17 +473,16 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 			continue
 		}
 		// sampleTime 是 meta（含进度读数）的读取时刻。落锚、seek 检测与停滞判定都按它计时，不取用到读数时
-		// 的时刻：本轮若做过阻塞的取词（换歌分支、歌词补取），当前时刻比读数晚了取词耗时，这段时间里
-		// 计时器走没走并不知道——把它算进停滞时长会误判暂停，把取词前的读数配到取词后的时刻上会让位置落后。
-		// 取词返回后会重读一次进度，读到同一首歌时 meta.ProgressMs 与它一起换成新读数。
+		// 的时刻：内存扫描（换歌分支与补取块的 FindCookie、FindSongMid，#220 设计 §6.11）仍可能让一拍变长，读数时刻与当前时刻
+		// 可能不同，这段时间里计时器走没走并不知道——把它算进停滞时长会误判暂停，把扫描前的读数配到扫描后的时刻上会让位置落后。
 		sampleTime := time.Now()
 
 		// --- 同一首重开（#218 设计 §6.8「重开」、#245 增补设计 §3.3）---
 		// QQ 从另一入口重开同一首时歌名不变，换歌检测看不出，而它查关联所用的键可能随之改变。三条确定性规则由统一跨拍守卫
-		// reopenG 协调并去重：R1 载入边沿及占位串挂起兑现（本处拍首、换歌重读与补取重读三处共用 reopenG.shouldReopenByLoading，
-		// 先于 && !reopenedThisTick 调用以免短路漏掉边沿观测）、R2 暂扣放行回零兜底（变化分支，不受 !loadUsable 封锁，覆盖 20ms
-		// 超短载入漏采）与 R3 暂停在开头 1 秒以内恢复兜底（if v.resume）。载入值以 judgeTick 所用的 classify 判定，三处 step 都传
-		// 该次读数的时刻 sampleTime，供改名证据的窗口与载入段的记录（第 5 版）；reopenedThisTick 保证每拍至多写入一次。
+		// reopenG 协调并去重：R1 载入边沿及占位串挂起兑现（本处拍首，经 reopenG.shouldReopenByLoading，先于 && !reopenedThisTick
+		// 调用以免短路漏掉边沿观测）、R2 暂扣放行回零兜底（变化分支，不受 !loadUsable 封锁，覆盖 20ms 超短载入漏采）与 R3 暂停在
+		// 开头 1 秒以内恢复兜底（if v.resume）。载入值以 judgeTick 所用的 classify 判定，step 传该次读数的时刻 sampleTime，供改名
+		// 证据的窗口与载入段的记录（第 5 版）；reopenedThisTick 保证每拍至多写入一次。
 		loadUsable := mem.Offsets().PlayState.loadingUsable(judge.bad, pollInterval)
 		reopenedThisTick := false
 		if edge := loadOpen.step(mem.Offsets().PlayState, meta.PlayState, meta.PlayStateOK, sampleTime); reopenG.shouldReopenByLoading(loadUsable, edge, meta.Name, lastName, assocKey.hasIDs()) && !reopenedThisTick {
@@ -410,21 +517,22 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 			// v22.41 取词键：优先用稳定字段里的数字 songID（ReadAllMetadata 已按时长核对，非 0
 			// 即当前歌有效 ID）；换歌瞬间它常还没落位（读到 0），此时不 defer、不空扫内存——
 			// 认领并发标题后交给下面的「补取块」在窗口内持续重试。只有 v20.05 仍走短暂 defer。
+			//
+			// 等待中不清上一首的歌词与显示状态：等待拍在这里 continue，不做行匹配，不会按新歌的进度发上一首的行；歌名回到已认领的
+			// 那首时照常接着用（清掉的话，那首的结果落地时按空的 currentLyrics 发出空的 all_lyrics 与 index:-1）。真正认领新歌时由
+			// 下面的认领分支统一清。
 			usesSongMid := mem.Offsets().SongMidParamsOff != 0
 			midUnavailable := shouldDeferForSongMid(usesSongMid, meta.SongMid)
 			if midUnavailable {
-				started, keepWaiting := midWait.wait(meta.Name, time.Now(), midWaitWindow)
-				if started {
-					currentLyrics = nil // 停止上一首歌词继续滚在新歌上
-					lastLineIdx = -1
-				}
-				if keepWaiting {
+				if _, keepWaiting := midWait.wait(meta.Name, time.Now(), midWaitWindow); keepWaiting {
 					continue // 不认领 lastName：下次 songMid 就绪后重走完整换歌流程
 				}
 				log.Warn("songMid still not ready after waiting %v; continuing without lyrics (local file playback?)", midWaitWindow)
 			}
 			midWait.reset()
 			progressWait.reset()
+			// 作废上一首在飞的尝试（#220 设计 §6.2）：早于本拍发起认领尝试。取消之后仍可能送达的结果在落地点按代次丢弃。
+			jobs.stop()
 			hold.drop(sampleTime) // 暂扣中的回跳是换歌造成的，不发（#202）
 
 			lastName = meta.Name
@@ -435,16 +543,18 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 			isPaused = false
 			repausePending = false
 			judge.resume.reset()
-			lyricsPending = false // 默认这一首已了结；仅下面取词失败时重新 arm
+			// 取词结果落地才了结（#220 设计 §6.4 第 2 步）。上一首的歌词一并清掉：它是下方行匹配的输入，不清的话结果落地之前（取不到时
+			// 整首）仍按上一首的歌词、新歌的进度发 lyric_update。各版只在这里清（等进度、等 songMid 的拍不做行匹配，不清）。
+			lyricsPending = true
+			currentLyrics = nil
 			detailNoted = false
-			pendingCover.reset()
 			reopenG.reset()
 
 			log.Info("♪ song: %s - %s", meta.Name, meta.Singer)
 
 			// 写给歌词关联的读取者，不等待（设计 §6.8「换歌拍」）：gen 加一；excludeLocal 是上一首最终采纳的本地文件（须在 reset
 			// 之前取），有「同一次播放被 QQ 改名」的证据时为空（第 5 版，设计 §6.5 第 5 步、§6.8「改名证据」）：证据出自本拍的
-			// loadUsable 与 loadOpen 自上一次认领以来记下的窗口，claim 求值并清零窗口，每次认领恰一次；补取块的 gen 加一与重开
+			// loadUsable 与 loadOpen 自上一次认领以来记下的窗口，claim 求值并清零窗口，每次认领恰一次；补取块补齐编号与重开
 			// 不碰它。v20.05 的结构体 songID 是伪值，只认 songMid（同补取块）。
 			sid := meta.SongID
 			if usesSongMid {
@@ -459,133 +569,57 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 			lyricStart := time.Now()
 			rumSess.beginTrack(assocKey.gen, qqClockMode(mem, judge.bad, pollInterval), qqIDSource(sid, meta.SongMid, false))
 
-			cookie := mem.FindCookie()
-			var lrcName, lrcSinger string
-			var coverURL string
-			var det songDetail // 封面请求带回的详情结果（设计 §6.4 第 2 步「交接」）
+			lyricSt.setTitle(meta.Name + " - " + meta.Singer)
+			// songID/mid 尚未落位（v20.05 等 URL 参数；v22.41 等会话结构+堆上报）时不拿空/伪 ID 去请求（v20.05 上会返回别的歌的
+			// 歌词/封面），交给下面的补取块在窗口内重试，ID 一落位就补上。
+			idsReady := !midUnavailable && (meta.SongID != 0 || meta.SongMid != "")
 
-			if midUnavailable || (meta.SongID == 0 && meta.SongMid == "") {
-				// songID/mid 尚未落位（v20.05 等 URL 参数；v22.41 等会话结构+堆上报）——不拿空/伪
-				// ID 去空请求（v20.05 上会返回别的歌的歌词/封面）。按无歌词发标题+空歌词，下面
-				// arm 补取块，ID 一落位就在窗口内补上。
-				err = errSongMidUnavailable
-				// **currentLyrics 必须一起清**：它是下方歌词行匹配的输入。不清的话 all_lyrics 说 count:0，
-				// 本轮及其后各轮却仍按上一首的歌词、新歌的进度发 lyric_update；补取窗口用尽还取不到
-				// （如播放本地文件）时，整首都在滚上一首。v20.05 的 midWait 路径在开始等待时清过，
-				// songID 读到 0 的各版只经过这里。补取成功后由补取块写入新歌词。
-				currentLyrics = nil
-				lyricSt.setTitle(meta.Name + " - " + meta.Singer)
-				// 显示的即是「无」，登记为已给出：读取者随后给出的「无」（本地文件未认定）不再重发。那会多发一条 index:-1，
-				// 而编号还在补取，并非确定没有歌词。本地文件的歌词到达照常发出。
-				lyricSt.refresh(assocKey.hasIDs(), offsetSec)
-			} else {
-				currentLyrics, lrcName, lrcSinger, err = fetchLRC(meta.SongID, meta.SongMid, cookie, meta.DurationMs)
-				// 封面请求带回的详情结果随当前歌曲交给读取者，不等待（设计 §6.8「换歌拍」）：所查编号等于 assocKey 里的才写（v20.05 的 sid
-				// 为 0 而所查为 meta.SongID，对不上即不写）。只是加锁赋值与非阻塞唤醒。
-				coverURL, det = fetchCoverURL(meta.SongID, meta.SongMid)
-				if k, ok := applyDetail(assocKey, meta.SongID, meta.SongMid, det); ok {
-					assocKey = k
-					reader.Submit(assocKey)
-				}
-				noteDetail(meta.SongID, meta.SongMid, det)
-				// 取词与取封面地址是阻塞的网络请求，返回时本轮的进度读数已过时：其间可能暂停、恢复或拖动过。
-				// 再读一次，读到的仍是这首歌就把它当作本轮的读数——进度与 sampleTime 成对替换；下面随歌词
-				// 发出的位置、本轮其后的锚点更新、seek 检测与暂停检测都基于它。读不到、读到的已不是这首歌、或读数
-				// 落回开头附近而会触发暂扣（取词期间换歌归零，#202），则沿用取词前的读数，留给下一轮。播放状态字段随读数
-				// 一起换（#172）：本拍的判定用与读数同一时刻的标志。重读交给 loadOpen，由无到有即按载入支写入（#218，同补取块那一处）：
-				// 认领拍首读不是载入值、重读才见到，即认领之后开始了一次新的载入，多半是取词期间从另一入口重开（换歌时的载入值可能
-				// 早于歌名变化一拍出现，那时首读已是载入值，step 已记下）。QQ 若先换歌名、后开始载入，新歌在这里多写一次重开：读取者
-				// 多扫一轮，此前给出的关联结果因代次不符被拒，关联歌词晚这一轮出现，最终显示相同。
-				if fresh, rerr := mem.ReadAllMetadata(); rereadSameSong(fresh, rerr, lastName, lastMemProgress) {
-					sampleTime = time.Now()
-					meta.ProgressMs = fresh.ProgressMs
-					meta.PlayState, meta.PlayStateOK = fresh.PlayState, fresh.PlayStateOK
-					if edge := loadOpen.step(mem.Offsets().PlayState, meta.PlayState, meta.PlayStateOK, sampleTime); reopenG.shouldReopenByLoading(loadUsable, edge, meta.Name, lastName, assocKey.hasIDs()) && !reopenedThisTick {
-						reopenedThisTick = true
-						reopenSong(true, meta.ProgressMs)
-					}
-				}
-				if lrcName != "" {
-					meta.Name = lrcName
-				}
-				if lrcSinger != "" {
-					meta.Singer = lrcSinger
-				}
-				lyricSt.setTitle(meta.Name + " - " + meta.Singer)
-				// 取到的是在线原始行（未套 offset），交给歌词状态机换成要显示的那份：按在线、偏移 0 折算即现状；读取者已给出本首的
-				// 期望状态（通常在取词返回之前）即按它，如换成关联的歌词。歌名、歌手仍取取词返回的，不取关联歌词的标签。
-				if err == nil {
-					lyricSt.setOnlineRaw(currentLyrics)
-					currentLyrics, _ = lyricSt.refresh(assocKey.hasIDs(), offsetSec)
-					if lines, changed := takeResult(&lyricSt, reader.Results(), assocKey.hasIDs(), offsetSec); changed {
-						currentLyrics = lines
-					} else if lines, changed := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); changed {
-						currentLyrics = lines
-					}
-				}
-			}
-
+			// 宣告先行（#220 设计 §6.4 第 5、6 步）：歌名、歌手取内存的写法，封面为空，歌词先发「没有结论」的空 all_lyrics（不带
+			// index:-1）；取词与取封面在后台进行，结果在其后的拍落地（landFetch）。
 			title := meta.Name + " - " + meta.Singer
 			currentTitle = title
 			currentName, currentSinger = meta.Name, meta.Singer
 			currentDurationSec = float32(meta.DurationMs) / 1000.0
+			durUnsent, shownNoLyrics = false, false // 本首随后宣告的是没有结论的空 all_lyrics（#277）
+			currentCoverURL = ""
 			// 先作废上一首的异步封面任务，再发本首宣告事件：否则上一首迟到的封面回写落在新歌宣告之后、
-			// NewSongGen 之前时仍能通过代次守卫覆盖新歌（#229）。
-			coverGen := p.NewSongGen()
+			// NewSongGen 之前时仍能通过代次守卫覆盖新歌（#229）。编号就绪即本首会有封面结果，RUM 的汇总等它。
+			coverGen = p.NewSongGen()
+			rumSess.bindCoverGen(assocKey.gen, coverGen, idsReady)
 
 			p.Emit(player.EventStatusUpdate, &player.StatusInfo{Status: "playing", Detail: title})
-			p.Emit(player.EventSongInfoUpdate, &player.SongInfo{
-				Name: meta.Name, Singer: meta.Singer, Title: title, Cover: coverURL,
-			})
-
-			// 随歌词发出的位置取此刻的（服务端以事件到达的时刻为采样时刻）：重读成功时即刚读到的进度
-			// （sampleTime 就是此刻，读数没动就是没动，不必猜在不在播）；没有重读到则由取词前的读数按
-			// 经过的时间推算。算式与下方歌词行匹配处的 progressSec 是同一个。
+			p.Emit(player.EventSongInfoUpdate, &player.SongInfo{Name: meta.Name, Singer: meta.Singer, Title: title})
+			// 随歌词发出的位置取此刻的（服务端以事件到达的时刻为采样时刻）：由本拍的读数按经过的时间推算，算式与下方歌词行匹配处的
+			// progressSec 是同一个。
 			playTimeSec := player.LivePosition(float32(meta.ProgressMs)/1000.0, sampleTime, time.Now(), !isPaused, currentDurationSec)
 			progress := player.ClampProgress(playTimeSec, currentDurationSec)
+			p.Emit(player.EventAllLyrics, &player.AllLyricsData{
+				Title: title, Duration: currentDurationSec,
+				Position: playTimeSec,
+				Progress: progress,
+				Lyrics:   []player.LyricLine{}, Count: 0,
+			})
 
-			if err != nil {
-				// 换歌瞬间 songID/mid 尚未落位是预期过渡态，不是失败——静默进入补取重试。
-				// 计数清零：仅当重试满 lyricRetryLogAfter 次仍拿不到才打一行 Detail，快速落位的
-				// 常见情形完全静默；真失败由下方 8s 超时上报。
-				retryCount = 0
-				p.Emit(player.EventAllLyrics, &player.AllLyricsData{
-					Title: title, Duration: currentDurationSec,
-					Position: playTimeSec,
-					Progress: progress,
-					Lyrics:   []player.LyricLine{}, Count: 0,
-				})
-				// songID/songMid 尚未落位（换歌瞬间常见）→ arm 补取，别永久放弃整首；下一拍即首次补取
-				lyricsPending = true
-				backfill.arm(time.Now())
-			} else if len(currentLyrics) == 0 && !lyricsUndecided(currentLyrics, lyricsPending, lyricSt.source(), lyricSt.undecided()) {
-				// 纯音乐：API 成功且非本地认定未决态，确认无歌词行
-				log.Info("Detected instrumental/no lyrics; clearing lyrics; per-word: %s", detailedFlag(currentLyrics))
-				p.emitNoLyrics(title, currentDurationSec, playTimeSec, progress, lyricSt.hint())
+			if idsReady {
+				cookie := mem.FindCookie()
+				jobs.start(ctx, fetchOrigin{sid: meta.SongID, smid: meta.SongMid, name: meta.Name, singer: meta.Singer,
+					durMs: meta.DurationMs, start: lyricStart}, cookie)
 			} else {
-				if len(currentLyrics) > 0 {
-					log.Info("Lyrics loaded: %d lines; per-character: %s", len(currentLyrics), detailedFlag(currentLyrics))
-				}
-				lyricItems := toLyricLines(currentLyrics, offsetSec)
-				p.Emit(player.EventAllLyrics, &player.AllLyricsData{
-					Title: title, Duration: currentDurationSec,
-					Position: playTimeSec,
-					Progress: progress,
-					Count:    len(lyricItems), Lyrics: lyricItems,
-				})
-			}
-
-			// 异步封面下载（带代次守卫，理由同 cloudmusic：迟到的回写会盖住下一首）
-			currentCoverURL = coverURL
-			rumSess.bindCoverGen(assocKey.gen, coverGen, coverURL != "")
-			p.startCover(realQQCoverOps, coverGen, coverURL, currentName, currentSinger, title)
-			if !lyricsPending && !lyricsUndecided(currentLyrics, lyricsPending, lyricSt.source(), lyricSt.undecided()) {
-				rumSess.onTrackLyricSettled(assocKey.gen, lyricSt.source(), currentLyrics, false, lyricSt.hint(), false, time.Since(lyricStart).Milliseconds())
+				// 显示的即是「无」，登记为已给出：读取者随后给出的「无」（本地文件未认定）不再重发。那会多发一条 index:-1，
+				// 而编号还在补取，并非确定没有歌词。本地文件的歌词到达照常发出。编号就绪时不登记：在线原始行还空，按「在线 0 行」
+				// 折算会让 RUM 把这首落定为在线、空（#220 设计 §6.4 第 4 步）。
+				lyricSt.refresh(assocKey.hasIDs(), offsetSec)
+				// 换歌瞬间 songID/mid 尚未落位是预期过渡态，不是失败——静默进入补取重试，下一拍即首次补取。计数清零：仅当重试满
+				// lyricRetryLogAfter 次仍拿不到才打一行 Detail；真失败由补取窗口用尽时上报。
+				retryCount = 0
+				backfill.arm(time.Now())
 			}
 		} else if meta.Name == lastName {
-			// 等进度的时候又切回了已认领的歌：这次等待作废。不清的话，之后再切到那首歌，闸门按歌名认出它、
-			// 沿用早已过期的等窗，当拍就按上一首的进度认领。
+			// 等进度或等 songMid 的时候又切回了已认领的歌：这次等待作废。不清的话，之后再切到那首歌，闸门按歌名认出它、
+			// 沿用旧的等窗：已过期即当拍认领（等进度的按上一首的进度认领，等 songMid 的不带编号认领并多打一条 Warn），
+			// 未过期则等不满一窗。
 			progressWait.reset()
+			midWait.reset()
 		}
 
 		// --- 连上后无当前歌曲（#231，设计 §4.3 第 1～2 条、§4.4 qqmusic 行）---
@@ -603,7 +637,8 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 		// 换歌时读数先归零、歌名稍后才换，归零这一拍按回跳发会闪出上一首的第 0 行。落在开头附近的回跳先暂扣，
 		// 暂扣中的拍跳过本拍其余判定（补取、变化分支、暂停判定、行匹配、位置采样），不发这首歌的任何事件，
 		// 读数与锚点都不动；其间认领新歌即丢弃（见上面的 hold.drop），期满未换歌即放行，由变化分支补发。
-		// 必须在补取之前：暂扣中的拍不补取，阻塞的取词不吃掉暂扣时窗。
+		// 必须在补取之前：暂扣中的拍不补取，补取发起前的内存扫描（FindSongMid、FindCookie，#220 设计 §6.11）不吃掉暂扣时窗；
+		// 也不落地取词与取封面的结果，结果留在通道里，放行之后或换歌时处理（#220 设计 §6.3）。
 		// 暂扣期间同样抑制本首未决态的 index:-1（避免换歌前闪屏）；期满未换歌时放行拍经 drainAssoc(time.Now()) 立即补发，且未决态下 pollSleep 维持 50ms 步进不拖延放行（#248）。
 		held, released := hold.step(lastMemProgress, meta.ProgressMs, sampleTime)
 		if held {
@@ -613,13 +648,16 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 		// --- 换歌后歌词补取 ---
 		// songID/songMid 落位滞后于显示结构体（v22.41：数字 songID 在独立会话结构、songMid 在
 		// 堆上报 JSON，换歌瞬间都可能还是上一首或空）。上面认领并发了标题+空歌词，这里在有界
-		// 窗口内持续重试：ID 一落位就补上完整歌词（中途替换 all_lyrics），窗口用尽才收场。
-		// 暂扣放行的那一拍不补取（#202）：取词与取封面地址是阻塞的联网请求（各 10s 超时），排在变化分支之前，
-		// 放行拍若补取，补发的跳转要等它们返回，推迟会超出约 0.4s 加一拍的上限。补取顺延到下一拍，重试节流照旧。
+		// 窗口内持续重试：ID 一落位就发起补取尝试，结果在其后的拍落地（landFetch），窗口用尽才收场。
+		// 有尝试在飞时整块跳过（#220 设计 §6.1 单飞）：窗口只管何时发起下一次，不截断在飞的那一次，也不在其间放弃。认领尝试也靠
+		// 这一判定：编号就绪的认领拍不开窗，窗口仍是上一首的（或零值），认领尝试在飞时进到 backfill.next 即按旧窗口裁定，已用尽就
+		// 当拍放弃，此后这首不再补取。
+		// 暂扣放行的那一拍不补取（#202）：FindSongMid 与未命中缓存的 FindCookie 是全量内存扫描（#220 设计 §6.11），排在变化分支
+		// 之前，放行拍若补取，补发的跳转要等扫描结束，推迟会超出约 0.4s 加一拍的上限。补取顺延到下一拍，重试节流照旧。
 		// 窗口与节流只在 backfill.next 里判（#227）：窗口内到了间隔才重试；窗口用尽时已判暂停则保持，恢复时重设窗口（见下面
 		// 判恢复处）：QQ 启动后载入上次的歌而未开播时 ID 不落位，开播才落位，按墙钟用尽即放弃的话这首歌整首没有歌词与封面；
 		// 暂停不限时长，用尽后不在暂停中每 500 ms 做一次堆扫描（FindSongMid）。未判暂停时用尽即放弃。其余结果本拍不做。
-		if lyricsPending && !released && meta.Name == lastName && meta.Name != "" {
+		if lyricsPending && !released && !jobs.inFlight() && meta.Name == lastName && meta.Name != "" {
 			// 窗口用尽（放弃与保持两支）而本 gen 的详情结果仍为尚无，记为已失败并写入，交读取者兜底（设计 §6.8「补取块」）：补取只在取词
 			// 成功之后请求封面，取词一直失败时本 gen 没有封面请求。保持期间每拍都进 backfillHold，只在由尚无改为已失败的那一拍写入。
 			switch backfill.next(time.Now(), isPaused) {
@@ -661,88 +699,16 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 						assocKey.detail = songDetail{}
 						reader.Submit(assocKey)
 					}
+					// 内存歌名、歌手与时长取本拍的读数（本块有 meta.Name == lastName 守卫），随尝试记下，落地时用它。
 					cookie := mem.FindCookie()
-					lines, lrcName, lrcSinger, ferr := fetchLRC(sid, smid, cookie, meta.DurationMs)
-					// 同换歌分支：取词返回后再读一次进度，当作本轮的读数。这里不能改用锚点与 isPaused 推算：
-					// 本块在本轮的锚点更新与暂停检测之前，它们还是上一轮的，本轮刚恢复或拖动过时位置会取到旧值。
-					// 下面的 fetchCoverURL 仍会阻塞，本轮其后的判定按 sampleTime 计，不受它影响。
-					// 重读落回开头附近而会触发暂扣时不采用（#202）。播放状态字段随读数一起换（#172）。取词期间 QQ 从另一入口重开同一首时，
-					// 载入值可能只出现在这次重读里：交给 loadOpen，由无到有即按载入支写入（#218，条件同每拍开头与换歌认领那两处）。
-					if fresh, rerr := mem.ReadAllMetadata(); rereadSameSong(fresh, rerr, lastName, lastMemProgress) {
-						sampleTime = time.Now()
-						meta.ProgressMs = fresh.ProgressMs
-						meta.PlayState, meta.PlayStateOK = fresh.PlayState, fresh.PlayStateOK
-						if edge := loadOpen.step(mem.Offsets().PlayState, meta.PlayState, meta.PlayStateOK, sampleTime); reopenG.shouldReopenByLoading(loadUsable, edge, meta.Name, lastName, assocKey.hasIDs()) && !reopenedThisTick {
-							reopenedThisTick = true
-							reopenSong(true, meta.ProgressMs)
-						}
-					}
-					if ferr == nil {
-						// 先作废认领时起的封面任务，再发任何新的元数据：它带着认领时的歌名、歌手，在下面阻塞的 fetchCoverURL
-						// 期间完成即会回写，把补发的值盖回去（#229）。
-						coverGen := p.NewSongGen()
-						rumSess.bindCoverGen(assocKey.gen, coverGen, true)
-						lyricsPending = false
-						// 补取到的写法按 song-info-keep-first 取舍，标题恒为认领时的（#229）。
-						readName, readSinger := lrcName, lrcSinger
-						if readName == "" {
-							readName = meta.Name
-						}
-						if readSinger == "" {
-							readSinger = meta.Singer
-						}
-						prevName, prevSinger := currentName, currentSinger
-						currentName, currentSinger = backfillNames(currentName, currentSinger, meta.Name, meta.Singer, lrcName, lrcSinger)
-						rumSess.noteSupplement(prevName, prevSinger, readName, readSinger)
-						rumSess.updateIDSource(assocKey.gen, qqIDSource(sid, smid, heapMid))
-						if readName != prevName || readSinger != prevSinger {
-							log.Detail("Song info read after the announcement: %s / %s; sent: %s / %s", readName, readSinger, currentName, currentSinger)
-						}
-						name, singer, title := currentName, currentSinger, currentTitle
-						currentDurationSec = float32(meta.DurationMs) / 1000.0
-						p.Emit(player.EventSongInfoUpdate, &player.SongInfo{Name: name, Singer: singer, Title: title})
-						// 歌词经状态机（同换歌拍）：在线原始行未套 offset；在线双行无歌词提示按本次读到的歌词标签/内存回退标题识别，
-						// 对外标题仍沿用认领时的 currentTitle（#228、#229、#231）。显示的那份不变（如已采纳关联的歌词）时仍以它重发：
-						// 时长按本拍读数重算，服务端缓存的 all_lyrics 要跟上。由此每次补取成功都发一次，同接入关联之前。
-						lyricSt.setOnlineTitle(readName + " - " + readSinger)
-						lyricSt.setOnlineRaw(lines)
-						shown, changed := lyricSt.refresh(assocKey.hasIDs(), offsetSec)
-						if l, ok := takeResult(&lyricSt, reader.Results(), assocKey.hasIDs(), offsetSec); ok {
-							shown, changed = l, true
-						} else if l, ok := lyricSt.expireWait(time.Now(), assocKey.hasIDs(), offsetSec); ok {
-							shown, changed = l, true
-						}
-						if !changed {
-							shown = currentLyrics
-						}
-						if len(shown) > 0 {
-							log.Info("Lyrics loaded (backfill): %d lines; per-word: %s", len(shown), detailedFlag(shown))
-						}
-						// 位置取本轮的读数：重读成功时即刚读到的进度；没有重读到则是取词前的读数，上一轮未判
-						// 暂停时按经过的时间推算。
-						showLyrics(shown, float32(meta.ProgressMs)/1000.0, sampleTime)
-						if !lyricsUndecided(shown, lyricsPending, lyricSt.source(), lyricSt.undecided()) {
-							rumSess.onTrackLyricSettled(assocKey.gen, lyricSt.source(), shown, false, lyricSt.hint(), true, 0)
-						}
-						// 本地首轮认定仍未决时不在此处同步阻塞调 fetchCoverURL（超时 10s），改为暂存到 pendingCover，
-						// 确保本拍及后续拍的 takeResult / expireWait 在 1s 上界内解除未决（#248）；非未决态立即执行。
-						if pendingCover.schedule(lyricSt.undecided(), assocKey.gen, coverGen, sid, smid, name, singer, title) {
-							runBackfillCover(coverGen, sid, smid, name, singer, title)
-						}
-					}
+					jobs.start(ctx, fetchOrigin{fill: true, sid: sid, smid: smid, name: meta.Name, singer: meta.Singer,
+						durMs: meta.DurationMs, heapMid: heapMid}, cookie)
 				}
-				// 只有重试满 lyricRetryLogAfter 次仍没取到才打一行（快速落位则完全静默）；
-				// 成功已把 lyricsPending 置 false，不会误报。
+				// 只有重试满 lyricRetryLogAfter 次仍没取到才打一行（快速落位则完全静默）。本拍发起的尝试尚未落地，计入的是此前的各次。
 				if lyricsPending && retryCount == lyricRetryLogAfter {
 					log.Detail("songID/mid still not ready after %d retries; continuing backfill…", retryCount)
 				}
 			}
-		}
-
-		// 本地首轮认定解除后排空暂缓的补取封面请求（#248）：与补取块同享 !held、!released 与同歌名保护，
-		// 避免同步封面请求吃掉暂扣窗或推迟放行拍的跳转补发；核对 gen 防止旧歌延后封面污染新歌。
-		if pc, ok := pendingCover.take(released, lyricSt.undecided(), meta.Name == lastName && meta.Name != "", assocKey.gen); ok {
-			runBackfillCover(pc.coverGen, pc.sid, pc.smid, pc.name, pc.singer, pc.title)
 		}
 
 		// --- 快速计时器锚点更新 + seek 检测 ---
@@ -876,12 +842,33 @@ func (p *QQMusicPlayer) runSession(mem *QQMusicMem, offsetSec float32) {
 			repausePending = !p.emitFrozenPause(repausePos, currentDurationSec)
 		}
 
+		// --- 取词与取封面的结果（#220 设计 §6.3）---
+		// 非阻塞地取尽当前尝试交回的结果（已作废的在 next 里丢弃），逐条落地。在本拍的判定与暂停补发的再试之后、读取者结果之前：
+		// 位置取锚点插值，本拍的 seek、暂停、恢复事件已在前面发出；同一拍到达的读取者结果在 landFetch 里先取。元数据读失败、等进度、
+		// 等 songMid 与暂扣的拍走不到这里，结果留在通道里。
+		for m, ok := jobs.next(); ok; m, ok = jobs.next() {
+			landFetch(m, jobs.origin)
+		}
+
 		// --- 歌词关联的结果（设计 §6.8「播放中」、#248）---
 		// 已认领时每拍经 drainAssoc 非阻塞地取至多一条，无变化时检查首轮本地认定是否满 localDecideWindow，有变化即换词；
 		// 不联网、不读文件，撤销关联后退回的在线歌词用本首保存的在线原始行。位置取锚点插值，与下面的行匹配同口径；行号随之重置，
 		// 本拍即宣告当前行。
 		if lastName != "" {
 			drainAssoc(time.Now())
+		}
+
+		// --- 本首时长晚到（#277，doc/design/qqmusic-duration-277-design.md §4.1）---
+		// QQ 换歌后约 0.5 s 才写入时长，播放本地文件时认领拍与取词结果落地带回的都是 0。补读：本首时长仍为 0 时，第一次读到有效值
+		// 即补上，记为待发，不发事件；歌名须为已认领的那首（排除空名、占位串与换歌过渡的拍，S33）。本首已有非 0 时长即不再改写（§4.2）。
+		// 补发：待发且不在等结论（显示为空，且本首取词未了结或首轮本地认定未完；不看来源，编号缺位时来源为无）时补发一次；等结论
+		// 期间不发，随后经 showLyrics 发出的 all_lyrics 带上时长。不以尝试在飞为条件：取词成功之后它还要等封面结果。
+		if lastName != "" && meta.Name == lastName && currentDurationSec == 0 && meta.DurationMs > 0 {
+			currentDurationSec = float32(meta.DurationMs) / 1000.0
+			durUnsent = true
+		}
+		if durUnsent && !(len(currentLyrics) == 0 && (lyricsPending || lyricSt.undecided())) {
+			resendDuration()
 		}
 
 		// --- 本地时钟插值 ---
@@ -941,8 +928,9 @@ var realQQCoverOps = qqCoverOps{
 	},
 }
 
-// startCover 起封面任务：下载 url 的封面，取到后经 EmitForGen 以代次 gen 回写 name、singer、title 与封面。url 为空时
-// 不起任务。返回的通道在任务结束时关闭，生产代码不用，测试据此等它收尾。
+// startCover 起封面任务：下载 url 的封面，经 EmitForGen 以代次 gen 回写 name、singer、title、地址与图片，恰一条。下载失败时
+// 图片为空串、照样带地址，只认 cover 地址的前端仍能显示（#220 设计 §9 第 4 项）；不重试。url 为空时不起任务。返回的通道在
+// 任务结束时关闭，生产代码不用，测试据此等它收尾。
 func (p *QQMusicPlayer) startCover(ops qqCoverOps, gen uint64, url, name, singer, title string) <-chan struct{} {
 	done := make(chan struct{})
 	if url == "" {
@@ -959,11 +947,9 @@ func (p *QQMusicPlayer) startCover(ops qqCoverOps, gen uint64, url, name, singer
 		if s, ok := p.rumGate.Current(); ok && s != nil {
 			s.onCoverOutcome(gen, out)
 		}
-		if b64 != "" {
-			p.EmitForGen(gen, player.EventSongInfoUpdate, &player.SongInfo{
-				Name: name, Singer: singer, Title: title, Cover: url, CoverBase64: b64,
-			})
-		}
+		p.EmitForGen(gen, player.EventSongInfoUpdate, &player.SongInfo{
+			Name: name, Singer: singer, Title: title, Cover: url, CoverBase64: b64,
+		})
 	}()
 	return done
 }
@@ -981,22 +967,23 @@ func backfillNames(claimedName, claimedSinger, memName, memSinger, lrcName, lrcS
 	return player.SupplementField(claimedName, readName), player.SupplementField(claimedSinger, readSinger)
 }
 
-// rereadSameSong 判断取词之后重读到的元数据能否当作本轮的读数：读成功，歌名仍是 name（已认领的那一首），
-// 且相对 prevMs 不构成暂扣的触发（startsHold，#202）。比较与轮询循环的换歌判据一致（只比歌名、逐字相等）；
-// 空闲或过渡态漏进来的占位串、空串都与已认领的歌名不同，不采用。
-//
-// 第三条：取词期间换歌、读数先归零而只出现在重读里时，采用它就绕过了暂扣，变化分支随即判回跳，发上一首的
-// playback_resume(0) 与第 0 行。prevMs 由调用方传 lastMemProgress：采用之后变化分支正是拿它比较，口径须一致；
-// 以本拍首读为参照会漏掉「首读是带外回跳、重读归零」的情形（doc/design/qqmusic-switch-zero-design.md §4.6）。
-// 暂扣放行的那一拍不补取（见补取块），认领拍也不是放行拍，这道检查遇不到放行拍。不采用时沿用取词前的读数，
-// 归零由下一拍的暂扣判定处理。
-func rereadSameSong(fresh *SongMetadata, err error, name string, prevMs uint32) bool {
-	return err == nil && fresh != nil && name != "" && fresh.Name == name && !startsHold(prevMs, fresh.ProgressMs)
+// shouldShowLanded 报告取词结果落地时是否经 showLyrics 发出（#220 设计 §6.5 第 4 步）：折算有变化、当前显示为空、或时长变了。
+// 都不成立时发出的是同一份歌词（如已采纳关联或本地歌词、在线结果指纹不变），不重发（#244）。
+func shouldShowLanded(changed, shownEmpty, durChanged bool) bool {
+	return changed || shownEmpty || durChanged
+}
+
+// landedNames 返回取词结果落地后的歌名、歌手（经 backfillNames 取舍），send 为与 curName、curSinger 不同（#220 设计 §6.5
+// 第 2 步）。curName、curSinger 是上一次发出的，memName、memSinger 是发起尝试时记下的内存值。取舍后不变时不补发
+// （doc/design/songinfo-keep-first-design.md §4.4）。
+func landedNames(curName, curSinger, memName, memSinger, lrcName, lrcSinger string) (name, singer string, send bool) {
+	name, singer = backfillNames(curName, curSinger, memName, memSinger, lrcName, lrcSinger)
+	return name, singer, name != curName || singer != curSinger
 }
 
 // takeResult 非阻塞地从读取者的结果通道取至多一条，交给 st.apply（设计 §6.8）；没有结果、results 为 nil（没有读取者）、
-// 结果过时或为未知、指纹不变时 changed 为假。换歌拍、补取块与每拍都经它取结果，轮询线程上对结果通道的接收只在这里
-// （assocwiring_test.go 守）。来源因此变化时打一条 Info。
+// 结果过时或为未知、指纹不变时 changed 为假。取词结果落地（landFetch）与每拍的 drainAssoc 经它取结果，轮询线程上对结果通道
+// 的接收只在这里（assocwiring_test.go 守）。来源因此变化时打一条 Info。
 func takeResult(st *lyricState, results <-chan assocResult, songHasIDs bool, offsetSec float32) (lines []lyricLine, changed bool) {
 	select {
 	case res := <-results:
@@ -1017,8 +1004,8 @@ func lyricsUndecided(lines []lyricLine, pending bool, src lyricSource, localUnde
 
 // emitFrozenPause 在 posSec 发 playback_pause，返回是否入队（通道满时不阻塞，返回假）。runSession 在已判暂停时随
 // all_lyrics 之后发它，posSec 取那条 all_lyrics 的位置；暂停中跳转而 QQ 仍报暂停时也发它，posSec 取落点。入队失败由调用方
-// 记下、每拍再试，所以用 TryEmit 而不是会静默丢弃的 Emit。暂停中补发只经它，调用处有三处：showLyrics 的补发、暂停中跳转
-// （if v.pausedSeek）与入队失败的再试（playstate_test.go 的接线门禁 d、g、m 守）。
+// 记下、每拍再试，所以用 TryEmit 而不是会静默丢弃的 Emit。暂停中补发只经它，调用处有四处：showLyrics 的补发、时长补发
+// （resendDuration，#277）、暂停中跳转（if v.pausedSeek）与入队失败的再试（playstate_test.go 的接线门禁 d、g、m 守）。
 func (p *QQMusicPlayer) emitFrozenPause(posSec, durationSec float32) bool {
 	return p.TryEmit(player.EventPlaybackPause, &player.PlaybackTimeInfo{
 		Position: posSec, Progress: player.ClampProgress(posSec, durationSec),
@@ -1043,7 +1030,6 @@ const (
 func seekBack(prevMs, ms uint32) bool { return ms+2000 < prevMs }
 
 // startsHold 判读数是否开始一次暂扣：相对 prevMs 构成回跳，且落在开头 switchStartBandMs 以内（不含端点）。
-// 暂扣的触发与取词之后重读的采用（rereadSameSong）共用。
 func startsHold(prevMs, ms uint32) bool { return seekBack(prevMs, ms) && ms < switchStartBandMs }
 
 // switchHold 是换歌前进度归零的暂扣（#202）。since 为零值即没有暂扣。
@@ -1158,7 +1144,7 @@ type judgeState struct {
 // judgeIn 是一拍的入参，由调用方在变化分支（seek 检测与重锚）之后准备。
 type judgeIn struct {
 	spec    playStateSpec // 本版本的字段描述（mem.Offsets().PlayState）
-	raw     uint32        // 本拍标志原始取值（meta.PlayState，重读被采用时已换）
+	raw     uint32        // 本拍标志原始取值（meta.PlayState）
 	rawOK   bool          // meta.PlayStateOK：读了且读成功
 	poll    time.Duration // 实际轮询间隔（pollInterval）
 	paused  bool          // 本拍判定之前是否已判暂停（isPaused）
@@ -1274,7 +1260,7 @@ func judgeTick(s judgeState, in judgeIn) (judgeState, verdict) {
 
 // loadingUsable 报告本会话的载入信号是否可用（#218，设计 §6.8「重开」；#245，增补设计 §3.3）：本版本的播放状态有载入取值、
 // 本会话未判标志不可信（bad 即 judgeState.bad）、实际轮询间隔不超过 1 s。可用时同一首重开启用 R1 载入边沿及占位串挂起
-// （loadEdge、reopenGuard.shouldReopenByLoading），与 R2/R3 兜底互补；runSession 每拍开头算一次，三处 R1 共用它。
+// （loadEdge、reopenGuard.shouldReopenByLoading），与 R2/R3 兜底互补；runSession 每拍开头算一次，拍首的 R1 与换歌认领的改名证据共用它。
 func (s playStateSpec) loadingUsable(bad bool, poll time.Duration) bool {
 	return len(s.Loading) > 0 && !bad && poll <= time.Second
 }
@@ -1297,9 +1283,8 @@ type loadEdge struct {
 	failSince, gapSince bool      // 自上一个读成的样本以来有读失败、有采样缺口
 }
 
-// step 在每拍读到元数据之后以首读调用一次（暂扣中的拍、等进度与等 songMid 的拍也调用），取词之后的重读被采用时再以重读调用，
-// at 为该次读数的时刻（首读为 sampleTime，重读为重读之后的 sampleTime）：这次读数是否为载入值经 judgeTick 所用的 classify
-// 判定，读失败（rawOK 为假）按非载入值；返回是否由非载入值变为载入值。
+// step 在每拍读到元数据之后以首读调用一次（暂扣中的拍、等进度与等 songMid 的拍也调用），at 为该次读数的时刻（sampleTime）：
+// 这次读数是否为载入值经 judgeTick 所用的 classify 判定，读失败（rawOK 为假）按非载入值；返回是否由非载入值变为载入值。
 // 另记改名证据的窗口与载入段（设计 §6.8「改名证据」「载入段的记录」）：返回真即见到载入边沿；读失败记一次读不成，不改 lastAt、
 // 不动载入段（状态未知，不算非载入样本，不结束一段）；读成时量与上一次读成的读数的间隔（不小于门槛 G 即采样缺口，超过两倍轮询
 // 间隔记进载入段），再按本次是否为载入值开段、续段或结束一段。
@@ -1384,8 +1369,8 @@ type midWaitGate struct {
 	deadline time.Time
 }
 
-// wait 登记对 songName 的等待。started 表示这是该歌的第一次等待（调用方据此清掉上一首
-// 的歌词，停止错滚）；keepWaiting 表示等窗未尽、应继续等下一轮。
+// wait 登记对 songName 的等待。started 表示这是该歌的第一次等待（开了新窗）；keepWaiting
+// 表示等窗未尽、应继续等下一轮。
 func (g *midWaitGate) wait(songName string, now time.Time, window time.Duration) (started, keepWaiting bool) {
 	if g.name != songName {
 		g.name = songName
@@ -1395,7 +1380,7 @@ func (g *midWaitGate) wait(songName string, now time.Time, window time.Duration)
 	return started, now.Before(g.deadline)
 }
 
-// reset 在 songMid 就绪（或放弃等待）后清空，使下一首歌重新开窗。
+// reset 在认领（songMid 就绪或放弃等待）与切回已认领的歌时清空，使下一次等待重新开窗。
 func (g *midWaitGate) reset() { g.name = "" }
 
 // lyricRetryWindow、lyricRetryInterval 是换歌后歌词补取的窗口与重试间隔：认领时歌曲 ID 未落位即开窗，窗口内每
@@ -1444,47 +1429,6 @@ func (w *backfillWindow) next(now time.Time, paused bool) backfillStep {
 	return backfillRetry
 }
 
-// backfillCoverGate 管理本地首轮认定未决时暂缓的补取封面请求（#248）：
-// 补取返回 0 行且本地首轮认定尚未落定时，同步 fetchCoverURL（10s 超时）会阻塞轮询线程，推迟 takeResult / expireWait
-// 解除未决态突破 1s 硬上界；暂存至此，待未决态解除后的下一非暂扣非放行拍再执行。
-type backfillCoverGate struct {
-	armed    bool
-	gen      uint64
-	coverGen uint64
-	sid      uint32
-	smid     string
-	name     string
-	singer   string
-	title    string
-}
-
-// schedule 在补取成功经 showLyrics 发出后调用：undecided 为真时暂存参数并返回 false（本拍不阻塞请求封面）；
-// 否则清空暂存并返回 true（立即请求封面）。
-func (g *backfillCoverGate) schedule(undecided bool, gen, coverGen uint64, sid uint32, smid, name, singer, title string) bool {
-	if undecided {
-		*g = backfillCoverGate{armed: true, gen: gen, coverGen: coverGen, sid: sid, smid: smid, name: name, singer: singer, title: title}
-		return false
-	}
-	*g = backfillCoverGate{}
-	return true
-}
-
-// take 在非放行、已解除未决且仍为已认领曲目的拍取出暂存封面并清空：仅当代次 gen 等于 curGen 时返回 true，否则丢弃。
-func (g *backfillCoverGate) take(released, undecided, sameSong bool, curGen uint64) (backfillCoverGate, bool) {
-	if !g.armed || released || undecided || !sameSong {
-		return backfillCoverGate{}, false
-	}
-	pc := *g
-	*g = backfillCoverGate{}
-	if pc.gen != curGen {
-		return backfillCoverGate{}, false
-	}
-	return pc, true
-}
-
-// reset 在换歌认领时清空暂存，防止旧歌延后封面污染新歌。
-func (g *backfillCoverGate) reset() { *g = backfillCoverGate{} }
-
 // progressSettleWindow 是换歌后等进度从上一首换过来的时间上界。取值未经真机测量：录音只说明进度落后于
 // 歌名不超过一次取词加一拍。真机上若换歌常等满这个时长、或等满之后读到的仍是上一首的进度，按实测调整。
 const progressSettleWindow = 2 * time.Second
@@ -1515,20 +1459,22 @@ func nextLine(lines []lyricLine, t float32, last int) (idx int, ok bool) {
 }
 
 // emitNoLyrics 发「这首歌没有歌词」：空的 all_lyrics 加 index:-1 的 lyric_update（平台给出无歌词提示语时
-// 原样保留进 Text，无提示语时为空串，#231）。取词成功但零行（纯音乐）的两处——换歌时、歌曲 ID 晚到的补取
-// （经 showLyrics，与歌词关联结果共用）——共用它，两处发出的事件必须一致。lyrics 用显式空 slice（nil 会
-// 序列化成 null）；index:-1 的 lyric_update 必须带 Position 与 Progress（lyricupdate_lint 全仓强制）。
-func (p *QQMusicPlayer) emitNoLyrics(title string, durationSec, positionSec, progress float32, hint string) {
-	p.Emit(player.EventAllLyrics, &player.AllLyricsData{
+// 原样保留进 Text，无提示语时为空串，#231），依次返回两条各自是否入队（通道满时丢弃，不阻塞）。取词成功但零行（纯音乐）
+// 的两处——换歌时、歌曲 ID 晚到的补取（经 showLyrics，与歌词关联结果共用）——与时长补发（#277，照最近一次发出的
+// 结论重发）共用它，发出的事件必须一致；showLyrics 不看返回值。两条各自尝试入队，同 Emit 先后发两条。lyrics 用显式
+// 空 slice（nil 会序列化成 null）；index:-1 的 lyric_update 必须带 Position 与 Progress（lyricupdate_lint 全仓强制）。
+func (p *QQMusicPlayer) emitNoLyrics(title string, durationSec, positionSec, progress float32, hint string) (all, lu bool) {
+	all = p.TryEmit(player.EventAllLyrics, &player.AllLyricsData{
 		Title: title, Duration: durationSec,
 		Position: positionSec,
 		Progress: progress,
 		Lyrics:   []player.LyricLine{}, Count: 0,
 	})
-	p.Emit(player.EventLyricUpdate, &player.LyricUpdate{
+	lu = p.TryEmit(player.EventLyricUpdate, &player.LyricUpdate{
 		Index: -1, Text: hint, SubText: "", Timestamp: 0,
 		Position: positionSec, Progress: progress,
 	})
+	return all, lu
 }
 
 // toLyricLines converts internal lyricLine to player.LyricLine

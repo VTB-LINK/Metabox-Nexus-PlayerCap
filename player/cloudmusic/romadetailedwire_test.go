@@ -41,6 +41,11 @@ func mustJSON(t *testing.T, v any) string {
 // 变异自证（隔离的 worktree，实测）：resolveCDPLyrics 里删掉 lyric.FillRomaDetailed 的调用、或挪到 MergeYRC
 // 之前 → 红；toLyricItems 不赋 RomaTextDetailed → 红；lineUpdate 不赋 → 红；toExtracted 改回逐字段拷贝而不带
 // 新字段 → 红；cdp.ExtractedLyric 不加这个字段 → toExtracted 里的转换编译不过。
+//
+// 本例只守这三个函数，不守 runSession 里的调用点：三类调用点各改回旧写法——行号变化处直接调
+// player.BuildLyricUpdate、换歌分支与 Redux 歌词晚到两处改回内联的 BuildLyricLine 循环、CDP 取词与 API 二次确认
+// 两处改回不带 RomaTextDetailed 的逐字段拷贝——player 与 player/cloudmusic/... 的用例仍全绿（2026-12-02 逐一实测；
+// puremusic_test.go、startstatus_test.go 经客户端桩驱动 runSession，但不核对发出的逐字音译）。
 func TestRomaDetailedReachesAllLyricsAndLyricUpdate(t *testing.T) {
 	parsed, ok := resolveCDPLyrics(wireLRC, wireTlyric, wireRomalrc, wireYRC, wireOffset)
 	if !ok || len(parsed) != 3 {

@@ -5,13 +5,17 @@ package assoc
 //   - 高品/跨音质 LyricDir 缓存放行（KrcID!=0 标 SourceCache、KrcID==0 标 SourceAssociation）、
 //     连续 10 拍 Torn/NotReady 不降级、已发 KindFound 后 CLyric 置空发 MemoryNoLyric=true（文件失败发 false）、
 //     以及经 LastPlayedMusicHash 更新高品队列行 PlayedAt；
-//   - 观察者间隙下双拍变更延至第 3 拍放行，以及停顿超窗后的下一拍覆盖自愈；
+//   - 观察者间隙下双拍变更延至第 3 拍放行；停顿超窗时间隙快照与上一首相同被换歌屏障拦住，与屏障失配时维持
+//     先发上一首状态、下一拍更正的现行做法（屏障本身另见 memswitchbarrier_test.go）；
 //   - PlayedAt 拒绝过旧历史 P，以及单曲循环重播时经 1s 持续 stat 检出新 PlayedAt；
 //   - 同文件连续调偏移零重读/零 stat 歌词文件，且卡死网络盘读文件不阻塞取消关联、后台 I/O 单飞；
 //   - PID 变更重连新进程，以及连续 3 次 BadVtable 自动关闭句柄降级至磁盘模式。
 //
 // 变异自证（均实测变红后还原）：
-//   - reader.go 恢复 cacheEmbeddedHash != targetHash 拦截 → TestMemBarrierCrossQualityCacheAllowed 中「高品跨音质LyricDir缓存KrcID非零放行标SourceCache_KrcID为0标SourceAssociation」「连续10拍Torn或NotReady不触发maxBadVtable降级」「readPlayingRow经LastPlayedMusicHash命中高品队列行更新PlayedAt」三个子用例均红（结果通道为空）。
+//   - reader.go 去掉换歌屏障比对、或 TaskID 判据含等于 → TestMemOwnershipObserverGap「停顿100ms时间隙快照与A相同被屏障拦住」红；
+//     换歌屏障只比 CLyricPtr → TestMemOwnershipAddressReuseAndCancelBranch 与
+//     TestMemRevokePreservedAcrossOverwriteAndNewCLyricReadFail 红（#260，其余见 memswitchbarrier_test.go）；
+//   - reader.go 恢复 cacheEmbeddedHash != targetHash 拦截 →TestMemBarrierCrossQualityCacheAllowed 中「高品跨音质LyricDir缓存KrcID非零放行标SourceCache_KrcID为0标SourceAssociation」「连续10拍Torn或NotReady不触发maxBadVtable降级」「readPlayingRow经LastPlayedMusicHash命中高品队列行更新PlayedAt」三个子用例均红（结果通道为空）。
 
 import (
 	"context"
@@ -576,7 +580,73 @@ func TestMemOwnershipObserverGap(t *testing.T) {
 		})
 	})
 
-	t.Run("停顿100ms超出25ms窗口后下一拍覆盖自愈为C", func(t *testing.T) {
+	t.Run("停顿100ms时间隙快照与A相同被屏障拦住", func(t *testing.T) {
+		const manualC = `D:\manual_c.lrc`
+		src := &stubMemSource{
+			pid: okConfirmed.PID,
+			snap: memSnapshot{
+				Handle:          testHandle(1),
+				CurrentSongHash: hashA,
+				CLyricPtr:       0x10000,
+				TaskID:          1,
+				LyricFilePath:   pathA,
+			},
+			status: memStatusOK,
+		}
+		f := &fakeDeps{
+			openMemFn: func(pid uint32) (memSource, memOpenKind, string, error) {
+				return src, memOpenOK, "fp-test", nil
+			},
+			readFn: func(_ time.Duration, path string) ([]byte, error) {
+				switch path {
+				case pathA:
+					return []byte("[00:01.00]歌A\n"), nil
+				case manualC:
+					return []byte("[00:01.00]新歌词C\n"), nil
+				}
+				return nil, fs.ErrNotExist
+			},
+		}
+
+		runReader(t, f, func(t *testing.T, r *Reader) {
+			r.SetHash(hashA)
+			wantKind(t, latest(t, r), hashA, KindFound)
+
+			// Overlay 已切至 C，歌词管理器仍为 A 原样（OnSongChanged(C) 尚未执行）。
+			stop := collectResults(r, time.Now())
+			src.set(memSnapshot{
+				Handle:          testHandle(3),
+				CurrentSongHash: hashC,
+				CLyricPtr:       0x10000,
+				TaskID:          1,
+				LyricFilePath:   pathA,
+			}, memStatusOK)
+			r.SetHash(hashC)
+
+			// +100ms 时酷狗才换为 C 的状态。
+			time.Sleep(100 * time.Millisecond)
+			src.set(memSnapshot{
+				Handle:          testHandle(3),
+				CurrentSongHash: hashC,
+				CLyricPtr:       0x20000,
+				TaskID:          3,
+				LyricFilePath:   manualC,
+			}, memStatusOK)
+			time.Sleep(300 * time.Millisecond)
+			got := stop()
+
+			wantNoText(t, got, hashC, "歌A")
+			wantNoneBefore(t, got, hashC, 100*time.Millisecond)
+			first := firstOf(t, got, hashC)
+			if limit := 100*time.Millisecond + memFastRetry + memSettleDelay + 5*time.Millisecond; first.res.Kind != KindFound || firstLine(first.res) != "新歌词C" || first.at > limit {
+				t.Fatalf("C 的第一条结果 %v %+v，want 不晚于 %v 的新歌词C", first.at, first.res, limit)
+			}
+		})
+	})
+
+	// 上一首最后一次采样之后状态已变（TaskID 与路径都不同），屏障失配：维持现行做法，先发上一首的状态、下一拍更正
+	// （设计 §8 第 2 条第 2 种）。
+	t.Run("屏障失配时维持现行做法", func(t *testing.T) {
 		const (
 			manualOld = `D:\manual_old.lrc`
 			manualC   = `D:\manual_c.lrc`
@@ -622,7 +692,7 @@ func TestMemOwnershipObserverGap(t *testing.T) {
 			}, memStatusOK)
 			r.SetHash(hashC)
 
-			// 25ms 启发式窗口内 UI 未变，先放行旧对象。
+			// 屏障失配，25ms 稳定窗口内状态未变，先放行上一首的状态。
 			time.Sleep(25 * time.Millisecond)
 			first := latest(t, r)
 			wantKind(t, first, hashC, KindFound)
@@ -640,12 +710,12 @@ func TestMemOwnershipObserverGap(t *testing.T) {
 				LyricFilePath:   manualC,
 			}, memStatusOK)
 
-			// 常规 200ms 轮询下一拍（+225ms）自动覆盖自愈为 C。
+			// 常规 200ms 轮询的下一拍（+225ms）更正为 C。
 			time.Sleep(150 * time.Millisecond)
-			healed := latest(t, r)
-			wantKind(t, healed, hashC, KindFound)
-			if len(healed.Lines) != 1 || healed.Lines[0].Text != "新歌词C" {
-				t.Fatalf("自愈结果 %+v，want 新歌词C", healed)
+			fixed := latest(t, r)
+			wantKind(t, fixed, hashC, KindFound)
+			if len(fixed.Lines) != 1 || fixed.Lines[0].Text != "新歌词C" {
+				t.Fatalf("更正结果 %+v，want 新歌词C", fixed)
 			}
 		})
 	})
@@ -1774,12 +1844,15 @@ func TestMemRevokePreservedAcrossOverwriteAndNewCLyricReadFail(t *testing.T) {
 			r.SetHash(hashA)
 			wantKind(t, latest(t, r), hashA, KindFound)
 
-			// 切入 B 超窗误采纳 A 的 KindFound（CLyricPtr=0x10000）。
+			// 屏障未拦住时误采纳 A 的 KindFound（CLyricPtr=0x10000）：A 的行向量在最后一次采样之后重载（VecBegin、VecEnd
+			// 改变），屏障比对的 8 项失配。
 			src.set(memSnapshot{
 				Handle:          testHandle(2),
 				CurrentSongHash: hashB,
 				CLyricPtr:       0x10000,
 				TaskID:          1,
+				VecBegin:        0x40000,
+				VecEnd:          0x40100,
 				LyricFilePath:   pathA,
 			}, memStatusOK)
 			r.SetHash(hashB)

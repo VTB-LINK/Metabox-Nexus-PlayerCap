@@ -122,7 +122,8 @@ const (
 // （封面下载带 SSRF 拨号校验、拒回环地址，起不了本地服务）。生产恒为 player.FetchCoverBase64，不导出、外部无法改动。
 var fetchCoverBase64 = player.FetchCoverBase64
 
-// lyricsTimeout 是取一次歌词的 HTTP 预算。实测 100~300ms（含 TLS）。
+// lyricsTimeout 是 Go 侧直取一次歌词的 HTTP 预算（已停用的第一层，见 fetchLyricsWithSource）。
+// 实测新建连接约 1 s、复用约 0.25 s（2026-12-03）。
 const lyricsTimeout = 5 * time.Second
 
 // lyricsRetryInterval / lyricsRetrySlow / lyricsFastTries / lyricsMaxTries 是「换歌时没拿到歌词」的补取节奏与上限，
@@ -903,7 +904,7 @@ func (r *lyricsRetry) land(s lyricsSettle, trackID string, now time.Time) (start
 //
 // 同一时刻至多一次当前代次的取词在飞。stop（换歌、会话结束）作废它：取消它的 ctx，它在下一步边界退出；
 // 代次前进，它若已把结果送进通道，收到时也对不上、被丢弃。被作废的那次不再算在飞 —— 它手上那一步各有
-// 预算（CLI 5s、直取 lyricsTimeout、页面两步 lyricsFetchBudget），做完即退，不必等它才起下一首的。
+// 预算（CLI 5s、页面两步 lyricsFetchBudget），做完即退，不必等它才起下一首的。
 type lyricsJobs struct {
 	gen    uint64
 	cancel context.CancelFunc // 非 nil = 当前代次有一次在飞
@@ -971,6 +972,7 @@ type lyricsResult struct {
 }
 
 // lyricsClient 是取词用到的 CDP 会话方法（*cdp.Client 实现它）；抽成接口只为离线测试注入桩。
+// AppPlatform、AppVersion 只供已停用的第一层（见 fetchLyricsWithSource）。
 type lyricsClient interface {
 	Token() string
 	AppPlatform() string
@@ -980,7 +982,8 @@ type lyricsClient interface {
 }
 
 // readNowPlaying / fetchLyricsDirect 是 watchdog.ReadNowPlaying / lyric.Fetch 的可替换 seam：仅供异步取词的
-// 离线测试注入桩。生产恒为这两个函数，不导出、外部无法改动。
+// 离线测试注入桩。生产恒为这两个函数，不导出、外部无法改动。fetchLyricsDirect 的调用入口自 #264 起注释掉，
+// 测试经它断言取词不调第一层。
 var (
 	readNowPlaying    = watchdog.ReadNowPlaying
 	fetchLyricsDirect = lyric.Fetch
@@ -1202,20 +1205,22 @@ func (c *posConverter) convertTick(rawSec, durationSec float32, playing, iconKno
 
 // fetchLyrics 按优先级取一份歌词，返回解析好的行、响应、诊断串（为空表示拿到了行）与 notFound。
 //
-// 三层都实机验证过（2026-10）：
-//   - Go 侧带 Bearer 直取（lyric.Fetch）最快，但真机上稳定 **403**（同一 token、同一 URL，
-//     从页面里发就是 200，差别在请求来源），故它只是第一选择、不成即落下一层；
-//   - 页面里带 Bearer 取（cdp.FetchLyrics）与 App 自己的请求同源同头（**缺 accept 或
-//     app-platform 会被回 400**，真机实测），可用；
+// 各层都实机验证过（2026-10）：
+//   - Go 侧带 Bearer 直取（lyric.Fetch）原是第一层，自 #264 起停用、入口在下面注释掉：Go 默认的 User-Agent 被
+//     Spotify 边缘回 **403**（补上页面的 UA 即 200，2026-12-03 实测），且它的代理只认环境变量，直连不通时要等满
+//     lyricsTimeout 才落到下一层；
+//   - 页面里带 Bearer 取（cdp.FetchLyrics）与 App 自己的请求同源同头，走 Spotify 自己的网络栈与代理设置
+//     （**缺 app-platform 会被回 400**，真机实测；没抓到时用 lyric.DefaultAppPlatform），是常路；
 //   - 页面的 HTTP 缓存（cdp.FetchViaPageCache）不需要 token，但**只对 App 在本页面会话里真的
 //     取过的曲目有效**：缓存里可能已有更早会话取过的响应，而我们无法凭空构造出那个 URL
 //     （它还带封面 id 段）。所以它只是兜底，不是常路。
 //
 // 诊断串同时覆盖「请求失败」与「取到了但平台没有可用的行级歌词」（syncType 为 UNSYNCED 或
 // lines 为空）两种情形 —— 后者此前是完全静默的，运维看不出「平台没歌词」与「取词链路坏了」的区别。
+// 页面内取词给的串解析不了时同样记作带 token 的错误。
 //
 // notFound 报告平台答复了「没有这首歌的歌词」：页面内取词或页面缓存得到 HTTP 404（lyric.IsNotFound），且没有一层取到响应。
-// Go 直取的状态码不参与：它在真机上稳定 403（请求来源不同），只说明这一层不行。
+// 第一层恢复时它的状态码也不参与：它的 403 只说明这一层被拦下。
 //
 // 每一层之前查 ctx：被作废（换歌、会话结束）就不再发下一层的请求，返回空（调用方不会用它）。
 func fetchLyrics(ctx context.Context, client lyricsClient, trackID string) ([]lyric.Line, *lyric.Response, string, bool) {
@@ -1229,18 +1234,20 @@ func fetchLyricsWithSource(ctx context.Context, client lyricsClient, trackID str
 	}
 	tokenErr, notFound := "", false
 	if token := client.Token(); token != "" {
-		if resp, err := fetchLyricsDirect(trackID, token, client.AppPlatform(), client.AppVersion(), lyricsTimeout); err == nil {
-			if lines := lyric.Parse(resp); len(lines) > 0 {
-				return lines, resp, "", false, "spotify_l1_go"
-			} else {
-				return nil, resp, noLineLyricsDiag(resp), false, "none"
-			}
-		} else {
-			tokenErr = err.Error()
-		}
-		if ctx.Err() != nil {
-			return nil, nil, "", false, "none"
-		}
+		// 第一层 Go 直取停用（#264）：Spotify 边缘按 User-Agent 拦截 Go 的直取，且它不随 Spotify 的代理设置走；第二层在页面里发，
+		// 走 Spotify 自己的网络栈与代理。恢复：取消下面这段的注释，并给 lyricsClient 加上 UserAgent() string（*cdp.Client 已实现）。
+		// if resp, err := fetchLyricsDirect(trackID, token, client.AppPlatform(), client.AppVersion(), client.UserAgent(), lyricsTimeout); err == nil {
+		// 	if lines := lyric.Parse(resp); len(lines) > 0 {
+		// 		return lines, resp, "", false, "spotify_l1_go"
+		// 	} else {
+		// 		return nil, resp, noLineLyricsDiag(resp), false, "none"
+		// 	}
+		// } else {
+		// 	tokenErr = err.Error()
+		// }
+		// if ctx.Err() != nil {
+		// 	return nil, nil, "", false, "none"
+		// }
 		if raw, err := client.FetchLyrics(trackID, token); err == nil && raw != "" {
 			if resp, perr := lyric.ParseBody([]byte(raw)); perr == nil {
 				if lines := lyric.Parse(resp); len(lines) > 0 {
@@ -1248,6 +1255,8 @@ func fetchLyricsWithSource(ctx context.Context, client lyricsClient, trackID str
 				} else {
 					return nil, resp, noLineLyricsDiag(resp), false, "none"
 				}
+			} else {
+				tokenErr = perr.Error()
 			}
 		} else if err != nil {
 			tokenErr = err.Error()

@@ -66,6 +66,8 @@ func TestLyricsRetryCadenceResetsOnSongChange(t *testing.T) {
 }
 
 // 反例：没开始、已停、同一时刻重复问、时间倒退、换到有词的歌（只 stop 不 start）都不补取。
+// 变异自证：lyricsRetry.stop 不清 trackID（函数体置空）→ 本例「stop 之后不应补取」红，TestLyricsRetryLand 的
+// 五例同红（trackID 仍为 "a"，补到上限并报到顶，实测）。
 func TestLyricsRetryNotDue(t *testing.T) {
 	var zero lyricsRetry
 	if zero.due(t0.Add(time.Hour)) {

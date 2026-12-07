@@ -11,10 +11,11 @@
 //   - 收发改成「一个读 goroutine + 按 id 派发」：因为除了 RPC 回复，还要持续接
 //     Network.requestWillBeSent 事件来抓 Bearer（同步读写的那套写法收不到事件）。
 //
-// 三条取数路径（歌词，按优先级）：
-//  1. token + track id → Go 侧直接 GET color-lyrics/v2（实测：带 Bearer 时有歌词的曲目都 200，
-//     连 /image/ 段都不需要，没有歌词的曲目回 404；不带 Bearer 一律 401，与 cookie 无关）。
-//  2. 没有 token 时，走页面的**HTTP 缓存**：App 自己取过的歌词 URL 在缓存里（max-age=3600），
+// 取词路径（歌词，按优先级；调用方见 spotify.go 的 fetchLyricsWithSource）：
+//  1. 有 token 时在页面里带 Bearer 取 color-lyrics/v2（FetchLyrics），请求走 Spotify 自己的网络栈与代理设置。
+//     Go 侧直取（lyric.Fetch）原排在它前面，自 #264 起停用：Spotify 边缘按 User-Agent 拦下 Go 的请求（403），
+//     且它的代理只认环境变量。
+//  2. 没有 token 或上一条没取到时，走页面的**HTTP 缓存**：App 自己取过的歌词 URL 在缓存里（max-age=3600），
 //     用同一个 URL 在页面里 fetch 会命中缓存拿到 200 —— 见 FetchViaPageCache。
 //  3. 两条都不成 → 这一首没有歌词，轮询循环稍后重试（见 spotify.go 的补取）。
 package cdp
@@ -270,8 +271,9 @@ func (c *Client) deliver(id int, frame []byte) {
 // noteRequestHeaders 从页面自己发出的请求里抓一个可复用的 Bearer 与两个请求头。
 //
 // **这是只读的**：不注入 JS、不改请求、不改响应，只是旁观 CDP 已经在推送的事件。
-// 页面对 spclient/api 的调用都带这三个头（实测 1.3.4.258：authorization 长 515 字符、
-// app-platform=Win32_x86_64、spotify-app-version=1.3.4.258），照抄它们去取歌词即可。
+// 实测 1.3.4.258：authorization 长 515 字符、app-platform=Win32_x86_64、spotify-app-version=1.3.4.258；
+// 1.3.12.2781 的 app-platform 是 WebPlayer，且带 Bearer 的请求不一定带它（2026-12-03：4 次连接里 2 次 60 s 内
+// 没抓到），抓不到时取词用 lyric.DefaultAppPlatform 兜底。
 func (c *Client) noteRequestHeaders(frame []byte) {
 	var ev struct {
 		Params struct {
@@ -327,7 +329,7 @@ func (c *Client) Token() string {
 	return c.token
 }
 
-// AppPlatform / AppVersion 返回抓到的两个请求头（可能为空，调用方按需附带）。
+// AppPlatform / AppVersion 返回抓到的两个请求头（可能为空；app-platform 为空时取词用 lyric.DefaultAppPlatform）。
 func (c *Client) AppPlatform() string {
 	c.headersMu.Lock()
 	defer c.headersMu.Unlock()
@@ -338,6 +340,16 @@ func (c *Client) AppVersion() string {
 	c.headersMu.Lock()
 	defer c.headersMu.Unlock()
 	return c.appVer
+}
+
+// UserAgent 返回页面的 User-Agent（navigator.userAgent，形如 "…Chrome/… Spotify/1.3.12.2781"），取不到返回空串。
+// 只有 Go 侧直取（lyric.Fetch，已停用）用它：不带浏览器形态的 UA 时 Spotify 边缘回 403。页面里的 fetch 由浏览器自带 UA。
+func (c *Client) UserAgent() string {
+	ua, err := c.Evaluate("navigator.userAgent")
+	if err != nil {
+		return ""
+	}
+	return ua
 }
 
 // FirstTokenCaptureMs 返回本会话首次被动捕获到 Bearer Token 的耗时毫秒数；尚未捕获时返回 (0, false)。
@@ -485,10 +497,10 @@ func parseCachedLyricsResult(out string) (string, error) {
 
 // FetchLyrics 在**页面上下文里**发一次带 Bearer 的歌词请求，返回原始歌词 JSON（拿不到返回空串）。
 //
-// 为什么不让 Go 侧直接发这个请求（lyric.Fetch 保留着那条路，作为第一选择）：真机实测中
-// Go 侧带同一个 Bearer 直连 spclient 会稳定拿到 **HTTP 403**，而同一时刻从页面里发同样的
-// 请求是 200 —— 差别在请求来源（Origin / Referer / UA / TLS 会话都在页面那一侧，且是 App
-// 自己的会话）。这一路是「照 App 的做法再发一次」，不注入、不改页面任何状态。
+// 这是有 token 时的第一选择。Go 侧直取（lyric.Fetch）自 #264 起停用：Go 默认的 User-Agent 被 Spotify 边缘回
+// **HTTP 403**（补上页面的 UA 即 200，2026-12-03 实测），且它的代理只认环境变量，直连不通时要等满超时才落到这一路。
+// 从页面里发，请求走 Spotify 自己的网络栈与代理设置，UA 由浏览器自带。这一路是「照 App 的做法再发一次」，
+// 不注入、不改页面任何状态。
 //
 // 返回的 JSON 里 ok=false 时 err 是错误码或浏览器异常文本，经 parseLyricsFetchResult 译成带原因的错误
 // （HTTP 状态码、超出 lyricsFetchBudget 的超时这类），供上层限流打日志。
@@ -629,16 +641,16 @@ func cachedLyricsJS(trackID string, budget time.Duration) string {
 // lyricsFetchJS 构造「在页面里带 Bearer 取歌词」的表达式（见 FetchLyrics）。
 // 返回 JSON 字符串：{ok,status,body,err}。内嵌的 token 是一串 ASCII，用 strconv.Quote 转义。
 //
-// **请求头必须与 App 自己的请求同形**（真机实测：只带 authorization 时服务端回 **HTTP 400**，
-// 带上 accept / app-platform / spotify-app-version 才是 200）。platform 与 version 是从页面
-// 自己的请求里旁观到的原值，抓不到时留空（空串就不下发该头）。
+// **请求头必须与 App 自己的请求同形**（真机实测：只带 authorization 时服务端回 **HTTP 400**，缺的是 app-platform，
+// 且其取值受校验）。platform 与 version 是从页面自己的请求里旁观到的原值；platform 抓不到时用 lyric.DefaultAppPlatform
+// （不带这个头同样 400，2026-12-03 实测），version 抓不到时不下发。
 //
 // budget 到点即中止请求（读 body 阶段同样中止），返回 err=jsErrTimeout。
 func lyricsFetchJS(trackID, token, platform, version string, budget time.Duration) string {
-	headers := "{authorization:" + strconv.Quote(token) + ",accept:'application/json'"
-	if platform != "" {
-		headers += ",'app-platform':" + strconv.Quote(platform)
+	if platform == "" {
+		platform = lyric.DefaultAppPlatform
 	}
+	headers := "{authorization:" + strconv.Quote(token) + ",accept:'application/json','app-platform':" + strconv.Quote(platform)
 	if version != "" {
 		headers += ",'spotify-app-version':" + strconv.Quote(version)
 	}

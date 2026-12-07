@@ -67,6 +67,7 @@ var p4ErrMessages = map[string]string{
 	"failed to map view: %v":                                                                                        "映射视图失败: %v",
 	"failed to replace %s (rename): %v":                                                                             "替换 %s 失败 (重命名): %v",
 	"failed to replace %s: %v":                                                                                      "替换 %s 失败: %v",
+	"still in use after %d attempts: %w":                                                                            "尝试 %d 次仍被占用: %w",
 	"KSongsLyric.dll not found; ensure WeSing is displaying lyrics":                                                 "未找到 KSongsLyric.dll，请确保 WeSing 正在显示歌词",
 	"LyricHost instance not found (no match for vtable 0x%08X)":                                                     "未找到 LyricHost 实例（vtable 0x%08X 无匹配）",
 	"songname field not found":                                                                                      "未找到 songname 字段",
@@ -190,7 +191,6 @@ var p4ErrMessages = map[string]string{
 	"SodaMusic is not running":                                                                             "汽水音乐未在运行",
 	"SodaMusic is running, but the command line of its main process cannot be read":                        "汽水音乐在运行，但读不到其主进程的命令行",
 	"input is not QRC ciphertext":                                                                          "输入不是 QRC 密文",
-	"songMid unavailable (possibly playing a local file)":                                                  "songMid 不可用（可能是本地文件播放）",
 	"AppleMusic.exe is not running":                                                                        "AppleMusic.exe 未运行",
 	"no permission to read the AppleMusic.exe process":                                                     "无权读取 AppleMusic.exe 进程",
 	"frame length is shorter than the fixed header":                                                        "帧长小于定长头",
@@ -245,6 +245,10 @@ var p4ErrMessages = map[string]string{
 
 	// —— player/cover.go：封面下载拒绝内网地址（issue #143）——
 	"cover download refused to connect to a private or invalid address: %s": "封面拒绝连接内网/非法地址: %s",
+	"cover download refused to connect to a private or invalid address":     "封面拒绝连接内网/非法地址",
+	"cover proxy transport refused to dial an address other than the proxy": "封面代理传输拒绝拨代理以外的地址",
+	"proxy environment variable not understood":                             "代理环境变量无法识别",
+	"cover download has no direct transport":                                "封面下载没有直连传输",
 
 	// —— main.go：自动更新下载（issue #144）——
 	"HTTP %d": "HTTP %d",

@@ -1,7 +1,7 @@
 package main
 
-// 本文件只测一件事：自动更新时旧 exe 的备份名怎么选、留下的备份怎么清（updateBackupPath 与
-// removeUpdateBackups，issue #71）。
+// 本文件只测一件事：自动更新时旧 exe 的备份——备份名怎么选、改名遇共享冲突怎么重试、留下的备份怎么清
+// （updateBackupPath、renameExeToBackup 与 removeUpdateBackups，issue #71、#270）。
 //
 // 背景：更新后旧进程在 restartSelf 里等新进程结束，它的映像即备份文件，一直被占用。新进程若在
 // 同一次启动里又要更新，备份名不能再用被占用的那个。
@@ -15,6 +15,7 @@ package main
 // removeUpdateBackups 的调用，二者依赖下载与 os.Executable。
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -23,6 +24,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"Metabox-Nexus-PlayerCap/i18n"
+
+	"golang.org/x/sys/windows"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -184,8 +189,18 @@ func TestUpdateBackupWithRunningImages(t *testing.T) {
 	if got != leftover {
 		t.Errorf("备份名 %s，期望 %s", filepath.Base(got), filepath.Base(leftover))
 	}
-	if err := os.Rename(exe, got); err != nil {
-		t.Fatalf("把运行中的 exe 改名为 %s 失败: %v", filepath.Base(got), err)
+	// 负载高时改名偶发以共享冲突失败（#240、#262），占用者不是本测试（推断为扫描刚写出、刚启动的映像的系统
+	// 组件）。共享冲突时重试到时限；其余错误（如改名的目标是正在运行的映像）立即判红。
+	renameDeadline := time.Now().Add(5 * time.Second)
+	for {
+		err := os.Rename(exe, got)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || time.Now().After(renameDeadline) {
+			t.Fatalf("把运行中的 exe 改名为 %s 失败: %v", filepath.Base(got), err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if fi, err := os.Stat(got); err != nil || fi.Size() == int64(len("leftover")) {
 		t.Fatalf("改名后 %s 仍是残留文件（%v）", filepath.Base(got), err)
@@ -209,6 +224,156 @@ func TestUpdateBackupWithRunningImages(t *testing.T) {
 			t.Fatalf("进程结束后备份仍未清掉：.old 在 %v，带进程号的在 %v", exists(old), exists(got))
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// holdNoShareDelete 以不带 FILE_SHARE_DELETE 的句柄（os.Open）打开 path，断言其间改名以共享冲突失败，返回关闭
+// 句柄的函数；用例结束时也会关闭。
+func holdNoShareDelete(t *testing.T, path string) (release func()) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = func() { f.Close() }
+	t.Cleanup(release)
+	if err := os.Rename(path, path+".probe"); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("前提不成立：%s 保持打开时改名的错误是 %v，不是共享冲突", path, err)
+	}
+	return release
+}
+
+// makeNonEmptyDir 在 path 建一个非空目录。把文件改名到它上面以拒绝访问失败，不是共享冲突。
+func makeNonEmptyDir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(path, "inside"), "x")
+}
+
+// TestRenameExeToBackup 断言把 exe 改名为备份时的重试（#270）：只对共享冲突重试，每次等 1 s、共至多改名
+// 5 次；其余错误不重试、原样返回，共享冲突之后转为其余错误也即停；用尽时的错误写明尝试的次数、包着最后一次的
+// 共享冲突。
+//
+// 共享冲突是真的（holdNoShareDelete）。等待换成桩：记下每次等待的时长，在第 n 次等待时关闭句柄或在目标处
+// 建非空目录，用例不真的等待。
+//
+// 变异（均实测为红）：不看错误、一律重试（「目标是非空目录」「exe 不存在」「共享冲突之后转为拒绝访问」红）；
+// 一律不重试（以共享冲突开头的四条红）；上限改为 6 次（「一直共享冲突」红：等待 5 次）；上限改为 4 次
+// （「共享冲突四次、第五次成功」「一直共享冲突」红）；用尽时原样返回共享冲突、不写次数（「一直共享冲突」红）；
+// 等待改为 50 ms（有等待的四条红）；判据换成拒绝访问（除「首次即成功」「exe 不存在」外五条红）。
+// performUpdateAll 里的调用点进不了用例：改回不重试的 os.Rename，本文件仍全绿。
+func TestRenameExeToBackup(t *testing.T) {
+	const (
+		ok        = iota // 成功，exe 已改名为备份
+		exhausted        // 共享冲突用尽
+		other            // 其余错误，原样返回
+	)
+	cases := []struct {
+		name string
+		// setup 布置 exe 与备份名，返回第 n 次等待（从 1 数）时要做的事，nil 表示不做
+		setup       func(t *testing.T, exe, old string) func(n int)
+		wantRetries int
+		want        int
+	}{
+		{"首次即成功", func(*testing.T, string, string) func(int) { return nil }, 0, ok},
+		{"共享冲突一次后成功", func(t *testing.T, exe, _ string) func(int) {
+			release := holdNoShareDelete(t, exe)
+			return func(n int) {
+				if n == 1 {
+					release()
+				}
+			}
+		}, 1, ok},
+		{"共享冲突四次、第五次成功", func(t *testing.T, exe, _ string) func(int) {
+			release := holdNoShareDelete(t, exe)
+			return func(n int) {
+				if n == 4 {
+					release()
+				}
+			}
+		}, 4, ok},
+		{"一直共享冲突", func(t *testing.T, exe, _ string) func(int) {
+			holdNoShareDelete(t, exe)
+			return nil
+		}, 4, exhausted},
+		{"目标是非空目录", func(t *testing.T, _, old string) func(int) {
+			makeNonEmptyDir(t, old)
+			return nil
+		}, 0, other},
+		{"exe 不存在", func(t *testing.T, exe, _ string) func(int) {
+			if err := os.Remove(exe); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, 0, other},
+		{"共享冲突之后转为拒绝访问", func(t *testing.T, exe, old string) func(int) {
+			release := holdNoShareDelete(t, exe)
+			return func(n int) {
+				if n == 1 {
+					release()
+					makeNonEmptyDir(t, old)
+				}
+			}
+		}, 1, other},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			exe := filepath.Join(t.TempDir(), "App.exe")
+			old := exe + ".old"
+			writeFile(t, exe, "current")
+			onSleep := c.setup(t, exe, old)
+			exeBefore := exists(exe)
+
+			var sleeps []time.Duration
+			orig := backupRetrySleep
+			t.Cleanup(func() { backupRetrySleep = orig })
+			backupRetrySleep = func(d time.Duration) {
+				sleeps = append(sleeps, d)
+				if onSleep != nil {
+					onSleep(len(sleeps))
+				}
+			}
+
+			retries, err := renameExeToBackup(exe, old)
+
+			if retries != c.wantRetries {
+				t.Errorf("重试 %d 次，期望 %d", retries, c.wantRetries)
+			}
+			if len(sleeps) != c.wantRetries {
+				t.Errorf("等待 %d 次（%v），期望 %d", len(sleeps), sleeps, c.wantRetries)
+			}
+			for i, d := range sleeps {
+				if d != time.Second {
+					t.Errorf("第 %d 次等待 %v，期望 1s", i+1, d)
+				}
+			}
+			switch c.want {
+			case ok:
+				if err != nil {
+					t.Fatalf("改名失败: %v", err)
+				}
+				if b, _ := os.ReadFile(old); exists(exe) || string(b) != "current" {
+					t.Errorf("改名后 exe 仍在：%v，备份的内容 %q", exists(exe), b)
+				}
+			case exhausted:
+				if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+					t.Fatalf("错误 %v，期望包着共享冲突", err)
+				}
+				if want := i18n.Errorf("still in use after %d attempts: %w", 5, errors.Unwrap(err)).Error(); err.Error() != want {
+					t.Errorf("错误 %q，期望 %q", err, want)
+				}
+			case other:
+				var le *os.LinkError
+				if err == nil || errors.Is(err, windows.ERROR_SHARING_VIOLATION) || !errors.As(err, &le) || error(le) != err {
+					t.Errorf("错误 %v（%T），期望原样返回的非共享冲突的改名错误", err, err)
+				}
+			}
+			if c.want != ok && exists(exe) != exeBefore {
+				t.Errorf("改名失败后 exe 是否在：%v，期望 %v", exists(exe), exeBefore)
+			}
+		})
 	}
 }
 

@@ -2,8 +2,9 @@ package spotify
 
 // 本文件测异步取词（issue #107）：代次与在飞状态（lyricsJobs）、补取与在飞的先后（retryDue）、
 // 取词结果怎么落地（settleLyrics）、取词 goroutine 本身（runLyricsJob / fetchLyrics：各步之间作废即退出、
-// 送结果不挂住、CLI 失败的降级、三层取词的优先级）。CLI 与 Go 直取经包级 seam 换成桩，CDP 会话换成
-// fakeLyricsClient，不碰 Spotify、不联网。runSession 里的调用点（换歌时 start、每拍开头收结果、会话结束 stop）
+// 送结果不挂住、CLI 失败的降级、各层取词的优先级）。CLI 经包级 seam 换成桩；已停用的 Go 直取（#264）的 seam 换成
+// 只记调用的桩，用来断言流程不调它；CDP 会话换成 fakeLyricsClient，不碰 Spotify、不联网。
+// runSession 里的调用点（换歌时 start、每拍开头收结果、会话结束 stop）
 // 仍靠人守（AGENTS §4）。
 
 import (
@@ -263,19 +264,16 @@ func (f *fakeLyricsClient) FetchViaPageCache(trackID string) (string, error) {
 	return f.cacheBody, f.cacheErr
 }
 
-// lyricsStubs 替换 CLI 与 Go 直取两个 seam；测试结束还原。
+// lyricsStubs 替换 CLI 与 Go 直取两个 seam；测试结束还原。直取的桩被调用即记下，并给出一份能用的歌词：
+// 流程若调了第一层，调用记录与取词结果都会变。
 type lyricsStubs struct {
-	mu        sync.Mutex
-	cliCalls  int
-	np        watchdog.NowPlaying
-	npErr     error
-	cliEnter  chan struct{}
-	cliBlock  chan struct{}
-	direct    []string // 直取被调用时的 trackID
-	directRes *lyric.Response
-	directErr error
-	dirEnter  chan struct{}
-	dirBlock  chan struct{}
+	mu       sync.Mutex
+	cliCalls int
+	np       watchdog.NowPlaying
+	npErr    error
+	cliEnter chan struct{}
+	cliBlock chan struct{}
+	direct   []string // 直取被调用时的 trackID（第一层已停用，应恒为空）
 }
 
 func useLyricsStubs(t *testing.T, s *lyricsStubs) {
@@ -293,17 +291,11 @@ func useLyricsStubs(t *testing.T, s *lyricsStubs) {
 		}
 		return s.np, s.npErr
 	}
-	fetchLyricsDirect = func(trackID, _, _, _ string, _ time.Duration) (*lyric.Response, error) {
+	fetchLyricsDirect = func(trackID, _, _, _, _ string, _ time.Duration) (*lyric.Response, error) {
 		s.mu.Lock()
 		s.direct = append(s.direct, trackID)
 		s.mu.Unlock()
-		if s.dirEnter != nil {
-			close(s.dirEnter)
-		}
-		if s.dirBlock != nil {
-			<-s.dirBlock
-		}
-		return s.directRes, s.directErr
+		return lyric.ParseBody([]byte(syncedBody))
 	}
 	t.Cleanup(func() { readNowPlaying, fetchLyricsDirect = origCLI, origDirect })
 }
@@ -314,6 +306,14 @@ func (s *lyricsStubs) counts() (int, []string) {
 	return s.cliCalls, append([]string(nil), s.direct...)
 }
 
+// noDirect 断言取词没调第一层 Go 直取（#264 停用）。
+func (s *lyricsStubs) noDirect(t *testing.T, label string) {
+	t.Helper()
+	if _, direct := s.counts(); len(direct) != 0 {
+		t.Errorf("%s：不应调第一层 Go 直取，得到 %q", label, direct)
+	}
+}
+
 // runJob 在 goroutine 里跑一次 runLyricsJob，返回它结束时关闭的通道。
 func runJob(ctx context.Context, job lyricsJob, cliPath string, c lyricsClient, out chan lyricsResult) chan struct{} {
 	done := make(chan struct{})
@@ -322,6 +322,16 @@ func runJob(ctx context.Context, job lyricsJob, cliPath string, c lyricsClient, 
 		runLyricsJob(ctx, job, cliPath, c, out)
 	}()
 	return done
+}
+
+// waitEnter 等桩的某一步开始；2s 内没走到这一步即判失败（例如流程在更早的一层就返回了），不挂到 go test 超时。
+func waitEnter(t *testing.T, label string, entered chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s：2s 内没有走到这一步", label)
+	}
 }
 
 func waitDone(t *testing.T, label string, done chan struct{}) {
@@ -356,25 +366,24 @@ func sameStrings(t *testing.T, label string, got, want []string) {
 	}
 }
 
-// 换歌那次：CLI 取 URI → Go 直取拿到；结果带着代次、trackID、行与播放态对照。
+// 换歌那次：CLI 取 URI → 页面内取词拿到（不调第一层 Go 直取，#264）；结果带着代次、trackID、行、来源与播放态对照。
 // 变异自证：cliMismatch 不看 iconKnown → 「图标认不出」红；trackID 改用 np.URI 原样（与前一条同时注入）→ 本例「结果不对」
-// 与 TestRunLyricsJobWithoutURI 的播客单集一例红（均实测）。
+// 与 TestRunLyricsJobWithoutURI 的播客单集一例红；恢复第一层的入口 → 本例「结果不对」红（均实测）。
 func TestRunLyricsJobSongChange(t *testing.T) {
-	synced := mustParse(t, syncedBody)
-	s := &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", IsPlaying: true, HasTrack: true}, directRes: synced}
+	s := &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", IsPlaying: true, HasTrack: true}}
 	useLyricsStubs(t, s)
-	c := &fakeLyricsClient{token: "Bearer x"}
+	c := &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, cacheBody: syncedBody}
 	out := make(chan lyricsResult, 1)
 
 	waitDone(t, "换歌那次", runJob(context.Background(), lyricsJob{gen: 7, name: "歌名", singer: "歌手", pagePlaying: true, iconKnown: true}, `C:\cli.exe`, c, out))
 	r := recvResult(t, out)
-	if r.gen != 7 || r.retry || r.trackID != "abc" || len(r.lines) != 2 || r.resp != synced || r.diag != "" || r.cliMismatch {
+	if r.gen != 7 || r.retry || r.trackID != "abc" || len(r.lines) != 2 || r.resp == nil || r.diag != "" || r.cliMismatch || r.lyricSource != "spotify_l2_page" {
 		t.Fatalf("结果不对：%+v", r)
 	}
-	if cli, direct := s.counts(); cli != 1 || len(direct) != 1 || direct[0] != "abc" {
-		t.Fatalf("应读一次 CLI、直取一次 abc，得到 cli=%d direct=%q", cli, direct)
+	if cli, direct := s.counts(); cli != 1 || len(direct) != 0 {
+		t.Fatalf("应读一次 CLI、不调第一层，得到 cli=%d direct=%q", cli, direct)
 	}
-	sameStrings(t, "直取拿到就不再走页面", c.callList(), []string{"token"})
+	sameStrings(t, "页面拿到就不再走缓存", c.callList(), []string{"token", "page:abc"})
 
 	// 页面图标与 CLI 的播放态对照：只在图标认得出时判。
 	for _, tc := range []struct {
@@ -432,7 +441,7 @@ func TestRunLyricsJobWithoutURI(t *testing.T) {
 	}
 
 	// 补取那次：不读 CLI，直接用带来的 trackID。
-	s := &lyricsStubs{directErr: errors.New("HTTP 403")}
+	s := &lyricsStubs{}
 	useLyricsStubs(t, s)
 	c := &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("timeout"), cacheErr: errors.New("miss")}
 	out := make(chan lyricsResult, 1)
@@ -441,50 +450,64 @@ func TestRunLyricsJobWithoutURI(t *testing.T) {
 	if cli, _ := s.counts(); cli != 0 {
 		t.Fatalf("补取不读 CLI，得到 %d 次", cli)
 	}
+	s.noDirect(t, "补取")
+	sameStrings(t, "补取", c.callList(), []string{"token", "page:t1", "cache:t1"})
 	if !r.retry || r.trackID != "t1" || r.diag != "timeout" {
 		t.Fatalf("补取的结果不对：%+v", r)
 	}
 }
 
-// 三层取词的优先级与诊断串（fetchLyrics）：直取拿到即止；直取失败走页面；页面失败或没有 token 走缓存；
-// 都不成时诊断串取最后一次带 token 的错误，没有 token 时是「lyrics unavailable」；任一层解析成功而没有可用的行
-// （UNSYNCED、零行）当场返回响应与诊断。
-// 变异自证：直取失败后不走页面 → 「直取 403」红；诊断串改取缓存的错误 → 「全不成」与「没有 token 且缓存不中」红；
-// 缓存层解析成功而零行时改回落到末尾 → 缓存给 UNSYNCED / 零行的三例红（均实测）。
+// 取词的优先级、诊断串与来源（fetchLyricsWithSource）：不调第一层 Go 直取（#264 停用；直取的桩能给出歌词，调了就会改变
+// 调用记录与结果）；有 token 先走页面，页面拿到即止；页面失败、给空串或给解析不了的串时走缓存；没有 token 只走缓存；
+// 都不成时诊断串取最后一次带 token 的错误（页面给的串解析不了时是解析错误），没有 token 时是「lyrics unavailable」；
+// 任一层解析成功而没有可用的行（UNSYNCED、零行）当场返回响应与诊断。
+// 变异自证（均实测）：恢复第一层的入口 → 「页面拿到：不走缓存」红（调用记录多出直取；sameStrings 在第一处不符即停，下同）；
+// 页面出错后不走缓存 → 「页面失败 → 缓存拿到」红；诊断串改取缓存的错误 → 「全不成」「页面给解析不了的串、缓存不中」
+// 「页面给空串、缓存不中」「没有 token 且缓存不中」红；页面给的串解析不了时不记错误 → 「页面给解析不了的串、缓存不中」红；
+// 缓存层解析成功而零行时改回落到末尾 → 缓存给 UNSYNCED / 零行的三例红。
 func TestFetchLyricsPriority(t *testing.T) {
-	synced := mustParse(t, syncedBody)
 	unsynced := mustParse(t, unsyncedBody)
+	_, perr := lyric.ParseBody([]byte(`{"lyrics":`))
+	if perr == nil {
+		t.Fatal("前置条件：截断的 JSON 应解析失败")
+	}
+	unavailable := i18n.T("lyrics unavailable")
+	all3 := []string{"token", "page:t", "cache:t"}
 	cases := []struct {
 		name      string
-		directRes *lyric.Response
-		directErr error
 		client    *fakeLyricsClient
 		wantCalls []string
 		wantLines int
 		wantResp  bool
 		wantDiag  string
+		wantSrc   string
 	}{
-		{"直取拿到", synced, nil, &fakeLyricsClient{token: "Bearer x"}, []string{"token"}, 2, true, ""},
-		{"直取 UNSYNCED：当场返回", unsynced, nil, &fakeLyricsClient{token: "Bearer x"}, []string{"token"}, 0, true, noLineLyricsDiag(unsynced)},
-		{"直取 403 → 页面拿到", nil, errors.New("HTTP 403"), &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody}, []string{"token", "page:t"}, 2, true, ""},
-		{"直取与页面都失败 → 缓存拿到", nil, errors.New("HTTP 403"), &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page 500"), cacheBody: syncedBody}, []string{"token", "page:t", "cache:t"}, 2, true, ""},
-		{"没有 token → 只走缓存", nil, nil, &fakeLyricsClient{cacheBody: syncedBody}, []string{"token", "cache:t"}, 2, true, ""},
-		{"全不成：诊断串取最后一次带 token 的错误", nil, errors.New("HTTP 403"), &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page 500"), cacheErr: errors.New("miss")}, []string{"token", "page:t", "cache:t"}, 0, false, "page 500"},
-		{"没有 token 且缓存不中", nil, nil, &fakeLyricsClient{cacheErr: errors.New("miss")}, []string{"token", "cache:t"}, 0, false, i18n.T("lyrics unavailable")},
-		// 缓存层与前两层一致：解析成功而没有可用的行，返回响应与「没有行级歌词」的诊断，不当成取不到。
-		{"没有 token、缓存给 UNSYNCED", nil, nil, &fakeLyricsClient{cacheBody: unsyncedBody}, []string{"token", "cache:t"}, 0, true, noLineLyricsDiag(unsynced)},
-		{"没有 token、缓存给零行", nil, nil, &fakeLyricsClient{cacheBody: zeroBody}, []string{"token", "cache:t"}, 0, true, noLineLyricsDiag(mustParse(t, zeroBody))},
-		{"直取与页面都失败、缓存给 UNSYNCED：诊断是没有行级歌词，不是带 token 的错误", nil, errors.New("HTTP 403"), &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page 500"), cacheBody: unsyncedBody}, []string{"token", "page:t", "cache:t"}, 0, true, noLineLyricsDiag(unsynced)},
-		{"没有 token、缓存给解析不了的串：仍是取不到", nil, nil, &fakeLyricsClient{cacheBody: `{"lyrics":`}, []string{"token", "cache:t"}, 0, false, i18n.T("lyrics unavailable")},
+		{"页面拿到：不走缓存", &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, cacheBody: syncedBody}, []string{"token", "page:t"}, 2, true, "", "spotify_l2_page"},
+		{"页面 UNSYNCED：当场返回、不走缓存", &fakeLyricsClient{token: "Bearer x", pageBody: unsyncedBody, cacheBody: syncedBody}, []string{"token", "page:t"}, 0, true, noLineLyricsDiag(unsynced), "none"},
+		{"页面失败 → 缓存拿到", &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page 500"), cacheBody: syncedBody}, all3, 2, true, "", "spotify_l3_cache"},
+		{"页面超时 → 缓存拿到", &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("timeout"), cacheBody: syncedBody}, all3, 2, true, "", "spotify_l3_cache"},
+		{"页面给空串、没有错误 → 缓存拿到", &fakeLyricsClient{token: "Bearer x", cacheBody: syncedBody}, all3, 2, true, "", "spotify_l3_cache"},
+		{"页面给解析不了的串 → 缓存拿到", &fakeLyricsClient{token: "Bearer x", pageBody: `{"lyrics":`, cacheBody: syncedBody}, all3, 2, true, "", "spotify_l3_cache"},
+		{"没有 token → 只走缓存", &fakeLyricsClient{cacheBody: syncedBody}, []string{"token", "cache:t"}, 2, true, "", "spotify_l3_cache"},
+		{"全不成：诊断串取页面的错误", &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page 500"), cacheErr: errors.New("miss")}, all3, 0, false, "page 500", "err"},
+		{"页面给解析不了的串、缓存不中：诊断是解析错误", &fakeLyricsClient{token: "Bearer x", pageBody: `{"lyrics":`, cacheErr: errors.New("miss")}, all3, 0, false, perr.Error(), "err"},
+		{"页面给空串、缓存不中：没有带 token 的错误", &fakeLyricsClient{token: "Bearer x", cacheErr: errors.New("miss")}, all3, 0, false, unavailable, "none"},
+		{"没有 token 且缓存不中", &fakeLyricsClient{cacheErr: errors.New("miss")}, []string{"token", "cache:t"}, 0, false, unavailable, "none"},
+		// 缓存层与页面一致：解析成功而没有可用的行，返回响应与「没有行级歌词」的诊断，不当成取不到。
+		{"没有 token、缓存给 UNSYNCED", &fakeLyricsClient{cacheBody: unsyncedBody}, []string{"token", "cache:t"}, 0, true, noLineLyricsDiag(unsynced), "none"},
+		{"没有 token、缓存给零行", &fakeLyricsClient{cacheBody: zeroBody}, []string{"token", "cache:t"}, 0, true, noLineLyricsDiag(mustParse(t, zeroBody)), "none"},
+		{"页面失败、缓存给 UNSYNCED：诊断是没有行级歌词，不是带 token 的错误", &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page 500"), cacheBody: unsyncedBody}, all3, 0, true, noLineLyricsDiag(unsynced), "none"},
+		{"没有 token、缓存给解析不了的串：仍是取不到", &fakeLyricsClient{cacheBody: `{"lyrics":`}, []string{"token", "cache:t"}, 0, false, unavailable, "none"},
 	}
 	for _, tc := range cases {
-		s := &lyricsStubs{directRes: tc.directRes, directErr: tc.directErr}
+		s := &lyricsStubs{}
 		useLyricsStubs(t, s)
-		c := tc.client
-		lines, resp, diag, nf := fetchLyrics(context.Background(), c, "t")
-		sameStrings(t, tc.name, c.callList(), tc.wantCalls)
-		if len(lines) != tc.wantLines || (resp != nil) != tc.wantResp || diag != tc.wantDiag || nf {
-			t.Errorf("%s：lines=%d resp=%v diag=%q notFound=%v，期望 lines=%d resp=%v diag=%q notFound=false", tc.name, len(lines), resp != nil, diag, nf, tc.wantLines, tc.wantResp, tc.wantDiag)
+		lines, resp, diag, nf, src := fetchLyricsWithSource(context.Background(), tc.client, "t")
+		s.noDirect(t, tc.name)
+		sameStrings(t, tc.name, tc.client.callList(), tc.wantCalls)
+		if len(lines) != tc.wantLines || (resp != nil) != tc.wantResp || diag != tc.wantDiag || nf || src != tc.wantSrc {
+			t.Errorf("%s：lines=%d resp=%v diag=%q notFound=%v src=%q，期望 lines=%d resp=%v diag=%q notFound=false src=%q",
+				tc.name, len(lines), resp != nil, diag, nf, src, tc.wantLines, tc.wantResp, tc.wantDiag, tc.wantSrc)
 		}
 	}
 }
@@ -494,51 +517,49 @@ func httpErr(status int, text string) error {
 	return &lyric.StatusError{Status: status, Err: errors.New(text)}
 }
 
-// 平台答复「没有这首歌的歌词」（notFound）：只认页面内取词与页面缓存的 HTTP 404；Go 直取的状态码（真机稳定 403）不参与，
-// 401 / 403 / 400 / 5xx、超时、只在文案里写着 404 的普通错误都不是。404 之后仍走缓存，缓存取到响应以响应为准。
-// 对应 2026-10-13 真机日志：无歌词曲目换歌那次页面内取词回 404（直取照常 403）。
-// 变异自证（均实测）：直取的错误也参与判定 → 「直取 404 不算、页面给解析不了的串」红（页面出错时会覆盖掉，只有这一例拦得住）；
-// 页面的 404 不置位 → 「页面 404」三例与「包了一层」红；缓存层不参与 → 「缓存 404」两例红；IsNotFound 不看状态码 →
-// 401 / 403 / 400 / 500 与「缓存 401」各例红；IsNotFound 改成类型断言 → 「包了一层」红。
+// 平台答复「没有这首歌的歌词」（notFound）：只认页面内取词与页面缓存的 HTTP 404；401 / 403 / 400 / 5xx、超时、
+// 只在文案里写着 404 的普通错误都不是。404 之后仍走缓存，缓存取到响应以响应为准。第一层 Go 直取已停用（#264），不被调用。
+// 对应 2026-10-13 真机日志：无歌词曲目换歌那次页面内取词回 404。
+// 变异自证（均实测）：恢复第一层的入口 → 各例红（直取被调用，其歌词顶替了页面与缓存的结果）；页面的 404 不置位 →
+// 「页面 404」两例与「包了一层」红；缓存层不参与 → 「页面给解析不了的串、缓存 404」「没有 token、缓存 404」「页面 401、缓存 404」红；
+// IsNotFound 不看状态码 → 页面 401 / 403 / 400 / 500 与「没有 token、缓存 401」红；IsNotFound 改成类型断言 → 「包了一层」红；
+// 页面给的串解析不了时不记错误 → 解析不了的两例红。
 func TestFetchLyricsNotFound(t *testing.T) {
-	synced := mustParse(t, syncedBody)
 	unsynced := mustParse(t, unsyncedBody)
-	direct403 := httpErr(403, "direct 403")
+	_, perr := lyric.ParseBody([]byte(`{"lyrics":`))
 	unavailable := i18n.T("lyrics unavailable")
 	cases := []struct {
 		name      string
-		directRes *lyric.Response
-		directErr error
 		client    *fakeLyricsClient
 		wantLines int
 		wantResp  bool
 		wantDiag  string
 		wantNF    bool
 	}{
-		{"直取 403、页面 404、缓存不中", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404"), cacheErr: errors.New("miss")}, 0, false, "page 404", true},
-		{"直取 403、页面 404、缓存返回空串", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404")}, 0, false, "page 404", true},
-		{"直取网络错误、页面 404", nil, errors.New("dial tcp: timeout"), &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404")}, 0, false, "page 404", true},
-		{"页面 404 包了一层（errors.As 取得到）", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: fmt.Errorf("wrapped: %w", httpErr(404, "page 404"))}, 0, false, "wrapped: page 404", true},
-		{"直取 404 不算（直取的状态码不参与）、页面 401", nil, httpErr(404, "direct 404"), &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(401, "page 401")}, 0, false, "page 401", false},
-		{"直取 404 不算、页面超时", nil, httpErr(404, "direct 404"), &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("timeout")}, 0, false, "timeout", false},
-		{"直取 404 不算、页面给解析不了的串、缓存不中", nil, httpErr(404, "direct 404"), &fakeLyricsClient{token: "Bearer x", pageBody: `{"lyrics":`}, 0, false, "direct 404", false},
-		{"页面 401（token 过期）", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(401, "page 401")}, 0, false, "page 401", false},
-		{"页面 403", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(403, "page 403")}, 0, false, "page 403", false},
-		{"页面 400（缺 app-platform 头）", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(400, "page 400")}, 0, false, "page 400", false},
-		{"页面 500", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(500, "page 500")}, 0, false, "page 500", false},
-		{"页面普通错误、文案里写着 404：不按文案判", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page-side lyrics fetch failed: http 404")}, 0, false, "page-side lyrics fetch failed: http 404", false},
-		{"页面 200 而 UNSYNCED：原行为（有响应，不是 notFound）", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageBody: unsyncedBody}, 0, true, noLineLyricsDiag(unsynced), false},
-		{"直取 UNSYNCED：当场返回，不是 notFound", unsynced, nil, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404")}, 0, true, noLineLyricsDiag(unsynced), false},
-		{"页面 404 而缓存取到歌词：以歌词为准", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404"), cacheBody: syncedBody}, 2, true, "", false},
-		{"页面 404 而缓存给 UNSYNCED：以响应为准", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404"), cacheBody: unsyncedBody}, 0, true, noLineLyricsDiag(unsynced), false},
-		{"没有 token、缓存 404", nil, nil, &fakeLyricsClient{cacheErr: httpErr(404, "cache 404")}, 0, false, unavailable, true},
-		{"页面 401、缓存 404", nil, direct403, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(401, "page 401"), cacheErr: httpErr(404, "cache 404")}, 0, false, "page 401", true},
-		{"没有 token、缓存 401", nil, nil, &fakeLyricsClient{cacheErr: httpErr(401, "cache 401")}, 0, false, unavailable, false},
-		{"直取拿到：不是 notFound", synced, nil, &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404")}, 2, true, "", false},
+		{"页面 404、缓存不中", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404"), cacheErr: errors.New("miss")}, 0, false, "page 404", true},
+		{"页面 404、缓存返回空串", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404")}, 0, false, "page 404", true},
+		{"页面 404 包了一层（errors.As 取得到）", &fakeLyricsClient{token: "Bearer x", pageErr: fmt.Errorf("wrapped: %w", httpErr(404, "page 404"))}, 0, false, "wrapped: page 404", true},
+		{"页面 401（token 过期）", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(401, "page 401")}, 0, false, "page 401", false},
+		{"页面 403", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(403, "page 403")}, 0, false, "page 403", false},
+		{"页面 400（缺 app-platform 头）", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(400, "page 400")}, 0, false, "page 400", false},
+		{"页面 500", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(500, "page 500")}, 0, false, "page 500", false},
+		{"页面超时", &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("timeout")}, 0, false, "timeout", false},
+		{"页面普通错误、文案里写着 404：不按文案判", &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("page-side lyrics fetch failed: http 404")}, 0, false, "page-side lyrics fetch failed: http 404", false},
+		{"页面给解析不了的串、缓存不中：不是 notFound", &fakeLyricsClient{token: "Bearer x", pageBody: `{"lyrics":`, cacheErr: errors.New("miss")}, 0, false, perr.Error(), false},
+		{"页面给解析不了的串、缓存 404", &fakeLyricsClient{token: "Bearer x", pageBody: `{"lyrics":`, cacheErr: httpErr(404, "cache 404")}, 0, false, perr.Error(), true},
+		{"页面 200 而 UNSYNCED：原行为（有响应，不是 notFound）", &fakeLyricsClient{token: "Bearer x", pageBody: unsyncedBody}, 0, true, noLineLyricsDiag(unsynced), false},
+		{"页面 404 而缓存取到歌词：以歌词为准", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404"), cacheBody: syncedBody}, 2, true, "", false},
+		{"页面 404 而缓存给 UNSYNCED：以响应为准", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(404, "page 404"), cacheBody: unsyncedBody}, 0, true, noLineLyricsDiag(unsynced), false},
+		{"没有 token、缓存 404", &fakeLyricsClient{cacheErr: httpErr(404, "cache 404")}, 0, false, unavailable, true},
+		{"页面 401、缓存 404", &fakeLyricsClient{token: "Bearer x", pageErr: httpErr(401, "page 401"), cacheErr: httpErr(404, "cache 404")}, 0, false, "page 401", true},
+		{"没有 token、缓存 401", &fakeLyricsClient{cacheErr: httpErr(401, "cache 401")}, 0, false, unavailable, false},
+		{"页面拿到：不是 notFound，也不问缓存", &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, cacheErr: httpErr(404, "cache 404")}, 2, true, "", false},
 	}
 	for _, tc := range cases {
-		useLyricsStubs(t, &lyricsStubs{directRes: tc.directRes, directErr: tc.directErr})
+		s := &lyricsStubs{}
+		useLyricsStubs(t, s)
 		lines, resp, diag, nf := fetchLyrics(context.Background(), tc.client, "t")
+		s.noDirect(t, tc.name)
 		if len(lines) != tc.wantLines || (resp != nil) != tc.wantResp || diag != tc.wantDiag || nf != tc.wantNF {
 			t.Errorf("%s：lines=%d resp=%v diag=%q notFound=%v，期望 lines=%d resp=%v diag=%q notFound=%v",
 				tc.name, len(lines), resp != nil, diag, nf, tc.wantLines, tc.wantResp, tc.wantDiag, tc.wantNF)
@@ -562,7 +583,7 @@ func TestRunLyricsJobCarriesNotFound(t *testing.T) {
 		{"补取那次 401：照节奏继续", lyricsJob{gen: 1, retry: true, trackID: "abc"}, httpErr(401, "page 401"), false, false, false},
 	}
 	for _, tc := range cases {
-		useLyricsStubs(t, &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", HasTrack: true}, directErr: httpErr(403, "direct 403")})
+		useLyricsStubs(t, &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", HasTrack: true}})
 		out := make(chan lyricsResult, 1)
 		waitDone(t, tc.name, runJob(context.Background(), tc.job, `C:\cli.exe`, &fakeLyricsClient{token: "Bearer x", pageErr: tc.pageErr}, out))
 		r := recvResult(t, out)
@@ -604,10 +625,11 @@ func TestCacheNoLineLyricsSettle(t *testing.T) {
 	}
 }
 
-// 作废后在下一步边界退出：CLI、Go 直取、页面取词三步途中各作废一次，之后的步骤一步都不发，也不送结果。
-// 变异自证：runLyricsJob 里 CLI 之后不查 ctx → 「CLI 途中」红；fetchLyrics 里直取之后不查 → 「直取途中」红；
-// 页面之后不查 → 「页面途中」红；送结果前不查 ctx（直接 select，select 在两路都就绪时随机挑）→ 「直取途中」「页面途中」
-// 的「作废后不应送结果」红（跑 5 次每次至少一例红；均实测）。
+// 作废后在下一步边界退出：CLI、页面取词两步途中各作废一次，之后的步骤一步都不发，也不送结果。第一层 Go 直取自 #264 起停用，
+// 原有的「直取途中」一例随之去掉。
+// 变异自证（均实测）：页面之后不查 ctx → 「页面途中」红；送结果前不查 ctx（直接 select，select 在两路都就绪时随机挑）→
+// 「页面途中」的「作废后不应送结果」跑 20 次红 10 次；恢复第一层的入口 → 「页面途中」红（2s 内没走到页面）。
+// runLyricsJob 里 CLI 之后不查 ctx 是等价变异：fetchLyrics 开头的检查同样拦下，「CLI 途中」不红（跑 5 次均绿）。
 func TestRunLyricsJobStopsAtStepBoundary(t *testing.T) {
 	t.Run("CLI 途中", func(t *testing.T) {
 		s := &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", HasTrack: true}, cliEnter: make(chan struct{}), cliBlock: make(chan struct{})}
@@ -624,30 +646,14 @@ func TestRunLyricsJobStopsAtStepBoundary(t *testing.T) {
 			t.Fatalf("CLI 途中作废后不应再取词、不送结果：direct=%q calls=%q out=%d", direct, c.callList(), len(out))
 		}
 	})
-	t.Run("直取途中", func(t *testing.T) {
-		s := &lyricsStubs{directErr: errors.New("HTTP 403"), dirEnter: make(chan struct{}), dirBlock: make(chan struct{})}
-		useLyricsStubs(t, s)
-		c := &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, cacheBody: syncedBody}
-		out := make(chan lyricsResult, 1)
-		ctx, cancel := context.WithCancel(context.Background())
-		done := runJob(ctx, lyricsJob{gen: 1, retry: true, trackID: "t"}, "", c, out)
-		<-s.dirEnter
-		cancel()
-		close(s.dirBlock)
-		waitDone(t, "直取途中", done)
-		sameStrings(t, "直取途中作废后不走页面与缓存", c.callList(), []string{"token"})
-		if len(out) != 0 {
-			t.Fatal("作废后不应送结果")
-		}
-	})
 	t.Run("页面途中", func(t *testing.T) {
-		s := &lyricsStubs{directErr: errors.New("HTTP 403")}
+		s := &lyricsStubs{}
 		useLyricsStubs(t, s)
 		c := &fakeLyricsClient{token: "Bearer x", pageErr: errors.New("timeout"), cacheBody: syncedBody, pageEnter: make(chan struct{}), pageBlock: make(chan struct{})}
 		out := make(chan lyricsResult, 1)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := runJob(ctx, lyricsJob{gen: 1, retry: true, trackID: "t"}, "", c, out)
-		<-c.pageEnter
+		waitEnter(t, "页面途中", c.pageEnter)
 		cancel()
 		close(c.pageBlock)
 		waitDone(t, "页面途中", done)
@@ -658,9 +664,9 @@ func TestRunLyricsJobStopsAtStepBoundary(t *testing.T) {
 	})
 }
 
-// 还没被调度到就已作废（换歌、会话结束先于 goroutine 开跑）：一步都不做——不起 CLI、不直取、不碰 CDP 会话，不送结果。
+// 还没被调度到就已作废（换歌、会话结束先于 goroutine 开跑）：一步都不做——不起 CLI、不碰 CDP 会话，不送结果。
 // 变异自证：去掉 runLyricsJob 入口的 ctx 检查 → 「换歌那次」红（CLI 被调用一次）；去掉 fetchLyrics 开头的 ctx 检查 →
-// 「直接调 fetchLyrics」红（直取被调用一次）。补取那次两道检查任留一道即绿（均实测）。
+// 「直接调 fetchLyrics」红（碰了 CDP 会话）。补取那次两道检查任留一道即绿（均实测）。
 func TestLyricsJobCanceledBeforeStart(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -673,7 +679,7 @@ func TestLyricsJobCanceledBeforeStart(t *testing.T) {
 		{"补取那次（有 trackID）", lyricsJob{gen: 2, retry: true, trackID: "t"}, `C:\cli.exe`},
 	}
 	for _, tc := range cases {
-		s := &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", IsPlaying: true, HasTrack: true}, directRes: mustParse(t, syncedBody)}
+		s := &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:abc", IsPlaying: true, HasTrack: true}}
 		useLyricsStubs(t, s)
 		c := &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, cacheBody: syncedBody}
 		out := make(chan lyricsResult, 1)
@@ -689,7 +695,7 @@ func TestLyricsJobCanceledBeforeStart(t *testing.T) {
 		}
 	}
 
-	s := &lyricsStubs{directRes: mustParse(t, syncedBody)}
+	s := &lyricsStubs{}
 	useLyricsStubs(t, s)
 	c := &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, cacheBody: syncedBody}
 	if lines, resp, diag, nf := fetchLyrics(canceled, c, "t"); lines != nil || resp != nil || diag != "" || nf {
@@ -744,15 +750,15 @@ func TestRunLyricsJobSendWhenChannelFull(t *testing.T) {
 // 没人收结果也不挂住。这里照 runSession 的用法驱动 lyricsJobs + runLyricsJob。
 // 变异自证：lyricsJobs.stop 不取消 ctx → 本例红（goroutine 卡在送结果，2s 内不退出，实测）。
 func TestSessionEndReleasesJob(t *testing.T) {
-	s := &lyricsStubs{directRes: mustParse(t, syncedBody), dirEnter: make(chan struct{}), dirBlock: make(chan struct{})}
-	useLyricsStubs(t, s)
+	useLyricsStubs(t, &lyricsStubs{})
+	c := &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody, pageEnter: make(chan struct{}), pageBlock: make(chan struct{})}
 	out := make(chan lyricsResult) // 无缓冲：会话已结束，不会有人再收
 	var j lyricsJobs
 	ctx, gen := j.start()
-	done := runJob(ctx, lyricsJob{gen: gen, retry: true, trackID: "t"}, "", &fakeLyricsClient{token: "Bearer x"}, out)
-	<-s.dirEnter
+	done := runJob(ctx, lyricsJob{gen: gen, retry: true, trackID: "t"}, "", c, out)
+	waitEnter(t, "会话结束", c.pageEnter)
 	j.stop() // 会话结束
-	close(s.dirBlock)
+	close(c.pageBlock)
 	waitDone(t, "会话结束", done)
 }
 
@@ -761,8 +767,7 @@ func TestSessionEndReleasesJob(t *testing.T) {
 // 第一首的结果在换歌之前就已送进通道、循环还没收（拿到结果时歌已变），它排在最前面被收到。
 // 变异自证：accept 不比代次 → 本例红（落地的是第一首，实测）。
 func TestRapidSongChangesApplyOnlyLast(t *testing.T) {
-	synced := mustParse(t, syncedBody)
-	useLyricsStubs(t, &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:x", HasTrack: true}, directRes: synced})
+	useLyricsStubs(t, &lyricsStubs{np: watchdog.NowPlaying{URI: "spotify:track:x", HasTrack: true}})
 	out := make(chan lyricsResult, 1)
 	var j lyricsJobs
 	var dones []chan struct{}
@@ -770,7 +775,7 @@ func TestRapidSongChangesApplyOnlyLast(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		ctx, gen := j.start()
 		last = gen
-		dones = append(dones, runJob(ctx, lyricsJob{gen: gen}, `C:\cli.exe`, &fakeLyricsClient{token: "Bearer x"}, out))
+		dones = append(dones, runJob(ctx, lyricsJob{gen: gen}, `C:\cli.exe`, &fakeLyricsClient{token: "Bearer x", pageBody: syncedBody}, out))
 		if i == 0 {
 			waitDone(t, "第 1 首", dones[0]) // 它的结果已在通道里
 		}

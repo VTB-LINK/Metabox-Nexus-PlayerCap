@@ -11,8 +11,9 @@ package kugou
 //   5. 播放中本地 KindFound 仅偏移变化、已有 rawLines 收到连续 KindNone 偏移变化均重发且不发 playback_resume；
 //      大额正偏移钳零后切入同名伴唱（新偏移 0ms）复用 rawLines 时首行恢复原时间戳；
 //   6. 接入真实内存模式 *assoc.Reader 到 runSession，验证历史旧 P 过滤、同名无词本地音频不沿用及迟到清词、
-//      单曲循环重播同 hash 本地文件变为无词时经持续 1s stat 检出并恰好清词一次，以及超窗误采纳旧词后迟到
-//      MemoryNoLyric（NoLyricFound=true 与搜词中空向量）立即撤销旧词并恢复在线取词（对照组 MemoryNoLyric=false 保持原词）；
+//      单曲循环重播同 hash 本地文件变为无词时经持续 1s stat 检出并恰好清词一次，以及换歌屏障未拦住（间隙快照与上一首
+//      失配）而误采纳旧词后迟到 MemoryNoLyric（NoLyricFound=true 与搜词中空向量）立即撤销旧词并恢复在线取词（对照组
+//      MemoryNoLyric=false 保持原词）；
 //   7. 换歌拍命中本地歌词后慢重读阻塞 1s 期间：在 localFoundRereadBudget（50ms）窗口内可被取消关联/内存空词抢占，
 //      超时即跳出重读按现有锚点在 <=300ms 内发布首份本地歌词；在飞 probe.inFlight 期间跳过与 GetPlayInfo 共用 c.mu 的
 //      client.IsClosed()，避免锁阻塞拖延同阻塞期内的连续本地歌词操作，且全会话零并发 GetPlayInfo。
@@ -25,6 +26,7 @@ package kugou
 //   - 去掉 assoc/reader.go 的 p.played >= fileTime(w.songStart.Add(-playGrace)) → assoc.TestMemPlayedAtRejectsStaleHistoryAndTracksSameHashLoopReplay 红；
 //   - 去掉 locallyrics.go 的 res.MemoryNoLyric && s.cur != 0 撤销分支 → TestSessionRevokesStaleMemFoundAndRecoversOnline 前两个子用例均红（停留在误采纳旧词歌A缓存一，未发 count:0/index:-1 与歌B在线恢复）；
 //   - 将 locallyrics.go 撤销条件去掉 res.MemoryNoLyric（误对 MemoryNoLyric == false 清词）→ TestSessionRevokesStaleMemFoundAndRecoversOnline/对照组_外部文件暂缺MemoryNoLyric=false保持本地关联歌词不清词 红（误清词并触发 1 次在线取词）；
+//   - assoc/memtestseam.go 的 ReadSnapshot 不转接 VecBegin、VecEnd → TestSessionRevokesStaleMemFoundAndRecoversOnline 前两个子用例与 TestSessionRevokePreservedWhenOverwrittenByMemoryLyric 红（间隙快照与换歌屏障相同而被拦住，未误采纳旧词，#260）；
 //   - 撤回 kugou.go 主循环 !probe.inFlight 守卫（仅留 R2）→ TestSessionInFlightProbeDoesNotBlockOnIsClosedLock 红（第二次重新关联延迟 820ms > 300ms）；
 //   - 撤回 kugou.go rereadLoop 的 aw.found 预算计时器（仅留 R1）→ TestSessionLocalFoundSlowRereadPublishesWithinBudget 红（首份本地歌词发布延迟 1s > 300ms）。
 
@@ -1842,7 +1844,8 @@ func TestSessionRevokesStaleMemFoundAndRecoversOnline(t *testing.T) {
 				case call == 3:
 					return atFile(hashA, fileA, 3.0), nil
 				case call == 4:
-					// 切到不同名在线歌 B：Overlay 已变为 B，而 CLyric 保持 A 逾 25ms，令 A 的缓存歌词被超窗暂时采纳。
+					// 切到不同名在线歌 B：Overlay 已变为 B，而歌词管理器停在 A 且与换歌屏障失配（A 的行向量在最后一次采样之后
+					// 重载，VecBegin、VecEnd 改变，设计 §8 第 2 条第 2 种），逾 25ms 后 A 的缓存歌词被暂时采纳。
 					mu.Lock()
 					curSnap = assoc.MemTestSnapshot{
 						SongID:          2,
@@ -1852,6 +1855,8 @@ func TestSessionRevokesStaleMemFoundAndRecoversOnline(t *testing.T) {
 						CLyricPtr:       0x20000,
 						TaskID:          1,
 						KrcID:           100001,
+						VecBegin:        0x60000,
+						VecEnd:          0x60100,
 						LyricFilePath:   cachePathA,
 					}
 					mu.Unlock()
@@ -2109,7 +2114,7 @@ func TestSessionRevokePreservedWhenOverwrittenByMemoryLyric(t *testing.T) {
 			case 3:
 				return atFile(hashA, fileA, 3.0), nil
 			case 4:
-				// 切到 B：CLyric 保持 A 逾 25ms，令 B 误采纳 A 的缓存歌词。
+				// 切到 B：歌词管理器停在 A 且与换歌屏障失配（A 的行向量在最后一次采样之后重载），逾 25ms 后 B 误采纳 A 的缓存歌词。
 				mu.Lock()
 				curSnap = assoc.MemTestSnapshot{
 					SongID:          2,
@@ -2119,6 +2124,8 @@ func TestSessionRevokePreservedWhenOverwrittenByMemoryLyric(t *testing.T) {
 					CLyricPtr:       0x20000,
 					TaskID:          1,
 					KrcID:           200001,
+					VecBegin:        0x60000,
+					VecEnd:          0x60100,
 					LyricFilePath:   cachePathA,
 				}
 				mu.Unlock()

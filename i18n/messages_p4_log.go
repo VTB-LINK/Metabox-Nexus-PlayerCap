@@ -248,6 +248,7 @@ var p4LogMessages = map[string]string{
 	"Locating play time via signature scan...":                                                        "通过特征搜索定位播放时间...",
 	"Telemetry initialization failed: %v; the program continues running":                              "遥测初始化失败: %v，程序继续运行",
 	"Telemetry enabled (environment=%s release=%s)":                                                   "遥测已启用（environment=%s release=%s）",
+	"Failed to report the recovered panic (%s): %v":                                                   "已本地恢复的 panic 上报失败（%s）: %v",
 	"Config: %d item(s) changed %v (source %v)":                                                       "配置: 已改动 %d 项 %v（来源 %v）",
 	"KuGou install directory: %s":                                                                     "酷狗安装目录: %s",
 	"KuGou started; waiting for initialization...":                                                    "酷狗已启动，等待初始化...",
@@ -332,6 +333,23 @@ var p4LogMessages = map[string]string{
 	"%d play-time candidates; using 0x%08X [%s]":                                          "播放时间候选 %d 处，选用 0x%08X [%s]",
 	"Play-time address 0x%08X is stalled while another one advances; switching to 0x%08X": "播放时间地址 0x%08X 停着而另一处在走，改用 0x%08X",
 	"Romanization attached: %d/%d lines":                                                  "音译已配上: %d/%d 行",
+	// 封面代理的来源词（player/coverproxy.go，#130），注入日志的 %s
+	"system settings":       "system settings",
+	"environment variables": "environment variables",
+	// 封面经代理下载的路线行、失败行与读设置的两行（player/cover.go，#130）
+	"[%s] cover downloaded via proxy %s (%s)":                                    "[%s] cover downloaded via proxy %s (%s)",
+	"[%s] cover download via proxy %s (%s) failed: %v: %s":                       "[%s] cover download via proxy %s (%s) failed: %v: %s",
+	"[%s] cover download via proxy %s (%s) failed: %v; retrying direct: %s":      "[%s] cover download via proxy %s (%s) failed: %v; retrying direct: %s",
+	"[%s] proxy setting in %s not understood; downloading cover direct":          "[%s] proxy setting in %s not understood; downloading cover direct",
+	"[%s] failed to read the system proxy setting; downloading cover direct: %v": "[%s] failed to read the system proxy setting; downloading cover direct: %v",
+	// 经代理那一跳的失败分类（player/cover.go 的 classifyCoverProxyFailure，#130），注入失败行的 %v
+	"timed out": "timed out",
+	"refused to connect to a private or invalid address": "refused to connect to a private or invalid address",
+	"failed while reading the response":                  "failed while reading the response",
+	"got HTTP %d through the proxy":                      "got HTTP %d through the proxy",
+	"proxy unreachable":                                  "proxy unreachable",
+	"proxy refused the tunnel (HTTP %d)":                 "proxy refused the tunnel (HTTP %d)",
+	"no response through the proxy":                      "no response through the proxy",
 
 	// wesing：CKSongsGraph 总时长（player/wesing/lyric/songsgraph.go、wesing.go，#139）
 	"CKSongsGraph vtable: 0x%08X":                                                             "CKSongsGraph 虚表: 0x%08X",
@@ -537,25 +555,33 @@ var p4LogMessages = map[string]string{
 	// —— player/qqmusic：会话一侧的封面响应编号核验不过（issue #218）——
 	"QQ Music song detail did not confirm the queried ID %s (response: %s)": "QQ 音乐的歌曲详情未核实所查编号 %s（响应：%s）",
 
-	// —— player/qqmusic：读 QQ 内存里的当前歌曲记录认键（issue #218）——
-	"QQ Music %s: the current song record format is not verified; lyric associations of online songs are not followed this session": "QQ 音乐 %s 未核实当前歌曲记录的格式，本会话不跟随在线歌曲的歌词关联",
-	"Cannot duplicate a read-only handle to QQ Music; lyric associations of online songs are not followed this session: %v":         "无法复制 QQ 音乐的只读句柄，本会话不跟随在线歌曲的歌词关联：%v",
-	"Cannot read the album, singer and title of the current song from QQ Music memory":                                              "读不出 QQ 音乐内存里当前歌曲的专辑、歌手与歌名",
-	"The scan for the current QQ Music song record was incomplete (%s, %d failed chunks); read %.1f MiB in %v":                      "QQ 音乐当前歌曲记录的扫描不完整（%s，%d 块读取失败）；读取 %.1f MiB，用时 %v",
-	"Identified the current QQ Music song record: %s (%d qualified, %d voided, %d malformed hits); read %.1f MiB in %v":             "认出 QQ 音乐当前歌曲的记录：%s（合格 %d 处、作废 %d 处、截取不合 %d 处）；读取 %.1f MiB，用时 %v",
-	"Cannot identify the current QQ Music song record: %s (%d qualified, %d voided, %d malformed hits)":                             "认不出 QQ 音乐当前歌曲的记录：%s（合格 %d 处、作废 %d 处、截取不合 %d 处）",
-	"A rescan changed the current QQ Music song record from %s to %s":                                                               "复扫使 QQ 音乐当前歌曲的记录由 %s 改为 %s",
-	"Completing the other ID of the current QQ Music song failed; will retry: %v":                                                   "补全 QQ 音乐当前歌曲的另一个编号失败，稍后重试：%v",
+	// —— player/qqmusic：读 QQ 内存里的当前歌曲记录认键（issue #218、#238）——
+	"QQ Music %s: the current song record format is not verified; lyric associations of online songs are not followed this session":            "QQ 音乐 %s 未核实当前歌曲记录的格式，本会话不跟随在线歌曲的歌词关联",
+	"QQ Music %s: following lyric associations of online songs via the song URL pointer chain only (memory scan not enabled for this version)": "QQ 音乐 %s 仅经当前歌曲网址指针链跟随在线歌曲的歌词关联，本会话不扫描内存",
+	"Cannot duplicate a read-only handle to QQ Music; lyric associations of online songs are not followed this session: %v":                    "无法复制 QQ 音乐的只读句柄，本会话不跟随在线歌曲的歌词关联：%v",
+	"Cannot read the album, singer and title of the current song from QQ Music memory":                                                         "读不出 QQ 音乐内存里当前歌曲的专辑、歌手与歌名",
+	"The scan for the current QQ Music song record was incomplete (%s, %d failed chunks); read %.1f MiB in %v":                                 "QQ 音乐当前歌曲记录的扫描不完整（%s，%d 块读取失败）；读取 %.1f MiB，用时 %v",
+	"Identified the current QQ Music song record: %s (%d qualified, %d voided, %d malformed hits); read %.1f MiB in %v":                        "认出 QQ 音乐当前歌曲的记录：%s（合格 %d 处、作废 %d 处、截取不合 %d 处）；读取 %.1f MiB，用时 %v",
+	"Cannot identify the current QQ Music song record: %s (%d qualified, %d voided, %d malformed hits)":                                        "认不出 QQ 音乐当前歌曲的记录：%s（合格 %d 处、作废 %d 处、截取不合 %d 处）",
+	"Identified the current QQ Music song record via pointer chain: %s":                                                                        "经指针链认出 QQ 音乐当前歌曲的记录：%s",
+	"Cannot identify the current QQ Music song record via pointer chain: %s":                                                                   "未能经指针链认出 QQ 音乐当前歌曲的记录：%s",
+	"A rescan changed the current QQ Music song record from %s to %s":                                                                          "复扫使 QQ 音乐当前歌曲的记录由 %s 改为 %s",
+	"Completing the other ID of the current QQ Music song failed; will retry: %v":                                                              "补全 QQ 音乐当前歌曲的另一个编号失败，稍后重试：%v",
 
 	// 认出时按 id 键优先放下了合格的 mid 键网址，另记放下的种数（issue #218 第 5 版）
 	"Identified the current QQ Music song record: %s (%d qualified, %d voided, %d malformed hits; %d mid-key URLs set aside for the id key); read %.1f MiB in %v": "认出 QQ 音乐当前歌曲的记录：%s（合格 %d 处、作废 %d 处、截取不合 %d 处；按 id 键优先放下 mid 键网址 %d 种）；读取 %.1f MiB，用时 %v",
-	// 由调用方 i18n.T 后注入上面几条日志：当前歌曲记录的结论名（assoc.RecordVerdict.String）与扫描不完整的原因
+	// 由调用方 i18n.T 后注入上面几条日志：当前歌曲记录的结论名（assoc.RecordVerdict.String）、读链未通过原因（chainStatus.reason）与扫描不完整的原因
 	"not read":                   "未读出",
 	"found":                      "认出",
 	"not found":                  "找不到",
 	"ambiguous":                  "不唯一",
 	"pending song ID completion": "待补全编号",
 	"incomplete scan":            "扫描不完整",
+	"pointer read failed":        "读取指针失败",
+	"null pointer":               "指针为空",
+	"URL string read failed":     "读取网址失败",
+	"malformed song URL":         "网址格式不合",
+	"song ID mismatch":           "与当前歌曲编号不符",
 	"read limit reached":         "到了读取上限",
 	"chunk reads failed":         "有块读取失败",
 	"memory region query failed or did not advance": "内存区域查询失败或不前进",
@@ -584,6 +610,9 @@ var p4LogMessages = map[string]string{
 	"Failed to open KuGou process memory; using database mode: %v":                                            "打开酷狗进程内存失败，本次退回数据库读取模式：%v",
 	"KuGou memory lyric reader vtable check failed %d times in a row; falling back to database mode":          "酷狗内存歌词读取虚表校验连续失败 %d 次，已自动降级为数据库读取模式",
 
+	// —— player/kugou/assoc：换歌屏障（issue #260）——
+	"KuGou lyric manager still matches the previous song %dms after the song change; proceeding with its current state": "酷狗歌词管理器在换歌 %dms 后仍与上一首相同，按当前状态继续",
+
 	// —— player/kugou：会话取消关联、快慢偏移与重选恢复（issue #250、#251）——
 	"KuGou lyrics unassociated by user; lyrics cleared":             "酷狗已取消当前歌曲歌词关联，已清空歌词",
 	"KuGou lyric offset changed: %+dms":                             "酷狗歌词偏移已变更: %+dms",
@@ -600,4 +629,27 @@ var p4LogMessages = map[string]string{
 
 	// —— player/kugou：会话中途酷狗清空（issue #258）——
 	"KuGou has no current song; cleared the previous song": "酷狗音乐当前没有歌曲，已清空上一首",
+
+	// —— player/applemusic/mem：精确模式静态布局解析与只读采样器（issue #272、#235、#186、#231）——
+	"invalid %s PE image: %v":                                   "无效的 %s PE 映像: %v",
+	"%s is not a 64-bit PE image":                               "%s 不是 64 位 PE 映像",
+	"%s is missing required sections (.text/.rdata)":            "%s 缺少必需节区（.text/.rdata）",
+	"%s has invalid section %s bounds":                          "%s 的节区 %s 边界无效",
+	"invalid AMP.Services.winmd metadata: %v":                   "无效的 AMP.Services.winmd 元数据: %v",
+	"RTTI vtable for %s is missing or ambiguous (matches=%d)":   "%s 的 RTTI 虚表缺失或不唯一（匹配=%d）",
+	"required interface method %s.%s not found in winmd":        "在 winmd 中未找到必需接口方法 %s.%s",
+	"failed to decode field offset for %s.%s (slot %d)":         "解析 %s.%s（槽位 %d）的字段偏移失败",
+	"required export %s not found in %s":                        "未在 %[2]s 中找到必需导出函数 %[1]s",
+	"CMTimebase layout verification failed in CoreMedia.dll":    "CoreMedia.dll 中的 CMTimebase 布局校验失败",
+	"failed to resolve CMTimebase typeID slot in CoreMedia.dll": "无法在 CoreMedia.dll 中解析 CMTimebase typeID 槽位",
+	"failed to resolve CoreFoundation class table":              "无法解析 CoreFoundation 类表",
+	"AppleMusic.exe reader is not attached":                     "AppleMusic.exe 读取器未附加",
+	"failed to query AppleMusic.exe image path: %v":             "查询 AppleMusic.exe 映像路径失败: %v",
+	"process %s is not running":                                 "进程 %s 未运行",
+	"module %s not found in process (pid=%d)":                   "进程中未找到模块 %s（pid=%d）",
+
+	// —— player/applemusic：精确模式会话与降级接线（issue #272、#235、#186、#231）——
+	"Precise layout unavailable (%v), falling back to legacy memory scan":     "精确内存布局不可用（%v），已回退到旧版内存扫描模式",
+	"Precise UI snapshot indeterminate for %v; clearing the overlay for now":  "精确模式 UI 状态持续不可判定达 %v，先清屏",
+	"Precise placeholder item persisted for %v; clearing the overlay for now": "精确模式加载占位持续达 %v，先清屏",
 }

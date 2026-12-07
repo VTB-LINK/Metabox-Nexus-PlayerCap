@@ -1,12 +1,16 @@
 package qqmusic
 
 // 本文件测 nextLine（歌词行匹配：行号只往前走，lastLineIdx 为 -1 时不限），并经 sessionreplay_test.go
-// 的复述回放 issue #96 的暂停序列与它的反例。
+// 的会话夹具（真 runSession）回放 issue #96 的暂停序列与它的反例。
 //
 // qqmusic 判暂停要等计时器停滞 pauseTimeout（没有播放状态字段时，#172），其间插值照走、可能推过下一行的开头；判出暂停时位置
 // 退回锚点。旧写法（行号与上一次不同即发）按退回的位置补发上一行，恢复后再推回来。
 //
-// 变异均在本 worktree 里用编辑注入、跑完即还原，结果记在各用例的注释里（均实测）。
+// 变异均在隔离副本里注入、跑完即删，结果记在各用例的注释里（均实测）。「qqmusic.go 里」的各条改的是 runSession 本身：
+// #220 起回放跑在真会话上，原先「注入在回放里」的各条在 runSession 里复测。
+//
+// #220（取词改为异步）之后各例的序列开头多一条 all：认领拍只发空的 all_lyrics，歌词与当时所在的行在下一拍（取词桩耗时为 0）
+// 落地（doc/design/qqmusic-async-fetch-220-design.md §6.8），其余不变。
 
 import (
 	"math"
@@ -55,12 +59,12 @@ func TestNextLine(t *testing.T) {
 // 恢复 → index 9」。playback_pause 与 playback_resume 的位置照旧是计时器读数。本例的进度每拍前进 30ms，
 // 恢复首步不足 resumeStepMs，按 resumeGate 在第二步（43.946s）判恢复（#171）。
 //
-// 变异自证：nextLine 的判据改回旧写法，本例红，得到 `all lu7 lu8 pause lu7 resume lu8 lu9`，即录音里的
+// 变异自证：nextLine 的判据改回旧写法，本例红，得到 `all lu7 lu8 pause lu7 resume lu8 lu9`（#220 之前），即录音里的
 // 序列；改成 `idx >= last`，本例红。
 func TestReplayIssue96Pause(t *testing.T) {
 	songs := map[string]replaySong{"枝江": {durMs: 195000, lyrics: linesAt(
 		0, 16.552, 20.534, 24.462, 27.614, 30.742, 35.209, 38.326, 44.949, 48.366, 52, 56)}}
-	r := newReplay(-0.4, songs)
+	r := newReplay(t, -0.4, songs)
 	r.run(0, 9300, 30, func(ms int) (string, uint32) {
 		switch {
 		case ms < 900:
@@ -71,7 +75,7 @@ func TestReplayIssue96Pause(t *testing.T) {
 			return "枝江", 43886 + uint32(ms-4950)
 		}
 	})
-	r.expectShape(t, "all lu7 lu8 pause resume lu9")
+	r.expectShape(t, "all all lu7 lu8 pause resume lu9")
 	if e := r.find(t, "lyric_update", 1); !approx(e.pos, 44.576) {
 		t.Errorf("第 8 行的位置 %.3f，期望 44.576（插值推过行首的那一拍）", e.pos)
 	}
@@ -104,7 +108,7 @@ func TestReplayPausePositionVsLine(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newReplay(0, syntheticSongs)
+			r := newReplay(t, 0, syntheticSongs)
 			freezeAt := int(c.freezeMs - 19000)
 			r.run(0, c.resumeAt+11000, 50, func(ms int) (string, uint32) {
 				switch {
@@ -116,7 +120,7 @@ func TestReplayPausePositionVsLine(t *testing.T) {
 					return "S", c.freezeMs + uint32(ms-c.resumeAt)
 				}
 			})
-			r.expectShape(t, "all lu1 lu2 pause resume lu3")
+			r.expectShape(t, "all all lu1 lu2 pause resume lu3")
 			if e := r.find(t, "playback_pause", 0); !approx(e.pos, float32(c.freezeMs)/1000) {
 				t.Errorf("playback_pause 的位置 %.3f，期望 %.3f", e.pos, float32(c.freezeMs)/1000)
 			}
@@ -127,10 +131,9 @@ func TestReplayPausePositionVsLine(t *testing.T) {
 // TestReplaySeekBackWhilePaused 暂停中回跳超过 2s：判为 seek，行号跟着位置回到第 0 行。行号只往前走
 // 不得挡住跳转。
 //
-// 变异自证：注入在回放里——seek 分支不把 lastLineIdx 置 -1，本例与 TestReplaySeekOnPauseTick 红（回跳后
-// 不再发任何行）；nextLine 的判据改回旧写法，本例红（判出暂停时先补发第 1 行）。
+// 变异自证：qqmusic.go 里 seek 分支不把 lastLineIdx 置 -1，本例与 TestReplaySeekOnPauseTick 红；nextLine 的判据改回旧写法，本例红（判出暂停时先补发第 1 行）。
 func TestReplaySeekBackWhilePaused(t *testing.T) {
-	r := newReplay(0, syntheticSongs)
+	r := newReplay(t, 0, syntheticSongs)
 	r.run(0, 8000, 50, func(ms int) (string, uint32) {
 		switch {
 		case ms < 600:
@@ -141,7 +144,7 @@ func TestReplaySeekBackWhilePaused(t *testing.T) {
 			return "S", 5000 + uint32(ms-2500)
 		}
 	})
-	r.expectShape(t, "all lu1 lu2 pause resume lu0 lu1")
+	r.expectShape(t, "all all lu1 lu2 pause resume lu0 lu1")
 	if e := r.find(t, "playback_resume", 0); !approx(e.pos, 5) {
 		t.Errorf("playback_resume 的位置 %.3f，期望回跳的目标 5.000", e.pos)
 	}
@@ -150,10 +153,10 @@ func TestReplaySeekBackWhilePaused(t *testing.T) {
 // TestReplaySeekOnPauseTick 本该判出暂停的那一拍读到回跳：进度变了即重锚，这一拍不判暂停；回跳经
 // seek 检测把行号退回第 1 行。只发一条 playback_resume，没有 playback_pause。
 //
-// 变异自证：注入在回放里——seek 分支不把 lastLineIdx 置 -1，本例红；nextLine 的判据改回旧写法本例仍绿
+// 变异自证：qqmusic.go 里 seek 分支不把 lastLineIdx 置 -1，本例红；nextLine 的判据改回旧写法本例仍绿
 // （这一拍没有退回锚点），是反例。
 func TestReplaySeekOnPauseTick(t *testing.T) {
-	r := newReplay(0, syntheticSongs)
+	r := newReplay(t, 0, syntheticSongs)
 	r.run(0, 10000, 50, func(ms int) (string, uint32) {
 		switch {
 		case ms < 600:
@@ -164,7 +167,7 @@ func TestReplaySeekOnPauseTick(t *testing.T) {
 			return "S", 12000 + uint32(ms-1650)
 		}
 	})
-	r.expectShape(t, "all lu1 lu2 resume lu1 lu2")
+	r.expectShape(t, "all all lu1 lu2 resume lu1 lu2")
 }
 
 // TestReplaySmallDragBackWhilePaused 暂停中往回拖不足 2s：按 seek 检测的门槛不算跳转，只重锚、发
@@ -172,7 +175,7 @@ func TestReplaySeekOnPauseTick(t *testing.T) {
 //
 // 变异自证：nextLine 的判据改回旧写法，本例红（恢复后补发第 1 行、再重发第 2 行）。
 func TestReplaySmallDragBackWhilePaused(t *testing.T) {
-	r := newReplay(0, syntheticSongs)
+	r := newReplay(t, 0, syntheticSongs)
 	r.run(0, 14600, 50, func(ms int) (string, uint32) {
 		switch {
 		case ms < 2000:
@@ -183,29 +186,29 @@ func TestReplaySmallDragBackWhilePaused(t *testing.T) {
 			return "S", 19500 + uint32(ms-4000)
 		}
 	})
-	r.expectShape(t, "all lu1 lu2 pause resume lu3")
+	r.expectShape(t, "all all lu1 lu2 pause resume lu3")
 }
 
 // TestReplayReanchorBehindLineStart 播放中计时器落后于插值、重锚把位置拉回到当前行的行首之前（不足
 // 2s，不判 seek）：与暂停同一个机制，行号同样不回退。计时器在 0～500ms 停在 19.5s，550ms 读到 19.95s。
 //
-// 变异自证：nextLine 的判据改回旧写法，本例红（`all lu1 lu2 lu1 lu2 lu3`）。
+// 变异自证：nextLine 的判据改回旧写法，本例红（#220 之前得到 `all lu1 lu2 lu1 lu2 lu3`）。
 func TestReplayReanchorBehindLineStart(t *testing.T) {
-	r := newReplay(0, syntheticSongs)
+	r := newReplay(t, 0, syntheticSongs)
 	r.run(0, 10700, 50, func(ms int) (string, uint32) {
 		if ms < 550 {
 			return "S", 19500
 		}
 		return "S", 19950 + uint32(ms-550)
 	})
-	r.expectShape(t, "all lu1 lu2 lu3")
+	r.expectShape(t, "all all lu1 lu2 lu3")
 }
 
 // TestReplayForwardPlayback 正常播放：每行恰发一次，依次向前。
 //
 // 变异自证：nextLine 改成 `idx >= last`，本例红（每拍重发当前行）。
 func TestReplayForwardPlayback(t *testing.T) {
-	r := newReplay(0, syntheticSongs)
+	r := newReplay(t, 0, syntheticSongs)
 	r.run(0, 45000, 50, func(ms int) (string, uint32) { return "S", uint32(ms) })
-	r.expectShape(t, "all lu0 lu1 lu2 lu3 lu4")
+	r.expectShape(t, "all all lu0 lu1 lu2 lu3 lu4")
 }

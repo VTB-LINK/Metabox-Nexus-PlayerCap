@@ -149,10 +149,14 @@ type dllOffsets struct {
 	PlayState playStateSpec
 
 	// SongRecord：本版本核实过 QQ 内存里当前歌曲记录的格式（#218，设计 §2.2、§6.4 第 4 步）：专辑、歌手、歌名、网址、参数直接
-	// 相接的 UTF-8 记录，以 Struct1 的专辑、歌手、歌名拼出的前缀找得到。读取者据此认出 QQ 查关联所用的条目；为假时有候选的
-	// 在线歌曲一律按无条目。只在版本号精确匹配时读（songRecordEnabled）。打开的依据是真值补测（QQ 显示所用的键与记录网址的
-	// 键一致），见设计 §6.4 第 4 步「版本」。
+	// 相接的 UTF-8 记录，以 Struct1 的专辑、歌手、歌名拼出的前缀找得到。控制是否启用前缀扫描（#238 起作为 SongURLChain 读链
+	// 未通过或未收录时的退路）；为假时本会话不扫描内存（与 SongURLChain 均不可用时，有候选的在线歌曲一律按无条目）。只在版本号
+	// 精确匹配时启用（songRecordEnabled）。打开的依据是真值补测（QQ 显示所用的键与记录网址的键一致），见设计 §6.4 第 4 步「版本」。
 	SongRecord bool
+
+	// SongURLChain：QQMusic.dll 内一跳指针链根偏移（#238，设计 §4.1），该处存一个 32 位指针，指向 QQ 当前所用记录的 UTF-16
+	// 网址（NUL 结尾）；0 即未收录。只在版本号精确匹配时读（songURLChainAddr）。
+	SongURLChain uintptr
 }
 
 // playStateSpec 描述一个版本的播放状态字段（#172）。零值即本版本未收录、不读。
@@ -219,6 +223,7 @@ var knownVersions = map[string]dllOffsets{
 		// MinPause 取 300 ms（盖住一拍取样下看到的长度，300～400 ms 的闪烁盖不住，设计 §6.1）；第 6 项（重启 QQ 后
 		// 同一 RVA）未做。在播值是 0，偏移失效时最常读到的就是它，读失败必须报告（readPlayState）。
 		PlayState: playStateSpec{Off: 0xAF35B0, Paused: []uint32{1}, Playing: []uint32{0}, MinPause: 300 * time.Millisecond},
+		// 当前歌曲网址指针链（#238）：#276 run2 判定不了，保持 0（设计 §4.1）。
 	},
 	"21.81": {
 		// CE Lua 逆向 v21.81（32-bit x86）
@@ -235,6 +240,8 @@ var knownVersions = map[string]dllOffsets{
 		SongIDOff:    0x60,
 		DurationOff:  0x68,
 		ProgressOff:  0x6C,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xB74870,
 	},
 	"22.16": {
 		Struct1:      0xC87C80,
@@ -265,6 +272,8 @@ var knownVersions = map[string]dllOffsets{
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1 处，.wma 之后为 0=。Struct1 为窄字符串，前缀按 readSongPrefix
 		// 的窄字符一支读；专辑、歌手的偏移未逐段核对，待真机（设计 §10 第 12 项）。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xC86B70,
 	},
 	"22.22": {
 		Struct1:      0xC95EA0,
@@ -293,6 +302,8 @@ var knownVersions = map[string]dllOffsets{
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1 处，.wma 之后为 0=。Struct1 为窄字符串，前缀按 readSongPrefix
 		// 的窄字符一支读；专辑、歌手的偏移未逐段核对，待真机（设计 §10 第 12 项）。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xC94E08,
 	},
 	"22.26": {
 		// qqprobe 实测（32-bit x86，2026-11-23，构建目录 TOOLS\QQMusic-v22.26-Modified\QQMusic：QQMusic.exe 签名有效，
@@ -324,6 +335,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测，专辑页（id 键，QQ 显示 id 键条目）、最近播放两次与搜索结果（mid 键，QQ
 		// 显示 mid 键条目）四个入口下记录网址的键与 QQ 所用的键 4/4 一致，前缀各命中 1 处，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）；修改版构建，同上 #232 说明。
+		SongURLChain: 0xC98E18,
 	},
 	"22.31": {
 		// CE 实测（32-bit x86，2026-07-18）：与 22.41 同一套宽字符模型（UTF-16 WCHAR* 指针，
@@ -358,6 +371,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测（设计 §6.4 第 4 步「版本」），专辑页、最近播放、搜索结果、最近播放四个入口下
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1～2 处、同一网址，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xCA3F60,
 	},
 	"22.41": {
 		// CE 实测（32-bit x86）：结构体由窄 SSO 改为 UTF-16 WCHAR* 指针。
@@ -391,6 +406,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测（设计 §6.4 第 4 步「版本」），专辑页、最近播放、搜索结果、最近播放四个入口下
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1～2 处、同一网址，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xCB14D8,
 	},
 	"22.52": {
 		// CE 实测（32-bit x86，2026-08-13）：字段布局与 22.41 一致，仅静态地址迁移。
@@ -412,6 +429,8 @@ var knownVersions = map[string]dllOffsets{
 		// 全程只取 2、3、4。换歌不闪暂停值，MinPause 为 0。第 6 项（重启 QQ 后同一 RVA）未做。2 同 22.82 归载入（设计
 		// §6.1）：同语义的枚举，QQ 启动后未开播时的取值未测，推断同为 2。
 		PlayState: playStateSpec{Off: 0xCC91C0, Paused: []uint32{4}, Playing: []uint32{3}, Loading: []uint32{2}},
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xCC9F40,
 	},
 	"22.60": {
 		// qqprobe 实测（32-bit x86，2026-09-01，构建 22.60.02.13.33）：字段布局与 22.41/22.52
@@ -441,6 +460,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测（设计 §6.4 第 4 步「版本」），专辑页、最近播放、搜索结果、最近播放四个入口下
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1 处，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xCDEF38,
 	},
 	"22.71": {
 		// qqprobe 实测（32-bit x86，2026-09-29，构建目录 QQMusic2271.18.13.18）：
@@ -465,6 +486,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测（设计 §6.4 第 4 步「版本」），专辑页、最近播放、搜索结果、最近播放四个入口下
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1 处，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xCEE5B0,
 	},
 	"22.76": {
 		// qqprobe 实测（32-bit x86，2026-10-14，构建目录 QQMusic2276.00.18.59）：
@@ -490,6 +513,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测（设计 §6.4 第 4 步「版本」），专辑页、最近播放、搜索结果、最近播放四个入口下
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1 处，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xCF05B0,
 	},
 	"22.81": {
 		// qqprobe 实测（32-bit x86，2026-11-10，构建目录 QQMusic2281.02.26.01）：
@@ -516,6 +541,8 @@ var knownVersions = map[string]dllOffsets{
 		// 当前歌曲记录（#218）：2026-11-23 真值补测（设计 §6.4 第 4 步「版本」），专辑页、最近播放、搜索结果、最近播放四个入口下
 		// QQ 显示所用的键与记录网址的键 4/4 一致，前缀每次命中 1～2 处、同一网址，.wma 之后为 0=。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run2 四份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xD3E068,
 	},
 	"22.82": {
 		// qqprobe 实测（32-bit x86，2026-11-16，构建目录 QQMusic2282.03.58.27）：
@@ -546,6 +573,8 @@ var knownVersions = map[string]dllOffsets{
 		// 专辑、歌手、歌名（+0x08、+0x04、+0x00 的 UTF-16 指针）拼成的前缀在全部可读内存里都只命中当前那条，命中都在
 		// MEM_PRIVATE、PAGE_READWRITE 的区域。
 		SongRecord: true,
+		// 当前歌曲网址指针链（#238）：#276 run1 七份报告终点键与 QQ 显示一致（设计 §4.1）。
+		SongURLChain: 0xD3E050,
 	},
 }
 
@@ -627,9 +656,11 @@ type QQMusicMem struct {
 	offsets        dllOffsets // 当前版本的偏移量
 	fallbackTo     string     // 非空=version 无偏移表、按 nearestKnownVersion 回退到的版本；用于上报歌名样本判断赌对没有
 
-	// 仅离线用例注入，生产恒为 nil。
-	checkValidFn func() bool
-	readMetaFn   func() (*SongMetadata, error)
+	// 仅离线用例注入，生产恒为 nil。会话级用例（sessionreplay_test.go）以它们驱动真 runSession，不读进程内存。
+	checkValidFn  func() bool
+	readMetaFn    func() (*SongMetadata, error)
+	findCookieFn  func() string
+	findSongMidFn func(durationMs uint32) string
 }
 
 // Close 关闭进程句柄并置 0；可重复调用，对 nil 或未持有句柄的实例无操作。
@@ -1028,10 +1059,20 @@ func (m *QQMusicMem) playStateAddr() uintptr {
 	return m.qqmusicDllBase + m.offsets.PlayState.Off
 }
 
-// songRecordEnabled 报告本会话是否读 QQ 内存里的当前歌曲记录（#218，设计 §6.4 第 4 步「版本」）：只在该版本核实过记录格式
-// （SongRecord）、且版本号精确匹配时读；按距离借用偏移表、读不到版本号而借用最新版本的（fallbackTo 非空）时不读，
+// songRecordEnabled 报告本会话是否启用扫描 QQ 内存里的当前歌曲记录（#218，设计 §6.4 第 4 步「版本」）：只在该版本核实过
+// 记录格式（SongRecord）、且版本号精确匹配时启用；按距离借用偏移表、读不到版本号而借用最新版本的（fallbackTo 非空）时不启用，
 // 同 playStateAddr。
 func (m *QQMusicMem) songRecordEnabled() bool { return m.offsets.SongRecord && m.fallbackTo == "" }
+
+// songURLChainAddr 返回 QQMusic.dll 内当前歌曲网址一跳指针链根的绝对地址（#238，设计 §4.1）。本版本未收录
+// （SongURLChain 为 0），或按距离借用偏移表、读不到版本号而借用最新版本的（fallbackTo 非空）时返回 0，即不读链，
+// 同 playStateAddr。
+func (m *QQMusicMem) songURLChainAddr() uintptr {
+	if m.offsets.SongURLChain == 0 || m.fallbackTo != "" {
+		return 0
+	}
+	return m.qqmusicDllBase + m.offsets.SongURLChain
+}
 
 // readPlayState 读播放状态字段（#172）。地址为 0 时返回 (0, false)；ReadProcessMemory 失败或读到的不足 4 字节
 // 时同样返回 (0, false)。不能沿用 ReadUint32：它失败时返回 0，而 0 是 20.05 的在播取值。
@@ -1085,17 +1126,51 @@ func (m *QQMusicMem) ReadString(addr uintptr, maxLen uint32) string {
 	return string(buf)
 }
 
-func (m *QQMusicMem) ReadWideString(addr uintptr, maxLen uint32) string {
-	buf := m.ReadBytes(addr, maxLen*2)
-	u16 := make([]uint16, len(buf)/2)
-	for i := 0; i < len(u16); i++ {
-		u16[i] = binary.LittleEndian.Uint16(buf[i*2:])
-		if u16[i] == 0 {
-			u16 = u16[:i]
-			break
+// readFull 读 addr 处的 n 字节（n > 0）；ReadProcessMemory 失败或读到的不足 n 字节时 ok 为假（同 readPlayState）。
+func (m *QQMusicMem) readFull(addr uintptr, n int) ([]byte, bool) {
+	buf := make([]byte, n)
+	var got uintptr
+	r, _, _ := procReadProcessMemory.Call(m.hProcess, addr, uintptr(unsafe.Pointer(&buf[0])), uintptr(n), uintptr(unsafe.Pointer(&got)))
+	return buf, r != 0 && got == uintptr(n)
+}
+
+// ReadWideString 读 addr 处以 UTF-16 NUL 结尾的串，见 ReadWide。
+func (m *QQMusicMem) ReadWideString(addr uintptr, maxLen uint32) (string, bool) {
+	return ReadWide(m.readFull, addr, maxLen)
+}
+
+// wideReadPage 是 ReadWide 分段的粒度。可读性以页为单位变化，Windows 的页大小（x86、x64、ARM64）为 4 KB。
+const wideReadPage = 4096
+
+// ReadWide 经 read（读满 n 字节才算成功）读 addr 处以 UTF-16 NUL 结尾的串，至多 maxLen 个码元，读满即止、不再读结束符。
+// 按页分段读：先读到所在页末，未遇结束符再读下一页。一次读 maxLen*2 字节时，串之后可读的不足这么多即整段读不出（#271）。
+// 某一段读不满时返回 ("", false)：结束符之前有读不出的字节，读到的只是前半截，不当作完整的值。
+func ReadWide(read func(addr uintptr, n int) ([]byte, bool), addr uintptr, maxLen uint32) (string, bool) {
+	limit := int(maxLen) * 2
+	buf := make([]byte, 0, limit)
+	end := -1 // 结束符在 buf 中的偏移
+	for i := 0; end < 0 && len(buf) < limit; {
+		cur := addr + uintptr(len(buf))
+		b, ok := read(cur, min(wideReadPage-int(cur%wideReadPage), limit-len(buf)))
+		if !ok {
+			return "", false
+		}
+		buf = append(buf, b...)
+		for ; i+1 < len(buf); i += 2 { // 地址为奇数时一个码元可能跨两段，留到下一段读到后再查
+			if buf[i] == 0 && buf[i+1] == 0 {
+				end = i
+				break
+			}
 		}
 	}
-	return string(utf16.Decode(u16))
+	if end >= 0 {
+		buf = buf[:end]
+	}
+	u16 := make([]uint16, len(buf)/2)
+	for i := range u16 {
+		u16[i] = binary.LittleEndian.Uint16(buf[i*2:])
+	}
+	return string(utf16.Decode(u16)), true
 }
 
 // aobMatch scans data for pattern with optional mask (nil mask = exact match)
@@ -1470,6 +1545,9 @@ var lastCachedCookie string
 var lastCookieTime time.Time
 
 func (m *QQMusicMem) FindCookie() string {
+	if m.findCookieFn != nil {
+		return m.findCookieFn()
+	}
 	if lastCachedCookie != "" && time.Since(lastCookieTime) < 5*time.Minute {
 		return lastCachedCookie
 	}
@@ -1543,6 +1621,9 @@ func (m *QQMusicMem) FindCookie() string {
 //
 // We match songPlayTime against the known duration to identify the correct block.
 func (m *QQMusicMem) FindSongMid(durationMs uint32) string {
+	if m.findSongMidFn != nil {
+		return m.findSongMidFn(durationMs)
+	}
 	if durationMs == 0 {
 		return ""
 	}
@@ -1668,14 +1749,15 @@ func (m *QQMusicMem) ReadAllMetadata() (*SongMetadata, error) {
 	struct1 := m.qqmusicDllBase + m.offsets.Struct1
 
 	if m.offsets.UseWideStrings {
-		// v20.05+: 歌名/歌手字段为 WCHAR* 指针，指向堆上的 UTF-16 字符串
+		// v20.05+: 歌名/歌手字段为 WCHAR* 指针，指向堆上的 UTF-16 字符串。本函数各处宽字符串读失败都同空串处理
+		// （SongMetadata 不带读取有效性，歌名为空即按没有歌处理），与 #271 之前一致。
 		namePtr := m.ReadUint32(struct1 + m.offsets.NameOff)
 		if namePtr != 0 {
-			name1 = m.ReadWideString(uintptr(namePtr), 256)
+			name1, _ = m.ReadWideString(uintptr(namePtr), 256)
 		}
 		singerPtr := m.ReadUint32(struct1 + m.offsets.SingerOff)
 		if singerPtr != 0 {
-			singer1 = m.ReadWideString(uintptr(singerPtr), 256)
+			singer1, _ = m.ReadWideString(uintptr(singerPtr), 256)
 		}
 	} else {
 		name1 = extractSSO(struct1 + m.offsets.NameOff)
@@ -1752,7 +1834,7 @@ func (m *QQMusicMem) ReadAllMetadata() (*SongMetadata, error) {
 	if m.offsets.StreamURLOff != 0 && meta.SongMid == "" {
 		urlPtr := m.ReadUint32(struct1 + m.offsets.StreamURLOff)
 		if urlPtr > 0x10000 {
-			urlStr := m.ReadWideString(uintptr(urlPtr), 256)
+			urlStr, _ := m.ReadWideString(uintptr(urlPtr), 256)
 			if slash := strings.LastIndex(urlStr, "/"); slash >= 0 {
 				filename := urlStr[slash+1:]
 				if dot := strings.Index(filename, "."); dot > 0 {
@@ -1768,7 +1850,7 @@ func (m *QQMusicMem) ReadAllMetadata() (*SongMetadata, error) {
 	if m.offsets.SongMidParamsOff != 0 && meta.SongMid == "" {
 		paramsPtr := m.ReadUint32(struct1 + m.offsets.SongMidParamsOff)
 		if paramsPtr > 0x10000 {
-			paramsStr := m.ReadWideString(uintptr(paramsPtr), 128)
+			paramsStr, _ := m.ReadWideString(uintptr(paramsPtr), 128)
 			if idx := strings.Index(paramsStr, "0="); idx != -1 {
 				rest := paramsStr[idx+2:]
 				end := strings.IndexByte(rest, '&')
@@ -1790,11 +1872,11 @@ func (m *QQMusicMem) ReadAllMetadata() (*SongMetadata, error) {
 		if struct2 != 0 {
 			namePtr := m.ReadUint32(struct2 + 0x64)
 			if namePtr != 0 {
-				name2 = m.ReadWideString(uintptr(namePtr), 256)
+				name2, _ = m.ReadWideString(uintptr(namePtr), 256)
 			}
 			singerPtr := m.ReadUint32(struct2 + 0x68)
 			if singerPtr != 0 {
-				singer2 = m.ReadWideString(uintptr(singerPtr), 256)
+				singer2, _ = m.ReadWideString(uintptr(singerPtr), 256)
 			}
 		}
 	}

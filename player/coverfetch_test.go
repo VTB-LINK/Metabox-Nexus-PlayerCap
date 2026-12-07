@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -19,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"Metabox-Nexus-PlayerCap/i18n"
 )
 
 // coverServer 起一个回环 HTTP 服务：路径 → (Content-Type, 响应体)；hits 记收到的请求数。
@@ -185,10 +188,139 @@ func TestIsBlockedCoverIP(t *testing.T) {
 	}
 }
 
+// isBlockedCoverIP 对 IPv6 内嵌 IPv4、组播与受限广播的分类（#268）：IPv4 兼容地址 ::/96 整段拦（内嵌公网地址也拦）；NAT64 众所
+// 周知前缀 64:ff9b::/96 按内嵌的 IPv4 判（内嵌回环、内网、链路本地、CGNAT、本网络、组播、受限广播拦）；NAT64 本地用途前缀
+// 64:ff9b:1::/48 整段拦（内嵌公网地址也拦）；组播 224.0.0.0/4、ff00::/8 与受限广播 255.255.255.255 拦，含 IPv4 映射写法。
+// 反例：NAT64 众所周知前缀内嵌公网地址（DNS64 网络里公网主机解析得的样子）放行；各前缀紧邻的 ::1:7f00:1、64:ff9b::1:7f00:1、
+// 64:ff9b:2::808:808 放行；组播下界之外的 223.255.255.255、末字节为 255 的公网地址 203.0.113.255、公网 IPv6、IPv4 映射的公网
+// 地址放行。
+//
+// 变异自证（隔离副本实测）：去掉 ::/96 一支，::127.0.0.1、::10.0.0.1、::8.8.8.8 红；::/96 只比前 10 字节，::1:7f00:1 红。
+// 变异自证（隔离副本实测）：去掉 64:ff9b::/96 一支，内嵌内网的七个地址红；该段整段拦、不取内嵌地址，64:ff9b::808:808、
+// 64:ff9b::cb00:710a 红；该段只比前 10 字节，64:ff9b::1:7f00:1 红。
+// 变异自证（隔离副本实测）：去掉 64:ff9b:1::/48 一支，该段三个地址红；放宽到 64:ff9b::/32，64:ff9b::1:7f00:1、
+// 64:ff9b:2::808:808 红。
+// 变异自证（隔离副本实测）：去掉组播判定，224.0.0.1、239.255.255.255、::ffff:224.0.0.1、ff02::1、ff0e::1、64:ff9b::e000:1 红。
+// 变异自证（隔离副本实测）：#269 起受限广播由 240.0.0.0/4 一支覆盖。去掉该支，255.255.255.255、::ffff:255.255.255.255、
+// 64:ff9b::ffff:ffff 红；该支改为末字节为 255 即拦，223.255.255.255、203.0.113.255 红。
+func TestIsBlockedCoverIPEmbeddedAndMulticast(t *testing.T) {
+	blocked := []string{
+		"::127.0.0.1", "::10.0.0.1", "::8.8.8.8",
+		"64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::6440:1", "64:ff9b::", "64:ff9b::e000:1", "64:ff9b::ffff:ffff",
+		"64:ff9b:1::7f00:1", "64:ff9b:1::808:808", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+		"224.0.0.1", "239.255.255.255", "::ffff:224.0.0.1", "ff02::1", "ff0e::1",
+		"255.255.255.255", "::ffff:255.255.255.255",
+	}
+	allowed := []string{
+		"64:ff9b::808:808", "64:ff9b::cb00:710a", "::1:7f00:1", "64:ff9b::1:7f00:1", "64:ff9b:2::808:808",
+		"223.255.255.255", "203.0.113.255", "2606:4700:4700::1111", "::ffff:8.8.8.8",
+	}
+	for _, s := range blocked {
+		if !isBlockedCoverIP(net.ParseIP(s)) {
+			t.Errorf("%s 应拦", s)
+		}
+	}
+	for _, s := range allowed {
+		if isBlockedCoverIP(net.ParseIP(s)) {
+			t.Errorf("%s 不应拦", s)
+		}
+	}
+}
+
+// isBlockedCoverIP 对隧道内嵌 IPv4 与其他保留段的分类（#269）：6to4 2002::/16 按第 2～5 字节判，内嵌公网地址时再看接口标识；
+// Teredo 2001::/32 按第 4～7 字节的服务器与末 4 字节取反后的客户端判，任一被拦即拦；IPv4 转换地址 ::ffff:0:0:0/96 与 ISATAP
+// 接口标识（任意前缀，u 位为 0 或 1）按末 4 字节判；站点本地 fec0::/10、192.0.0.0/24、240.0.0.0/4 整段拦。IPv4 地址另以 To4
+// 得的 4 字节表示再判一次。
+// 反例：各类内嵌公网地址放行；Teredo 客户端字段未取反即为 127.0.0.1 的（取反后是公网 128.255.255.254）放行；6to4 内嵌回环
+// 只出现在末 4 字节的放行；各前缀之外紧邻的 2003:7f00:1::1、2001:1:7f00:1::、::fffe:0:7f00:1、::ffff:1:7f00:1、
+// ::1:ffff:0:7f00:1，u、g 位之外置位或 5efe 写错的接口标识，fe00::/9 的 fe7f:ffff::1、191.255.255.255、192.0.1.0 放行。
+//
+// 变异自证（隔离副本实测）：去掉 6to4 一支，该段内嵌被拦地址的七例红；整段拦、不取内嵌地址，三例内嵌公网红；内嵌地址改取第
+// 3～6 字节，2002:c0a8:101::1、2002:6440:1::1、2002:cb00:710a::1 红；改取末 4 字节，2002:7f00:1::808:808 与三例内嵌公网红；
+// 前缀只比首字节，2003:7f00:1::1、2001:1:7f00:1:: 红；内嵌公网时直接放行、不看接口标识，2002:808:808::5efe:c0a8:101 红。
+// 变异自证（隔离副本实测）：去掉 Teredo 一支，该段五例红；客户端不取反，…:80ff:fffe 红，取反前后对照的 …:f7f7:f7f7、…:7f00:1
+// 红；只判客户端或服务器改取第 8～11 字节，服务器内嵌回环、内网的两例红；只判服务器，客户端内嵌回环、内网的两例红；整段拦，
+// 两例放行红；前缀只比前 3 字节，2001:1:7f00:1:: 红。
+// 变异自证（隔离副本实测）：去掉 IPv4 转换地址一支，三例红；整段拦，::ffff:0:808:808 红；只比第 8～11 字节，::1:ffff:0:7f00:1
+// 红；只比前 10 字节，::ffff:1:7f00:1 红。
+// 变异自证（隔离副本实测）：去掉 ISATAP 判定，四例红；接口标识是 ISATAP 即拦，两例内嵌公网红；第 8 字节只认 0，
+// 2001:db8::200:5efe:a00:1 红；不看第 8、第 9 字节或不看 fe，对应的 …::400:5efe:7f00:1、…::1:5efe:7f00:1、…::5eff:7f00:1 红。
+// 变异自证（隔离副本实测）：去掉 fec0::/10 一支，三例红；放宽到 fe00::/8，fe7f:ffff::1 红；收窄到 fec0::/12，feff:ffff::1 红。
+// 变异自证（隔离副本实测）：去掉 192.0.0.0/24 一支，六例红（IPv4 写法两种表示均红）；放宽到 192.0.0.0/16，192.0.1.0 与
+// ::ffff:192.0.1.0 红。
+// 变异自证（隔离副本实测）：去掉 240.0.0.0/4 一支，该段四例与 2002:f000:1::1 红；收窄为首字节 255，内嵌或直接为 240.0.0.1 的
+// 四例红；改为末字节为 255 即拦，191.255.255.255 红。
+func TestIsBlockedCoverIPTunnelAndReserved(t *testing.T) {
+	blocked := []string{
+		"2002:7f00:1::", "2002:a00:1::1", "2002:c0a8:101::1", "2002:a9fe:a9fe::1", "2002:6440:1::1", "2002:f000:1::1", "2002:7f00:1::808:808",
+		"2001:0:4136:e378:8000:63bf:80ff:fffe", "2001:0:4136:e378:8000:63bf:f5ff:fffe", "2001:0:7f00:1::1",
+		"2001:0:7f00:1:8000:63bf:f7f7:f7f7", "2001:0:a00:1:8000:63bf:f7f7:f7f7",
+		"::ffff:0:7f00:1", "::ffff:0:a00:1", "::ffff:0:a9fe:a9fe",
+		"2001:db8::5efe:7f00:1", "2001:db8::200:5efe:a00:1", "2606:4700::5efe:c0a8:101", "2002:808:808::5efe:c0a8:101",
+		"fec0::1", "fec0::808:808", "feff:ffff::1",
+		"192.0.0.0", "192.0.0.1", "192.0.0.170", "192.0.0.255", "::ffff:192.0.0.8", "64:ff9b::c000:1",
+		"240.0.0.1", "255.255.255.254", "::ffff:240.0.0.1", "64:ff9b::f000:1",
+	}
+	allowed := []string{
+		"2002:808:808::1", "2002:cb00:710a::1", "2002:808:808::7f00:1", "2003:7f00:1::1",
+		"2001:0:4136:e378:8000:63bf:f7f7:f7f7", "2001:0:4136:e378:8000:63bf:7f00:1", "2001:1:7f00:1::",
+		"::ffff:0:808:808", "::fffe:0:7f00:1", "::ffff:1:7f00:1", "::1:ffff:0:7f00:1",
+		"2001:db8::5efe:808:808", "2001:db8::200:5efe:cb00:710a", "2001:db8::400:5efe:7f00:1", "2001:db8::5eff:7f00:1", "2001:db8::1:5efe:7f00:1",
+		"fe7f:ffff::1", "191.255.255.255", "192.0.1.0", "::ffff:192.0.1.0",
+	}
+	for _, s := range blocked {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("%s 不是合法的 IP", s)
+		}
+		for _, v := range []net.IP{ip, ip.To4()} {
+			if v != nil && !isBlockedCoverIP(v) {
+				t.Errorf("%s（%d 字节）应拦", s, len(v))
+			}
+		}
+	}
+	for _, s := range allowed {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("%s 不是合法的 IP", s)
+		}
+		for _, v := range []net.IP{ip, ip.To4()} {
+			if v != nil && isBlockedCoverIP(v) {
+				t.Errorf("%s（%d 字节）不应拦", s, len(v))
+			}
+		}
+	}
+}
+
+// 直连路径（未替换的生产客户端）对 IPv6 内嵌 IPv4、组播与受限广播的地址同样在拨号检查被拒（#268），#269 的隧道内嵌 IPv4
+// 与其他保留段亦然。这些地址在本机起不了服务，故以日志里是拨号检查的拒绝文案（不是连接错误）为判据。
+// 预期：都返回空串，日志含「cover download refused to connect to a private or invalid address: <地址>」。
+//
+// 变异自证（隔离副本实测）：分别去掉 ::/96、64:ff9b::/96、64:ff9b:1::/48、组播、受限广播（#269 起由 240.0.0.0/4 一支覆盖）
+// 一支，对应地址红（日志是连接错误）。
+// 变异自证（隔离副本实测）：分别去掉 6to4、Teredo、IPv4 转换地址、ISATAP、fec0::/10、192.0.0.0/24、240.0.0.0/4 一支，对应地址红；
+// Teredo 客户端不取反或只判服务器，2001:0:4136:e378:8000:63bf:80ff:fffe 红。
+func TestFetchCoverBase64RefusesEmbeddedAndMulticast(t *testing.T) {
+	logs := captureCoverLog(t)
+	for _, h := range []string{"::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::cb00:710a", "224.0.0.1", "ff02::1", "255.255.255.255",
+		"2002:7f00:1::1", "2001:0:4136:e378:8000:63bf:80ff:fffe", "::ffff:0:7f00:1", "2001:db8::5efe:7f00:1", "fec0::1", "192.0.0.1", "240.0.0.1"} {
+		logs.Reset()
+		u := "http://" + net.JoinHostPort(h, "80") + "/a.jpg"
+		if got := FetchCoverBase64("Test", u, 2*time.Second); got != "" {
+			t.Errorf("%s：应拒绝并返回空串，got %d 字节", u, len(got))
+		}
+		want := i18n.Errorf("cover download refused to connect to a private or invalid address: %s", net.JoinHostPort(net.ParseIP(h).String(), "80")).Error()
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("%s：日志应含拨号检查的拒绝 %q，got %q", u, want, logs.String())
+		}
+	}
+}
+
 // 下载完成后，这次下载的空闲连接要被回收：封面客户端每次新建一个 Transport，Transport 默认没有空闲超时，对端保活时
 // 连接（与它的两个 goroutine）会一直留着。服务端用 ConnState 数仍然打开的连接，FetchCoverBase64 返回后应降到 0。
 //
 // 变异自证：去掉 FetchCoverBase64 里的 `defer client.CloseIdleConnections()`，连接数停在 1，等满 2 秒后红。
+// 变异自证（隔离副本实测）：#130 抽出单趟下载后，去掉一趟之后的 client.CloseIdleConnections()，本例红。
 func TestFetchCoverBase64ClosesIdleConnections(t *testing.T) {
 	orig := newCoverClient
 	newCoverClient = func(timeout time.Duration) *http.Client {
@@ -232,6 +364,8 @@ func TestFetchCoverBase64ClosesIdleConnections(t *testing.T) {
 // 变异自证：FetchCoverBase64Context 中 http.NewRequestWithContext 改回 http.NewRequest，
 // cancel_before_headers 与 cancel_during_body_read 均等满 5s 超出 500ms 阈值而红；分别去掉
 // client.Do 与 io.ReadAll 错误分支的取消静默判断，对应子用例因打出 cover download failed 日志而红。
+// #130 抽出单趟下载（coverFetchPass）后在隔离副本复测，以上三条照旧红。另：取消时仍输出日志暂存区，本例绿——
+// 取消路径上暂存区为空、不可观测，由 #130 设计第 41 条守（V29）。
 func TestFetchCoverBase64ContextCancelsInFlight(t *testing.T) {
 	orig := newCoverClient
 	newCoverClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
@@ -399,7 +533,8 @@ func TestFetchCoverBase64ContextCancelsInFlight(t *testing.T) {
 // 无论是 HTTP 客户端 timeout 还是调用方 context deadline 到期，都返回空串并记 cover download failed。
 //
 // 变异自证：把 client.Do 错误分支的取消静默条件放宽为 ctx.Err() != nil（一并静默超时），
-// context_deadline 子用例因日志为空而红。
+// context_deadline 子用例因日志为空而红；#130 抽出单趟下载后在隔离副本复测，照旧红。另：请求改用调用方的 ctx
+// 而非各趟共用的期限，两例仍绿（Client.Timeout 兜住），此变异由 #130 设计第 38 条守。
 func TestFetchCoverBase64ContextTimeoutLogsDetail(t *testing.T) {
 	orig := newCoverClient
 	newCoverClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
@@ -452,9 +587,149 @@ func TestFetchCoverBase64ContextTimeoutLogsDetail(t *testing.T) {
 	})
 }
 
+// 一次调用的日志先进暂存区、调用结束才输出（#130 设计 §4.5、§4.8 输出时机）；规范化在输出之后进行，它的警告照旧
+// 直接输出，排在 cover fetched 之后，与重构前的顺序相同。服务回非图片字节，规范化必打 cover not normalized 警告；
+// 该警告随界面语言翻译，故按警告的图标前缀「[Cover] [!]」认（封面下载路径上只有这一条 Warn）。此例在重构前即通过，
+// 守的是重构。
+//
+// 变异自证（隔离副本实测）：规范化挪到暂存区输出之前，本例红；暂存区不输出（漏掉 flush），本例与
+// TestFetchCoverBase64LogsFailureReason、TestFetchCoverBase64ContextTimeoutLogsDetail 红。
+func TestFetchCoverBase64FlushesBeforeNormalize(t *testing.T) {
+	orig := newCoverClient
+	newCoverClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
+	t.Cleanup(func() { newCoverClient = orig })
+	buf := captureCoverLog(t)
+
+	srv, _ := coverServer(t, map[string][2]string{"/fake.jpg": {"image/jpeg", "不是图片"}})
+	want := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte("不是图片"))
+	if got := FetchCoverBase64("Test", srv.URL+"/fake.jpg", 5*time.Second); got != want {
+		t.Fatalf("非图片字节应原样发出，got %q", got[:min(len(got), 40)])
+	}
+	logOut := buf.String()
+	fetched, warn := strings.Index(logOut, "cover fetched"), strings.Index(logOut, "[Cover] [!]")
+	if fetched < 0 || warn < 0 || fetched > warn {
+		t.Fatalf("cover fetched 应在规范化警告之前，got %q", logOut)
+	}
+}
+
+// timeout <= 0 时不设时限，同重构前（Client.Timeout 为 0 或负即不限）：两趟共用的期限只在 timeout > 0 时设
+// （#130 设计 §4.5；主会话核定不改为立即到期）。现有调用方都先挡掉非正预算（player/kugou/kugou.go:160、
+// player/kuwo/cover/cover.go:54），本例守住这一含义不被静默改变。反例：0 与 -1 都应照常取到图片。
+//
+// 变异自证（隔离副本实测）：不论 timeout 正负一律 context.WithTimeout(ctx, timeout)，立即到期、返回空串，本例红。
+func TestFetchCoverBase64NonPositiveTimeoutNoDeadline(t *testing.T) {
+	orig := newCoverClient
+	newCoverClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
+	t.Cleanup(func() { newCoverClient = orig })
+
+	srv, _ := coverServer(t, map[string][2]string{"/800.jpg": {"image/jpeg", string(photoJPEG(t, 800, 800))}})
+	for _, timeout := range []time.Duration{0, -1} {
+		if got := FetchCoverBase64("Test", srv.URL+"/800.jpg", timeout); !strings.HasPrefix(got, "data:image/jpeg;base64,") {
+			t.Fatalf("timeout %v: 应不设时限、取到图片，got %q", timeout, got[:min(len(got), 40)])
+		}
+	}
+}
+
+// 生产 newCoverClient 的拨号时限同 timeout 的含义：<= 0 不设时限，正值照常限住拨号（#130 设计 §4.5；主会话核定不改为立即
+// 到期）。负值原样交给 net.Dialer.Timeout 时拨号期限已过，走不到拨号检查即报超时，代理没走通后的直连回落随之立即失败；上一例
+// 换掉了整个生产客户端，测不到这一层。
+// a) timeout 为 -1、0、5 s，拨 deadAddr：都走到拨号检查、被拒（错误是拨号检查的文案，不是超时）。
+// b) net.DefaultResolver 换成查询挂到期限的 Go 解析器（不联网），timeout 100 ms、调用方期限 3 s，拨要解析的主机名：1 s 内以
+// 超时返回。
+// 反例：-1 与 0 不立即超时；正值不因规范化失效。
+//
+// 变异自证（隔离副本实测）：去掉负值规范化，本例红（a 的 -1 立即超时、未到拨号检查）；规范化写成正值也置 0，本例红（b 挂满 3 s）。
+func TestNewCoverClientDialTimeout(t *testing.T) {
+	dial := func(timeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+		return newCoverClient(timeout).Transport.(*http.Transport).DialContext
+	}
+	addr := deadAddr(t)
+	want := i18n.Errorf("cover download refused to connect to a private or invalid address: %s", addr).Error()
+	for _, timeout := range []time.Duration{-1, 0, 5 * time.Second} {
+		if _, err := dial(timeout)(context.Background(), "tcp", addr); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("timeout %v：应走到拨号检查被拒，got %v", timeout, err)
+		}
+	}
+
+	orig := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	t.Cleanup(func() { net.DefaultResolver = orig })
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := dial(100*time.Millisecond)(ctx, "tcp", "cdn.test:443")
+	var ne net.Error
+	if d := time.Since(start); !errors.As(err, &ne) || !ne.Timeout() || d >= time.Second {
+		t.Errorf("timeout 100ms：%v 后返回 %v，应在 1 s 内以超时返回", d, err)
+	}
+}
+
+// 单趟已记完日志、在清理阶段（单趟 defer 的 resp.Body.Close 与其后的 CloseIdleConnections）调用方才取消：暂存的日志
+// 整体丢弃，返回调用方取消的结果（#130 设计 §4.5、§4.8 输出时机）。同一时机调用方期限到期不算取消，日志照旧输出（#168）。
+// 取消与到期都在响应体关闭时发生（关闭时调 cancel，或等到期限到），时机确定。
+//
+// 变异自证（隔离副本实测）：去掉输出前对调用方取消的复查，canceled 子例红；复查放宽为 ctx.Err() != nil（一并静默
+// 到期），deadline_exceeded 子例红。
+func TestFetchCoverBase64CanceledDuringCleanup(t *testing.T) {
+	buf := captureCoverLog(t)
+	// stubOnClose 回 stubImage 的图片，响应体关闭时调 onClose。
+	stubOnClose := func(onClose func()) func(*http.Request) (*http.Response, error) {
+		img := stubImage(t)
+		return func(r *http.Request) (*http.Response, error) {
+			resp, err := img(r)
+			resp.Body = closeHookBody{ReadCloser: resp.Body, onClose: onClose}
+			return resp, err
+		}
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		buf.Reset()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		useDirectStub(t, stubOnClose(cancel))
+
+		uri, out := FetchCoverBase64ContextWithOutcome(ctx, "Test", "http://cover.example/a.jpg", 5*time.Second)
+		if uri != "" || out != (CoverOutcome{Action: CoverActionNone}) {
+			t.Fatalf("清理阶段取消应返回空串与 CoverActionNone，got %d 字节、%+v", len(uri), out)
+		}
+		if logOut := buf.String(); logOut != "" {
+			t.Fatalf("清理阶段取消不应记日志，got %q", logOut)
+		}
+	})
+
+	t.Run("deadline_exceeded", func(t *testing.T) {
+		buf.Reset()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		useDirectStub(t, stubOnClose(func() { <-ctx.Done() }))
+
+		uri := FetchCoverBase64Context(ctx, "Test", "http://cover.example/a.jpg", 5*time.Second)
+		if !strings.HasPrefix(uri, "data:image/jpeg;base64,") {
+			t.Fatalf("清理阶段到期应照常返回图片，got %q", uri[:min(len(uri), 40)])
+		}
+		if logOut := buf.String(); !strings.Contains(logOut, "cover fetched") {
+			t.Fatalf("清理阶段到期应照常输出日志，got %q", logOut)
+		}
+	})
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// closeHookBody 在 Close 时先调 onClose，再关底层响应体。
+type closeHookBody struct {
+	io.ReadCloser
+	onClose func()
+}
+
+func (b closeHookBody) Close() error {
+	b.onClose()
+	return b.ReadCloser.Close()
+}
 
 // readNotifyBody 在首次从底层响应体读到字节后发信号，确保调用方已从 client.Do 返回并进入 io.ReadAll。
 type readNotifyBody struct {

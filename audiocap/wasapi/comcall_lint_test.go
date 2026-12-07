@@ -33,6 +33,10 @@ import (
 // 内的 uintptr(obj)，指向 C 侧的 COM 对象）认不出；callee 按名字匹配，不做类型解析；*p = … 一律放行，
 // 所写对象是否在堆上不查（现有一处 completionHandlerQueryInterface，对象由 pin map 钉住）；只扫下面列出的
 // 文件，两包的其它文件不在范围内。
+//
+// 变异自证（实测，session 一侧）：删掉 session_windows.go 里 comCall 文档注释末行的 //go:uintptrescapes →
+// 报「comCall 的文档注释末尾缺 //go:uintptrescapes」而红；sessionsOf 里 GetCount 的出参先写成
+// pn := uintptr(unsafe.Pointer(&n)) 再传 pn → 报该行「不是 … 的就地实参」而红。
 func TestComCallUintptrEscapes(t *testing.T) {
 	for _, file := range []string{"wasapi_windows.go", "../session/session_windows.go"} {
 		v, err := lintComCall(file, nil)

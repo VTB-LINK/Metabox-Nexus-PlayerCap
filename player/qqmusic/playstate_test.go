@@ -2,12 +2,12 @@ package qqmusic
 
 // 本文件只测按 QQ 音乐自己的播放状态字段判暂停与恢复（#172，doc/design/qqmusic-start-stall-design.md 方案 D）：
 // 字段描述与读取（classify、playStateAddr、readPlayState、knownVersions）、判定函数 judgeTick 与 movedWindow（§7.2），
-// 经 sessionreplay_test.go 的复述回放 §7.3 的各组情形（P：§1.3 的各情形；L：暂停中补发歌词；V：20.05 的 0、1 与去抖；
+// 经 sessionreplay_test.go 的会话夹具（真 runSession）回放 §7.3 的各组情形（P：§1.3 的各情形；L：暂停中补发歌词；V：20.05 的 0、1 与去抖；
 // X：交叉核对；Q：轮询间隔；U：标志未知时与修复之前逐事件相同），并以源码扫描钉住 runSession 的接线（§7.4）。
 //
-// 回放与 runSession 调用同一个 judgeTick，判定的变异由 §7.2、§7.3 的用例抓；runSession 的接线只有文件末的源码扫描抓。
-// 变异在一份分离的副本里逐条注入、跑完即还原，结果记在各用例的注释里（均实测）。「复述里」指只改
-// sessionreplay_test.go 的复述。
+// 回放即 runSession 本身（#220 起），判定的变异由 §7.2、§7.3 的用例抓，接线的变异由 §7.3 的用例与文件末的源码扫描一起抓。
+// 变异在一份隔离副本里逐条注入、跑完即删，结果记在各用例的注释里（均实测）。注明「qqmusic.go 里」的改的是 runSession 本身
+// （原先「复述里」的各条，#220 起在真会话上复测，另记文件末的源码扫描是否同报）。
 
 import (
 	"cmp"
@@ -668,14 +668,6 @@ func flags(kv ...int) func(int) (uint32, bool) {
 	}
 }
 
-// stateAtMs 是 r.stateAt 在 ms 时的读数，没设即读失败：重读的播放状态字段取重读时刻的标志。
-func stateAtMs(r *replay, ms int) (uint32, bool) {
-	if r.stateAt == nil {
-		return 0, false
-	}
-	return r.stateAt(ms)
-}
-
 // pr 是期望的一条暂停或恢复：typ 为 "pause" 或 "resume"，ms 为拍，pos 为位置（秒）。
 type pr struct {
 	typ string
@@ -704,11 +696,11 @@ func expectPR(t *testing.T, r *replay, fromMs int, want ...pr) {
 		ok = got[i].typ == "playback_"+want[i].typ && got[i].ms == want[i].ms && approx(got[i].pos, want[i].pos)
 	}
 	if !ok {
-		t.Fatalf("%dms 起的暂停与恢复\n  得到 %v\n  期望 %v\n全部事件：%v", fromMs, got, want, r.evs)
+		t.Fatalf("%dms 起的暂停与恢复\n  得到 %v\n  期望 %v\n全部事件：%v", fromMs, got, want, r.events())
 	}
 }
 
-// stateCase 是一例回放：run 跑读数（含补取、重读的登记），st 给出每拍首读的标志，want 为自 from 起的暂停与恢复；
+// stateCase 是一例回放：run 登记读数，st 给出每拍首读的标志，want 为自 from 起的暂停与恢复；
 // tripAt 为判不可信的那一拍（0 即不触发）；flashes 为报出的未满去抖的暂停值；old 为不设 stateAt（修复之前）时自
 // from 起暂停与恢复的形状，"-" 为不查。ver 为空即 22.82 的条目。
 type stateCase struct {
@@ -729,7 +721,7 @@ func runStateCase(t *testing.T, c stateCase, st func(int) (uint32, bool)) *repla
 	if ver == "" {
 		ver = "22.82"
 	}
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.spec, r.stateAt = knownVersions[ver].PlayState, st
 	c.run(t, r)
 	return r
@@ -811,55 +803,20 @@ func stateCases() []stateCase {
 			run:  runTo(T+10000, pt("A", 50000, T), sg(T, "A", 50000, false), sg(T+5000, "A", 52000, false), sg(T+9200, "A", 53100, true)),
 			st:   flags(0, 3, T+100, 4, T+8000, 3),
 			want: []pr{{"pause", ft(T + 100), 50}, {"resume", ft(T + 8000), 52}}},
+		// #220：B 的取词结果在认领后一拍落地，已判暂停，all_lyrics 之后补发同位置的 pause（设计 §6.8）。
 		{name: "P10 暂停中换歌、QQ 未起播", from: T, old: "pause pause",
 			run:  runTo(T+4500, pt("A", 50000, T), sg(T, "A", 50000, false), sg(T+3000, "B", 0, false)),
 			st:   flags(0, 3, T+100, 4),
-			want: []pr{{"pause", ft(T + 100), 50}, {"pause", ft(T + 3000), 0}}},
+			want: []pr{{"pause", ft(T + 100), 50}, {"pause", ft(T + 3000), 0}, {"pause", ft(T+3000) + tick, 0}}},
 		{name: "P10b 暂停中换歌、QQ 起播", from: T, old: "pause pause resume",
 			run:  runTo(T+6000, pt("A", 50000, T), sg(T, "A", 50000, false), sg(T+3000, "B", 0, false), sg(T+4400, "B", 1200, true)),
 			st:   flags(0, 3, T+100, 4, T+3000, 2, T+3200, 3),
 			want: []pr{{"pause", ft(T + 100), 50}}},
+		// #220：取词结果在认领后一拍（31）落地，已判暂停，all_lyrics 之后补发同位置的 pause（设计 §6.8）。
 		{name: "P11 会话开头停在暂停的歌上", from: 0, old: "pause",
 			run:  runTo(1500, sg(0, "A", 50000, false)),
 			st:   flags(0, 4),
-			want: []pr{{"pause", 0, 50}}},
-		// 首读为 3、重读（取词 300 ms 之后）读到 4，其后一直为 4：flags 在 T 之后即为 4，重读的标志取重读时刻的。
-		{name: "P12 认领拍的重读带回标志", from: T, old: "pause",
-			run: func(t *testing.T, r *replay) {
-				st, ok := stateAtMs(r, T+300)
-				r.claimRereads[T] = replayReread{fetchMs: 300, name: "B", ms: 0, state: st, stateOK: ok}
-				fillRun(r, T, 300, T+1500, segs(playTo(t, "A", 80000, T), seg{T, "B", 0, false}))
-			},
-			st:   flags(0, 3, T+1, 4),
-			want: []pr{{"pause", T, 0}}},
-		// 重读歌名为空串，不采用：认领那一拍按首读的 3，不判；取词之后的拍（T+331 起，31 ms 一拍）在 T+400 之后判。
-		{name: "P12b 认领拍的重读不采用", from: T, old: "pause",
-			run: func(t *testing.T, r *replay) {
-				st, ok := stateAtMs(r, T+300)
-				r.claimRereads[T] = replayReread{fetchMs: 300, name: "", ms: 0, state: st, stateOK: ok}
-				fillRun(r, T, 300, T+1500, segs(playTo(t, "A", 80000, T), seg{T, "B", 0, false}))
-			},
-			st:   flags(0, 3, T+400, 4),
-			want: []pr{{"pause", T + 424, 0}}},
-		// P 在播（读数自 1931 起随时间走，T 首读 5031），T 之后停住；补取取词 150 ms，重读 P/5031、标志 4。
-		{name: "P13 补取拍的重读带回标志", from: T, old: "pause",
-			run: func(t *testing.T, r *replay) {
-				st, ok := stateAtMs(r, T+150)
-				r.fills = []replayFill{{song: "P", from: T, ok: true, lines: coastLyrics(), fetchMs: 150, rereadName: "P",
-					rereadMs: 5031, rereadState: st, rereadStateOK: ok}}
-				fillRun(r, T, 150, T+1500, segs(seg{0, "P", 1931, true}, seg{T + 1, "P", 5031, false}))
-			},
-			st:   flags(0, 3, T+1, 4),
-			want: []pr{{"pause", T, 5.031}}},
-		{name: "P13b 补取拍的重读不采用", from: T, old: "pause",
-			run: func(t *testing.T, r *replay) {
-				st, ok := stateAtMs(r, T+150)
-				r.fills = []replayFill{{song: "P", from: T, ok: true, lines: coastLyrics(), fetchMs: 150, rereadName: "",
-					rereadMs: 5031, rereadState: st, rereadStateOK: ok}}
-				fillRun(r, T, 150, T+1500, segs(seg{0, "P", 1931, true}, seg{T + 1, "P", 5031, false}))
-			},
-			st:   flags(0, 3, T+1, 4),
-			want: []pr{{"pause", T + 181, 5.031}}},
+			want: []pr{{"pause", 0, 50}, {"pause", tick, 50}}},
 		{name: "P14 #202 暂扣中按暂停", from: T, old: "resume pause",
 			run:  runTo(T+2000, pt("A", 188000, T), sg(T, "A", 0, false)),
 			st:   flags(0, 3, T+200, 4),
@@ -971,10 +928,11 @@ func stateCases() []stateCase {
 			run:  runTo(T+5500, pt("A", 80000, T), sg(T, "A", 80000, false), sg(T+1905, "A", 80116, false)),
 			st:   flags(0, 3),
 			want: []pr{{"pause", T + 4929, 80.116}}},
+		// #220：取词结果在认领后一拍（31）落地，此时按标志已判暂停，all_lyrics 之后补发同位置的 pause（设计 §6.8）。
 		{name: "X5 乙触发：垃圾恒 4，QQ 在播", from: 0, tripAt: 620, old: "-",
 			run:  runTo(3000, x5...),
 			st:   flags(0, 4),
-			want: []pr{{"pause", 0, 50}, {"resume", 930, 50.9}}},
+			want: []pr{{"pause", 0, 50}, {"pause", tick, 50}, {"resume", 930, 50.9}}},
 		{name: "X6 乙不触发：翻转后多一步，1.6 s 后补写", from: T, old: "-",
 			run:  runTo(T+6500, pt("A", 80000, T), sg(T, "A", 80000, false), sg(T+62, "A", 80325, false), sg(T+1662, "A", 80441, false)),
 			st:   flags(0, 3, T+31, 4, T+6000, 3),
@@ -1025,23 +983,24 @@ func stateCases() []stateCase {
 //
 // 变异自证（均实测，下列为各条红的用例中属于本表的部分）：
 //   - 判定函数层：在播时仍按停走判暂停，P1、P4、P5、P8b、P10b、P15～P17 等红；暂停时仍经 resumeGate，P2、P9 红；22.82
-//     的条目把 4 判为在播或恒为未知，P2、P3、P6～P14 红（恒为未知另有 P15～P17）；22.82 的条目把 2 判为在播（第 3 轮的
+//     的条目把 4 判为在播或恒为未知，P2、P3、P6～P11、P14 红（恒为未知另有 P15～P17）；22.82 的条目把 2 判为在播（第 3 轮的
 //     取值），P15、P16 红；载入直接按未知、停走自锚点量，P17 红（1209 判暂停）；classify 写死 22.82 的取值，V1、V2、
 //     X13 红；去抖不生效，V2（闪 200、300）、X14 红；待定按未知处理，X14 红；恢复也去抖，V1 红；甲门槛改 2 s，X3 红；
 //     甲门槛改 4 s，X1、X4、X11 红（含等号只有 X2 红，见 TestReplayPlayStateStallBoundary）；甲不要求已认领，X9 红；
 //     甲在本拍由标志判恢复时也量，P3 红；乙窗口取 2 × 轮询，X5 红；乙计入 seek，X8b 红（X8 不红：两次 seek 之间已清
 //     movedAt，第 4 轮由判暂停、第 5 轮由暂停中跳转的分支清）；判暂停时不清 movedAt，X10 红；乙改用 resumeGate 的判据
 //     （单步不小于 500 ms 即触发），P2、P9 红；触发之后不改按未知，X1、X11 红。
-//   - 复述里：不写回跨拍状态（每拍以零值调用 judgeTick），V1、V7、X5、X13 红；判恢复不重锚 anchorTime，P2、P3、P7、
-//     P9、V1、V4、X6 红（暂停期间的停走算进锚点，恢复后下一拍即触发甲、多出一条 pause）；认领处的重读不换标志，P12 红；
-//     补取处的重读不换标志，P13 红；补发不看 isPaused，P13、P13b 红（播放中补取多出一条 pause）。
+//   - qqmusic.go 里（原为「复述里」，#220 起在真会话上复测）：不写回跨拍状态（`_, v = judgeTick(…)`），P15、P16、P22、P22b、
+//     V1、V2 三例、V4、V7、X1、X4、X5、X11、X13、X14 红，源码扫描同报；判恢复不重锚 anchorTime，P2、P3、P7、P9、P15、P20、V1、
+//     V4、X6 红（暂停期间的停走算进锚点，恢复后下一拍即触发甲、多出一条 pause），源码扫描同报。原先「认领处、补取处的重读不换
+//     标志」两条与 P12、P12b、P13、P13b 随 #220 删去重读一并删去；补发不看 isPaused 由 switchzero_test.go 里播放中补取的各例抓。
 //   - 暂停中跳转（第 5 轮）：去掉这一分支，P8、P18、P19、X8、X8b 红；分支不看状态，P8b、P21 的期望红，P8、P18～P20、V4、
 //     V5 的 old 一栏红（标志未知时暂停中 seek 也不判恢复），pausetail_test.go 与 switchzero_test.go 里暂停中回跳的用例同红；
 //     去掉 in.seek，P 组除 P1、P4、P5、P15～P17、P21 之外各例与 V1、V4、V7、X3、X5、X6、X8、X8b、X10、X13 红；同时置
 //     v.resume 或 v.pause，P8、P18、P19、X8、X8b 红；以读成功代替状态为暂停，P8b 红；乙计入 seek，仍是 X8b 红；判暂停时
-//     不清 movedAt，X10 红（重测）。复述里变化分支照旧在暂停中发 resume、或漏掉 pausedSeek 的补发，P8、P18、P19、X8、X8b
-//     红；判恢复仍按 !seek 决定是否发（暂停中跳转而判恢复时漏发 resume），P8b、P21 的期望红，P8、P18～P20、V4、V5 的 old
-//     一栏红。
+//     不清 movedAt，X10 红（重测）。qqmusic.go 里变化分支照旧在暂停中发 resume、或漏掉 pausedSeek 的补发，P8、P18、P19、X8、
+//     X8b 红，源码扫描同报；判恢复仍按 !seek 决定是否发（暂停中跳转而判恢复时漏发 resume），P8b、P21 的期望红，P8、P18～P20、
+//     V4、V5 的 old 一栏红，nextline_test.go、pausetail_test.go、switchzero_test.go 里暂停中回跳的用例同红，源码扫描不报。
 func TestReplayPlayStateCases(t *testing.T) {
 	for _, c := range stateCases() {
 		t.Run(c.name, func(t *testing.T) {
@@ -1051,11 +1010,11 @@ func TestReplayPlayStateCases(t *testing.T) {
 			if c.tripAt != 0 {
 				wantBad = c.tripAt
 			}
-			if r.badAt != wantBad {
-				t.Errorf("判不可信的拍 %d，期望 %d", r.badAt, wantBad)
+			if r.badAt() != wantBad {
+				t.Errorf("判不可信的拍 %d，期望 %d", r.badAt(), wantBad)
 			}
-			if !reflect.DeepEqual(r.flashes, c.flashes) {
-				t.Errorf("未满去抖的暂停值 %v，期望 %v", r.flashes, c.flashes)
+			if !reflect.DeepEqual(r.flashes(), c.flashes) {
+				t.Errorf("未满去抖的暂停值 %v，期望 %v", r.flashes(), c.flashes)
 			}
 			if c.old != "-" {
 				r0 := runStateCase(t, c, nil)
@@ -1070,7 +1029,7 @@ func TestReplayPlayStateCases(t *testing.T) {
 // TestReplayPlayStateResumeReanchors：P3 由标志判恢复时重锚 anchorTime（§6.2）。读数自 T+7000 起走，第 4 行（19.2 s，
 // 匹配时刻含 offset 0.4 s）在 T+9036 之后的第一拍；不重锚的话插值自 T+2821 的补写起算，约 T+6020 就推到第 4 行。
 //
-// 变异自证（实测）：复述里判恢复不重锚 anchorTime，本例不红：恢复之后的下一拍停走自补写起已超过 3 s，先触发甲、判
+// 变异自证（隔离副本实测）：qqmusic.go 里判恢复不重锚 anchorTime，本例不红：恢复之后的下一拍停走自补写起已超过 3 s，先触发甲、判
 // 暂停，第 4 行仍在读数起步之后；这条变异由 TestReplayPlayStateCases 的 P3 等例抓（多出一条 pause）。本例钉住的是设计
 // §7.3 P3 写明的行号时刻。
 func TestReplayPlayStateResumeReanchors(t *testing.T) {
@@ -1081,15 +1040,15 @@ func TestReplayPlayStateResumeReanchors(t *testing.T) {
 		}
 	}
 	r := runStateCase(t, p3, p3.st)
-	for _, e := range r.evs {
+	for _, e := range r.events() {
 		if e.typ == "lyric_update" && e.idx == 4 {
 			if e.ms != firstTick(sT+9036) {
-				t.Fatalf("第 4 行在 %dms，期望 %dms；明细：%v", e.ms, firstTick(sT+9036), r.evs)
+				t.Fatalf("第 4 行在 %dms，期望 %dms；明细：%v", e.ms, firstTick(sT+9036), r.events())
 			}
 			return
 		}
 	}
-	t.Fatalf("没有第 4 行；明细：%v", r.evs)
+	t.Fatalf("没有第 4 行；明细：%v", r.events())
 }
 
 // TestReplayPlayStateMovedBoundary 是 X7：已判暂停（标志恒 4），两次非 seek 的变化相隔 1000 ms 时第二次那一拍判
@@ -1102,113 +1061,115 @@ func TestReplayPlayStateMovedBoundary(t *testing.T) {
 		bad int
 	}{{1000, 2000}, {1001, -1}} {
 		t.Run(fmt.Sprintf("相隔 %dms", c.gap), func(t *testing.T) {
-			r := newStateReplay("22.82", flags(0, 4))
+			r := newStateReplay(t, "22.82", flags(0, 4))
 			r.run(0, 500, tick, segs(seg{0, "A", 50000, false}))
 			r.tick(1000, "A", 50100)
 			r.tick(1000+c.gap, "A", 50200)
-			if r.badAt != c.bad {
-				t.Fatalf("判不可信的拍 %d，期望 %d", r.badAt, c.bad)
+			if r.badAt() != c.bad {
+				t.Fatalf("判不可信的拍 %d，期望 %d", r.badAt(), c.bad)
 			}
 		})
 	}
 }
 
 // TestReplayPlayStateStallBoundary 是 X2：拍长 50 ms、T = 5000，标志恒 3，最后一次变化在 T−50。停走恰 3000 ms 的拍
-// 不判；单独一拍于 +3001 判暂停（位置为锚点）并判不可信。
+// 不判；单独一拍于 +3001 判暂停（位置为锚点）并判不可信。真会话的拍在 50 ms 的格上，+3001 的那一拍由登记的空档造出：
+// 读数登记到 T+2900，T+2950 那一拍的读阻塞到登记的 T+2951（这段时间不出拍）。
 //
 // 变异自证（均实测）：甲门槛比较含等号，本例红（+3000 那一拍即判）；甲门槛改 4 s，红（+3001 不判）。
 func TestReplayPlayStateStallBoundary(t *testing.T) {
 	const T = 5000
-	r := newStateReplay("22.82", flags(0, 3))
-	r.poll = 50 * time.Millisecond
 	at := segs(seg{0, "A", 80000 - (T - 50), true}, seg{T, "A", 80000, false})
+	r := newStateReplay(t, "22.82", flags(0, 3))
 	r.run(0, T+2950, 50, at)
-	if len(prFrom(r, 0)) != 0 || r.badAt != -1 {
-		t.Fatalf("停走恰 3000ms：事件 %v、判不可信的拍 %d，期望都没有", prFrom(r, 0), r.badAt)
+	if len(prFrom(r, 0)) != 0 || r.badAt() != -1 {
+		t.Fatalf("停走恰 3000ms：事件 %v、判不可信的拍 %d，期望都没有", prFrom(r, 0), r.badAt())
 	}
+	r = newStateReplay(t, "22.82", flags(0, 3))
+	r.run(0, T+2900, 50, at)
 	r.tick(T+2951, "A", 80000)
 	expectPR(t, r, 0, pr{"pause", T + 2951, 80})
-	if r.badAt != T+2951 {
-		t.Fatalf("判不可信的拍 %d，期望 %d", r.badAt, T+2951)
+	if r.badAt() != T+2951 {
+		t.Fatalf("判不可信的拍 %d，期望 %d", r.badAt(), T+2951)
 	}
 }
 
-func newStateReplay(ver string, st func(int) (uint32, bool)) *replay {
-	r := newReplay(-0.4, zeroSongs())
+func newStateReplay(t *testing.T, ver string, st func(int) (uint32, bool)) *replay {
+	r := newReplay(t, -0.4, zeroSongs())
 	r.spec, r.stateAt = knownVersions[ver].PlayState, st
 	return r
 }
 
 // ---------------------------------------------------------------- 回放：暂停中补发歌词（§7.3 L 组）
 
-// TestReplayPlayStateRepauseAfterLyrics：已判暂停时补取发出 all_lyrics（有歌词与无歌词两条路径），紧接着、在取封面
-// 之前补发一条同位置的 playback_pause（§6.2）。歌 P（待补取）在 T 认领，读数 0 停住；补取登记在 T+500，取词 100 ms，
-// 重读 P/0。
+// TestReplayPlayStateRepauseAfterLyrics：已判暂停时补取的取词结果落地、发出 all_lyrics（有歌词与无歌词两条路径），紧接着
+// 补发一条同位置的 playback_pause（§6.2）。歌 P（待补取）在 T 认领，读数 0 停住；编号自 T+500 起可读，补取取词 100 ms。
+// 补取按 500 ms 节流（#227）：认领拍 T 即首次重试（编号未落位，不请求），其后的重试拍为 T+527、T+1054、T+1581，
+// 故编号 T+500 起可读时在 T+527 发起补取（L4 的 T+1500 起可读则在 T+1581）。#220 起取词在后台进行，结果在不早于发起加
+// 取词耗时的第一拍落地（T+527 发起即 T+651，T+1581 发起即 T+1705），补发随落地（doc/design/qqmusic-async-fetch-220-design.md
+// §6.5 第 4 步、§6.8）；原先的 L7「补发早于取封面」随取封面不再阻塞删去。
 //
-// 变异自证（均实测，均为复述里）：不补发，L1～L4、L6、L7 红；补发不看 isPaused，P13（TestReplayPlayStateCases）与
-// switchzero_test.go 里播放中补取的各例红；补发排在取封面之后，L7 红。runSession 里的补发由文件末的源码扫描（g）守。
+// 变异自证（隔离副本实测，#220 切换之前）：qqmusic.go 里 showLyrics 不补发，L1～L4、L6 红；这条文件末的源码扫描（g）与
+// assocwiring_test.go 同报。补发不看 isPaused，switchzero_test.go 里播放中补取的各例红。
 func TestReplayPlayStateRepauseAfterLyrics(t *testing.T) {
 	const T = sT
 	at := segs(playTo(t, "A", 80000, T), seg{T, "P", 0, false})
-	fill := func(lines []lyricLine, ok bool, state uint32, stateOK bool, from, coverMs int) replayFill {
-		return replayFill{song: "P", from: from, ok: ok, lines: lines, fetchMs: 100, rereadName: "P", rereadMs: 0,
-			rereadState: state, rereadStateOK: stateOK, coverMs: coverMs}
+	fill := func(r *replay, idsAt int, try replayTry) {
+		s := r.songs["P"]
+		s.idsAt, s.tries = idsAt, []replayTry{try}
+		r.songs["P"] = s
 	}
 	fillAt := firstTick(T + 500)
+	landAt := firstTick(fillAt + 100) // 取词 100 ms，结果在其后的第一拍落地
 
 	t.Run("L1 补取到歌词时已按标志暂停", func(t *testing.T) {
-		r := newStateReplay("22.82", flags(0, 3, T+100, 4))
-		r.fills = []replayFill{fill(coastLyrics(), true, 4, true, T+500, 0)}
-		fillRun(r, fillAt, 100, T+3500, at)
+		r := newStateReplay(t, "22.82", flags(0, 3, T+100, 4))
+		fill(r, T+500, replayTry{lines: coastLyrics(), fetchMs: 100})
+		r.run(0, T+3500, tick, at)
 		evs := expectFrom(t, r, T, "all pause all pause lu0")
 		expectAt(t, evs[1], "playback_pause", "P", firstTick(T+100), 0)
-		expectAt(t, evs[2], "all_lyrics", "P", fillAt, 0)
-		expectAt(t, evs[3], "playback_pause", "P", fillAt, 0)
+		expectAt(t, evs[2], "all_lyrics", "P", landAt, 0)
+		expectAt(t, evs[3], "playback_pause", "P", landAt, 0)
+		if c := fillCall(t, r, "P"); c.at != fillAt {
+			t.Errorf("P 的取词 %+v，期望在 %dms 发起", c, fillAt)
+		}
 	})
 	t.Run("L2 无歌词路径", func(t *testing.T) {
-		r := newStateReplay("22.82", flags(0, 3, T+100, 4))
-		r.fills = []replayFill{fill([]lyricLine{}, true, 4, true, T+500, 0)}
-		fillRun(r, fillAt, 100, T+3500, at)
+		r := newStateReplay(t, "22.82", flags(0, 3, T+100, 4))
+		fill(r, T+500, replayTry{fetchMs: 100})
+		r.run(0, T+3500, tick, at)
 		evs := expectFrom(t, r, T, "all pause all lu-1 pause")
-		expectAt(t, evs[4], "playback_pause", "P", fillAt, 0)
+		expectAt(t, evs[4], "playback_pause", "P", landAt, 0)
 	})
-	t.Run("L3 补取那一拍标志变 3：补发之后照常判恢复", func(t *testing.T) {
-		r := newStateReplay("22.82", flags(0, 3, T+100, 4, T+500, 3))
-		r.fills = []replayFill{fill(coastLyrics(), true, 3, true, T+500, 0)}
-		fillRun(r, fillAt, 100, T+3500, at)
-		evs := expectFrom(t, r, T, "all pause all pause resume lu0")
-		expectAt(t, evs[4], "playback_resume", "P", fillAt, 0)
+	// 标志在发起补取的那一拍变 3：当拍判恢复（请求在飞不挡判定）；结果落地时已在播，all_lyrics 之后不补发 pause。
+	t.Run("L3 发起补取那一拍标志变 3：当拍判恢复，落地时不补发", func(t *testing.T) {
+		r := newStateReplay(t, "22.82", flags(0, 3, T+100, 4, T+500, 3))
+		fill(r, T+500, replayTry{lines: coastLyrics(), fetchMs: 100})
+		r.run(0, T+3500, tick, at)
+		evs := expectFrom(t, r, T, "all pause resume all lu0")
+		expectAt(t, evs[2], "playback_resume", "P", fillAt, 0)
+		expectAt(t, evs[3], "all_lyrics", "P", landAt, float32(landAt-fillAt)/1000)
 	})
 	t.Run("L4 标志未知、停走判定已判暂停之后补取到歌词", func(t *testing.T) {
-		r := newReplay(-0.4, zeroSongs())
-		r.fills = []replayFill{fill(coastLyrics(), true, 0, false, T+1500, 0)}
-		fillRun(r, firstTick(T+1500), 100, T+3500, at)
+		r := newReplay(t, -0.4, zeroSongs())
+		fill(r, T+1500, replayTry{lines: coastLyrics(), fetchMs: 100})
+		r.run(0, T+3500, tick, at)
 		evs := expectFrom(t, r, T, "all pause all pause lu0")
-		expectAt(t, evs[3], "playback_pause", "P", firstTick(T+1500), 0)
+		expectAt(t, evs[3], "playback_pause", "P", firstTick(T+1581+100), 0)
 	})
 	t.Run("L5 暂停中补取失败", func(t *testing.T) {
-		r := newStateReplay("22.82", flags(0, 3, T+100, 4))
-		r.fills = []replayFill{fill(coastLyrics(), false, 4, true, T+500, 0)}
-		fillRun(r, fillAt, 100, T+3500, at)
+		r := newStateReplay(t, "22.82", flags(0, 3, T+100, 4))
+		fill(r, T+500, replayTry{lrcErr: true, fetchMs: 100})
+		r.run(0, T+3500, tick, at)
 		expectFrom(t, r, T, "all pause")
 	})
 	t.Run("L6 补发之后读数补写：无事件", func(t *testing.T) {
-		r := newStateReplay("22.82", flags(0, 3, T+100, 4))
-		r.fills = []replayFill{fill(coastLyrics(), true, 4, true, T+500, 0)}
-		fillRun(r, fillAt, 100, T+3500, segs(playTo(t, "A", 80000, T), seg{T, "P", 0, false}, seg{T + 2900, "P", 116, false}))
+		r := newStateReplay(t, "22.82", flags(0, 3, T+100, 4))
+		fill(r, T+500, replayTry{lines: coastLyrics(), fetchMs: 100})
+		r.run(0, T+3500, tick, segs(playTo(t, "A", 80000, T), seg{T, "P", 0, false}, seg{T + 2900, "P", 116, false}))
 		expectFrom(t, r, T, "all pause all pause lu0")
-		if r.badAt != -1 {
-			t.Errorf("判不可信的拍 %d，期望没有", r.badAt)
-		}
-	})
-	t.Run("L7 补发早于取封面", func(t *testing.T) {
-		r := newStateReplay("22.82", flags(0, 3, T+100, 4))
-		r.fills = []replayFill{fill(coastLyrics(), true, 4, true, T+500, 5000)}
-		fillRun(r, fillAt, 100+5000, T+8000, at)
-		evs := expectFrom(t, r, T, "all pause all pause lu0")
-		if evs[3].at != evs[2].at || evs[4].at != evs[2].at+5000 {
-			t.Fatalf("补取的 all 在 %dms、补发的 pause 在 %dms、其后的行在 %dms：补发应与 all 同一墙钟、早于取封面的 5000ms",
-				evs[2].at, evs[3].at, evs[4].at)
+		if r.badAt() != -1 {
+			t.Errorf("判不可信的拍 %d，期望没有", r.badAt())
 		}
 	})
 }
@@ -1222,16 +1183,17 @@ func TestReplayPlayStateRepauseAfterLyrics(t *testing.T) {
 func TestReplayPlayStatePollInterval(t *testing.T) {
 	moving := segs(seg{0, "A", 50000, true})
 	slow := func(st func(int) (uint32, bool), poll int) *replay {
-		r := newStateReplay("22.82", st)
+		r := newStateReplay(t, "22.82", st)
 		r.poll = msd(poll)
 		return r
 	}
+	// #220：取词结果在认领后一拍（1000）落地，此时仍按标志在暂停中（锚点 51.0），all_lyrics 之后补发同位置的 pause（设计 §6.8）。
 	t.Run("Q1 轮询 1000 ms，垃圾恒 4", func(t *testing.T) {
 		r := slow(flags(0, 4), 1000)
 		r.run(0, 6000, 1000, moving)
-		expectPR(t, r, 0, pr{"pause", 0, 50}, pr{"resume", 2000, 52})
-		if r.badAt != 2000 {
-			t.Errorf("判不可信的拍 %d，期望 2000", r.badAt)
+		expectPR(t, r, 0, pr{"pause", 0, 50}, pr{"pause", 1000, 51}, pr{"resume", 2000, 52})
+		if r.badAt() != 2000 {
+			t.Errorf("判不可信的拍 %d，期望 2000", r.badAt())
 		}
 	})
 	t.Run("Q2 同 Q1，第二次变化的拍延迟", func(t *testing.T) {
@@ -1239,8 +1201,8 @@ func TestReplayPlayStatePollInterval(t *testing.T) {
 			r := slow(flags(0, 4), 1000)
 			r.run(0, 1000, 1000, moving)
 			r.run(c.late, c.late+3000, 1000, moving)
-			if r.badAt != c.bad {
-				t.Errorf("第二次变化在 %dms：判不可信的拍 %d，期望 %d", c.late, r.badAt, c.bad)
+			if r.badAt() != c.bad {
+				t.Errorf("第二次变化在 %dms：判不可信的拍 %d，期望 %d", c.late, r.badAt(), c.bad)
 			}
 		}
 	})
@@ -1249,8 +1211,8 @@ func TestReplayPlayStatePollInterval(t *testing.T) {
 		r.run(0, 13000, 1000, segs(seg{0, "A", 50000, true}, seg{5000, "A", 55000, false}, seg{7400, "A", 55116, false},
 			seg{11000, "A", 56200, true}))
 		expectPR(t, r, 0, pr{"pause", 5000, 55}, pr{"resume", 10000, 55.116})
-		if r.badAt != -1 {
-			t.Errorf("判不可信的拍 %d，期望没有", r.badAt)
+		if r.badAt() != -1 {
+			t.Errorf("判不可信的拍 %d，期望没有", r.badAt())
 		}
 	})
 	t.Run("Q4 轮询 1000 ms，换歌起步停顿", func(t *testing.T) {
@@ -1278,12 +1240,12 @@ func TestReplayPlayStatePollInterval(t *testing.T) {
 			for _, step := range []int{1500, 2000} {
 				var evs [2][]replayEvent
 				for i, st := range []func(int) (uint32, bool){in.st, nil} {
-					r := newStateReplay("22.82", st)
+					r := newStateReplay(t, "22.82", st)
 					r.poll = msd(step)
 					r.run(0, in.to, step, in.at)
-					evs[i] = r.evs
+					evs[i] = r.events()
 				}
-				if !slices.Equal(evs[0], evs[1]) {
+				if !sameEvents(evs[0], evs[1]) {
 					t.Errorf("%s、拍长 %d：设 stateAt\n  %v\n不设\n  %v", in.name, step, evs[0], evs[1])
 				}
 			}
@@ -1292,15 +1254,15 @@ func TestReplayPlayStatePollInterval(t *testing.T) {
 	t.Run("Q6 默认轮询，垃圾恒 4，一拍阻塞", func(t *testing.T) {
 		at := segs(seg{0, "A", 50000, false}, seg{300, "A", 50300, false}, seg{600, "A", 50600, false},
 			seg{900, "A", 50900, false}, seg{1200, "A", 51200, true})
-		r := newStateReplay("22.82", flags(0, 4))
+		r := newStateReplay(t, "22.82", flags(0, 4))
 		r.run(0, 310, tick, at)
 		r.tick(1600, "A", 50600)
-		if r.badAt != -1 {
+		if r.badAt() != -1 {
 			t.Fatalf("1600 那一拍距上一次变化 1290ms，不应判不可信")
 		}
 		r.run(1631, 3000, tick, at)
-		if r.badAt != 1631 {
-			t.Fatalf("判不可信的拍 %d，期望 1631", r.badAt)
+		if r.badAt() != 1631 {
+			t.Fatalf("判不可信的拍 %d，期望 1631", r.badAt())
 		}
 	})
 }
@@ -1334,8 +1296,8 @@ func TestReplayPlayStateUnknownSameAsBefore(t *testing.T) {
 		}
 		r0 := runStateCase(t, c, nil)
 		for _, k := range consts {
-			if r := runStateCase(t, c, flags(0, k)); !slices.Equal(r.evs, r0.evs) {
-				t.Errorf("%s 配常值 %d：\n  得到 %v\n  不设 stateAt %v", c.name, k, r.evs, r0.evs)
+			if r := runStateCase(t, c, flags(0, k)); !sameEvents(r.events(), r0.events()) {
+				t.Errorf("%s 配常值 %d：\n  得到 %v\n  不设 stateAt %v", c.name, k, r.events(), r0.events())
 			}
 		}
 	}
@@ -1346,10 +1308,10 @@ func TestReplayPlayStateUnknownSameAsBefore(t *testing.T) {
 func TestReplayPlayStateRecordedSwitch(t *testing.T) {
 	const T = sT
 	at := segs(playTo(t, "A", 80000, T), seg{T, "A", 0, false}, seg{T + 61, "B", 0, false}, seg{T + 2018, "B", 1671, true})
-	r := newReplay(-0.4, zeroSongs())
+	r := newReplay(t, -0.4, zeroSongs())
 	r.run(0, T+3000, tick, at)
 	expectPR(t, r, T, pr{"pause", T + 1085, 0}, pr{"resume", firstTick(T + 2018), 1.671 + float32(firstTick(T+2018)-T-2018)/1000})
-	r = newStateReplay("22.82", flags(0, 3, T+61, 2, T+261, 3))
+	r = newStateReplay(t, "22.82", flags(0, 3, T+61, 2, T+261, 3))
 	r.run(0, T+3000, tick, at)
 	expectPR(t, r, T)
 }
@@ -1360,12 +1322,12 @@ func TestReplayPlayStateRecordedSwitch(t *testing.T) {
 // 变异自证（均实测）：暂停时仍经 resumeGate，本例照绿（补写 +116 不足 500 ms，resumeGate 也只记待确认）；乙改为
 // 一次变化即触发，本例红（补写那一拍判不可信，恢复推到读数起步）。
 func TestReplayPlayStatePauseTail(t *testing.T) {
-	r := newReplay(0, tailSongs)
+	r := newReplay(t, 0, tailSongs)
 	r.spec, r.stateAt = knownVersions["22.82"].PlayState, flags(0, 3, 1500, 4, 5500, 3)
 	r.run(0, 8000, 30, sampled("Y", tailPause1...))
-	r.expectShape(t, "all lu0 pause resume")
+	r.expectShape(t, "all all lu0 pause resume") // #220：认领拍只发空的 all_lyrics，歌词与第 0 行在下一拍（设计 §6.8）
 	expectPR(t, r, 0, pr{"pause", 1500, 55.363}, pr{"resume", 5520, 55.479})
-	r = newReplay(0, tailSongs)
+	r = newReplay(t, 0, tailSongs)
 	r.run(0, 8000, 30, sampled("Y", tailPause1...))
 	expectPR(t, r, 0, pr{"pause", 2460, 55.363}, pr{"resume", 6390, 56.616})
 }
@@ -1373,7 +1335,7 @@ func TestReplayPlayStatePauseTail(t *testing.T) {
 // ---------------------------------------------------------------- 接线门禁（§7.4）
 
 // playStateWiringProblems 按设计 §7.4 检查 src（qqmusic.go 的源码）里 runSession 的接线形状，返回发现的问题，每条以
-// 对应的条目字母开头（「a: …」）。runSession 要真进程、没有离线夹具；判定本身由回放与 judgeTick 的用例守，这里只查
+// 对应的条目字母开头（「a: …」）。判定本身由回放（#220 起在真 runSession 上跑）与 judgeTick 的用例守，这里只查
 // 接线。找不到 runSession 或任一锚点时自报失效。
 func playStateWiringProblems(src string) []string {
 	fset := token.NewFileSet()
@@ -1591,9 +1553,9 @@ func playStateWiringProblems(src string) []string {
 	})
 
 	// d：playback_pause 只在 v.pause 体里直接发出。暂停中补发只经 p.emitFrozenPause（#218 变基后补取与播放中换词共用一处，
-	// 入队失败每拍再试），补发处至多一处（没有时由 g 报出）：条件为 isPaused、体内调用它的 if（在 showLyrics 里）；另可在
-	// 暂停中跳转的补发处（if v.pausedSeek，第 5 轮，形状由 m 查）与入队失败的再试处（if repausePending && isPaused）调用。
-	// 补发处连同它所在的块记下，g 要求发出歌词的调用也在这个块里（同一条路径上）。
+	// 入队失败每拍再试），补发处至多两处（没有时由 g 报出）：条件为 isPaused、体内调用它的 if，在 showLyrics 与时长补发
+	// resendDuration（#277）里各一；另可在暂停中跳转的补发处（if v.pausedSeek，第 5 轮，形状由 m 查）与入队失败的再试处
+	// （if repausePending && isPaused）调用。补发处连同它所在的块记下，g 要求发出歌词的调用也在这个块里（同一条路径上）。
 	type repauseAt struct {
 		ifs    *ast.IfStmt
 		parent *ast.BlockStmt
@@ -1623,8 +1585,8 @@ func playStateWiringProblems(src string) []string {
 		}
 		return true
 	})
-	if len(repause) > 1 {
-		probs = append(probs, fmt.Sprintf("d: 暂停中补发应只有一处 if isPaused { … p.emitFrozenPause(…) … }，实得 %d 处", len(repause)))
+	if len(repause) > 2 {
+		probs = append(probs, fmt.Sprintf("d: 暂停中补发应至多两处 if isPaused { … p.emitFrozenPause(…) … }（showLyrics、时长补发），实得 %d 处", len(repause)))
 	}
 	for _, c := range callsIn(fn.Body, isPauseEmit) {
 		if !within(c, pauseIf.Body) {
@@ -1658,53 +1620,40 @@ func playStateWiringProblems(src string) []string {
 		probs = append(probs, "e: if v.resume 体里应有 anchorTime = sampleTime")
 	}
 
-	// f：两处重读的采用分支都把 meta.PlayState、meta.PlayStateOK 换成 fresh 的。
-	var rereadIfs []*ast.IfStmt
+	// f：取词之后不再重读（#220 删去 rereadSameSong 的两处重读）：runSession 里不引用 rereadSameSong。播放状态标志只取拍首的读数，
+	// 与进度同一时刻（#172）。
 	ast.Inspect(fn.Body, func(x ast.Node) bool {
-		if ifs, ok := x.(*ast.IfStmt); ok {
-			if c, ok := ifs.Cond.(*ast.CallExpr); ok && callName(c) == "rereadSameSong" {
-				rereadIfs = append(rereadIfs, ifs)
-			}
+		if id, ok := x.(*ast.Ident); ok && id.Name == "rereadSameSong" {
+			probs = append(probs, fmt.Sprintf("f: 第 %d 行引用了 rereadSameSong（取词之后的重读已随 #220 删去）", fset.Position(id.Pos()).Line))
 		}
 		return true
 	})
-	if len(rereadIfs) != 2 {
-		probs = append(probs, fmt.Sprintf("f: 应有两处以 rereadSameSong 为条件的重读，实得 %d", len(rereadIfs)))
-	}
-	for _, ifs := range rereadIfs {
-		pairs := map[string]bool{}
-		ast.Inspect(ifs.Body, func(x ast.Node) bool {
-			if as, ok := x.(*ast.AssignStmt); ok && len(as.Lhs) == len(as.Rhs) {
-				for i := range as.Lhs {
-					pairs[types.ExprString(as.Lhs[i])+"="+types.ExprString(as.Rhs[i])] = true
-				}
-			}
-			return true
-		})
-		for _, w := range []string{"meta.PlayState=fresh.PlayState", "meta.PlayStateOK=fresh.PlayStateOK"} {
-			if !pairs[w] {
-				probs = append(probs, fmt.Sprintf("f: 第 %d 行的重读采用时没有 %s", fset.Position(ifs.Pos()).Line, w))
-			}
-		}
-	}
 
-	// g：换歌分支之外每处发出 all_lyrics（补取块与播放中换词都经 showLyrics，#218）之后、按源码次序的下一处同步请求之前，
-	// 同一条路径上（补发所在的块包含发出处）有 if isPaused { … p.emitFrozenPause(…) … }。showLyrics 定义在轮询循环之前，
-	// 它里面的补发在源码上即早于补取块其后的取封面地址；补取块须经 showLyrics 或直接发出歌词，否则自报失效。
+	// g：换歌分支之外每处发出 all_lyrics（取词结果落地与播放中换词都经 showLyrics，#218、#220；时长补发经 resendDuration，以
+	// TryEmit 发，#277）之后、按源码次序的下一处同步的内存读取之前，同一条路径上（补发所在的块包含发出处）有
+	// if isPaused { … p.emitFrozenPause(…) … }。showLyrics 与 resendDuration 定义在轮询循环之前，其中的补发在源码上即早于其后的
+	// 读取；landFetch 须经 showLyrics 发出歌词，否则自报失效。
 	syncCalls := callsIn(fn.Body, func(c *ast.CallExpr) bool {
 		switch callName(c) {
-		case "fetchLRC", "fetchCoverURL", "FindSongMid", "ReadAllMetadata":
+		case "FindSongMid", "FindCookie", "ReadAllMetadata":
 			return true
 		}
 		return false
 	})
 	isLyricsEmit := func(c *ast.CallExpr) bool {
 		fun := types.ExprString(c.Fun)
-		return fun == "p.emitNoLyrics" || fun == "p.Emit" && len(c.Args) > 0 && types.ExprString(c.Args[0]) == "player.EventAllLyrics"
+		return fun == "p.emitNoLyrics" ||
+			(fun == "p.Emit" || fun == "p.TryEmit") && len(c.Args) > 0 && types.ExprString(c.Args[0]) == "player.EventAllLyrics"
+	}
+	var land *ast.FuncLit
+	for _, s := range fn.Body.List {
+		if as, ok := s.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 && types.ExprString(as.Lhs[0]) == "landFetch" {
+			land, _ = as.Rhs[0].(*ast.FuncLit)
+		}
 	}
 	emits := callsIn(fn.Body, func(c *ast.CallExpr) bool { return isLyricsEmit(c) && !within(c, switchIf.Body) })
-	if len(emits) == 0 || len(callsIn(fillIf, isLyricsEmit))+len(callsIn(fillIf, funIs("showLyrics"))) == 0 {
-		probs = append(probs, "g: 换歌分支之外或补取块里没找到发出 all_lyrics 的调用 —— 门禁失效")
+	if len(emits) == 0 || land == nil || len(callsIn(land, funIs("showLyrics"))) == 0 {
+		probs = append(probs, "g: 换歌分支之外没找到发出 all_lyrics 的调用，或 landFetch 里没找到 showLyrics —— 门禁失效")
 	}
 	for _, e := range emits {
 		next := token.NoPos
@@ -1736,10 +1685,10 @@ func playStateWiringProblems(src string) []string {
 		probs = append(probs, "i: if v.flash > 0 体里应有 log.Detail")
 	}
 
-	// k（#227，设计 §6.10）：补取块恰有一处 switch backfill.next(time.Now(), isPaused)，没有 default；取词与扫描只在只列
-	// backfillRetry 的子句里；lyricsPending = false 在补取块里只在 backfillGiveUp 子句与取词成功处；截止与节流不在
-	// runSession 里另写（不出现 lyricRetryInterval、pendingDeadline、lastRetry，不访问 backfill 的字段，lyricRetryWindow
-	// 只作放弃时日志的参数：log.Warn，来源为本地文件关联的歌词时 log.Detail，#218）。
+	// k（#227，设计 §6.10）：补取块恰有一处 switch backfill.next(time.Now(), isPaused)，没有 default；发起补取尝试（jobs.start）与
+	// 扫描（FindSongMid、FindCookie）只在只列 backfillRetry 的子句里（#220）；lyricsPending = false 在补取块里只在 backfillGiveUp
+	// 子句（取词成功改在 landFetch 里置假）；截止与节流不在 runSession 里另写（不出现 lyricRetryInterval、pendingDeadline、
+	// lastRetry，不访问 backfill 的字段，lyricRetryWindow 只作放弃时日志的参数：log.Warn，来源为本地文件关联的歌词时 log.Detail，#218）。
 	inside := func(n, m ast.Node) bool { return n.Pos() >= m.Pos() && n.End() <= m.End() }
 	inCase := func(n ast.Node, cc *ast.CaseClause) bool { return cc != nil && inside(n, cc) }
 	var bswitch []*ast.SwitchStmt
@@ -1779,32 +1728,22 @@ func playStateWiringProblems(src string) []string {
 		case "FindSongMid", "FindCookie", "fetchLRC", "fetchCoverURL":
 			return true
 		}
-		return false
+		return types.ExprString(c.Fun) == "jobs.start"
 	}) {
 		if !inCase(c, retryCC) {
-			probs = append(probs, fmt.Sprintf("k: 第 %d 行的 %s 不在 case backfillRetry 子句里", fset.Position(c.Pos()).Line, callName(c)))
+			probs = append(probs, fmt.Sprintf("k: 第 %d 行的 %s 不在 case backfillRetry 子句里", fset.Position(c.Pos()).Line, types.ExprString(c.Fun)))
 		}
 	}
-	var fetchOK []*ast.IfStmt // 取词成功处：case backfillRetry 里条件为 ferr == nil 的 if
-	if retryCC != nil {
-		ast.Inspect(retryCC, func(x ast.Node) bool {
-			if ifs, ok := x.(*ast.IfStmt); ok && types.ExprString(ifs.Cond) == "ferr == nil" {
-				fetchOK = append(fetchOK, ifs)
-			}
-			return true
-		})
+	if retryCC != nil && len(callsIn(retryCC, funIs("jobs.start"))) != 1 {
+		probs = append(probs, "k: case backfillRetry 子句里应恰有一处 jobs.start（编号就绪即发起补取尝试）")
 	}
 	ast.Inspect(fillIf, func(x ast.Node) bool {
 		as, ok := x.(*ast.AssignStmt)
 		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || types.ExprString(as.Lhs[0]) != "lyricsPending" || types.ExprString(as.Rhs[0]) != "false" {
 			return true
 		}
-		ok = inCase(as, giveUpCC)
-		for _, ifs := range fetchOK {
-			ok = ok || within(as, ifs.Body)
-		}
-		if !ok {
-			probs = append(probs, fmt.Sprintf("k: 第 %d 行的 lyricsPending = false 不在 case backfillGiveUp 子句或取词成功处", fset.Position(as.Pos()).Line))
+		if !inCase(as, giveUpCC) {
+			probs = append(probs, fmt.Sprintf("k: 第 %d 行的 lyricsPending = false 不在 case backfillGiveUp 子句（取词成功在 landFetch 里置假）", fset.Position(as.Pos()).Line))
 		}
 		return true
 	})
@@ -1982,6 +1921,10 @@ func playStateWiringProblems(src string) []string {
 // if v.pause 之前或入队失败的再试之后，本例以 m 报出；块里加 isPaused = true，m 与 c 报出；块里改用 p.Emit 直接发
 // playback_pause，m 与 d 报出；删去 if v.pausedSeek 块，m 报出；后两种 assocwiring_test.go 的赋值计数也红。回放与
 // judgeTick 的用例全绿（下一条里依赖同一处原文的自测随之自报失效）。
+//
+// #220（换歌拍与补取块改为异步取词、取封面）之后：f 改为 runSession 不引用 rereadSameSong（取词之后的两处重读删去，以重读为锚的
+// 三种改写随之删去）；g 的同步调用改为 FindSongMid、FindCookie、ReadAllMetadata，取词结果落地（landFetch）经 showLyrics 发出；
+// k 改查 jobs.start 与扫描只在 case backfillRetry 里，lyricsPending = false 在补取块里只在 case backfillGiveUp。
 func TestRunSessionPlayStateWiring(t *testing.T) {
 	if probs := playStateWiringProblems(readQQMusicSource(t)); len(probs) > 0 {
 		t.Fatalf("runSession 的 #172 接线不符：\n  %s", strings.Join(probs, "\n  "))
@@ -2009,14 +1952,14 @@ func TestPlayStateWiringCatchesKnownHoles(t *testing.T) {
 		callHead   = "\t\tjudge, v = judgeTick("
 		changeHead = "\t\t// --- 快速计时器锚点更新 + seek 检测 ---\n"
 		interpHead = "\t\t// --- 本地时钟插值 ---\n"
-		reread     = "meta.PlayState, meta.PlayStateOK = fresh.PlayState, fresh.PlayStateOK"
-		// 暂停中补发：#218 变基后只在 showLyrics 里一处，补取与播放中换词共用
+		// 暂停中补发：#218 变基后只在 showLyrics 里一处，取词结果落地（#220 起）与播放中换词共用。#277 的时长补发 resendDuration
+		// 在其后另有与 repause、repauseOne、allEmitEnd 相同的原文；改写只替换第一处，即 showLyrics 的。
 		repause    = "\t\tif isPaused {\n\t\t\trepausePos = pos\n\t\t\trepausePending = !p.emitFrozenPause(repausePos, currentDurationSec)\n\t\t}\n"
 		repauseOne = "\t\t\trepausePos = pos\n\t\t\trepausePending = !p.emitFrozenPause(repausePos, currentDurationSec)\n"
-		coverLine  = "\t\tcoverURL, det := fetchCoverURL(sid, smid)\n"
+		fillCookie = "\t\t\t\t\tcookie := mem.FindCookie()\n"                // 补取块发起补取尝试之前的读 cookie
 		allEmitEnd = "\t\t\t\tCount: len(items), Lyrics: items,\n\t\t\t})\n" // showLyrics 里有歌词一支的 all_lyrics
-		fillShow   = "\t\t\t\t\t\tshowLyrics(shown, float32(meta.ProgressMs)/1000.0, sampleTime)\n"
-		fillRaw    = "\t\t\t\t\t\tlyricSt.setOnlineRaw(lines)\n"
+		landShow   = "\t\t\tshowLyrics(shown, float32(anchorProgressMs)/1000.0, anchorTime)\n"
+		landRaw    = "\t\tlyricSt.setOnlineRaw(m.lines)\n"
 		tickShow   = "\t\t\tshowLyrics(lines, float32(anchorProgressMs)/1000.0, anchorTime)\n"
 		sampleHead = "\t\t// 位置采样"
 		resumeHead = "\t\t\tisPaused = false\n\t\t\trepausePending = false\n\t\t\tanchorTime = sampleTime\n" // 只在 if v.resume 体里是这个次序
@@ -2026,6 +1969,7 @@ func TestPlayStateWiringCatchesKnownHoles(t *testing.T) {
 		giveUpCase   = "\t\t\tcase backfillGiveUp:\n"
 		retryBody    = "\t\t\t\tretryCount++\n"
 		claimArm     = "\t\t\t\tbackfill.arm(time.Now())\n"
+		claimArmAt   = "\t\t\t\tlyricSt.refresh(assocKey.hasIDs(), offsetSec)\n" // 换歌分支编号缺位一支：其后第一处 claimArm 是认领处的
 		resumeArm    = "backfill.arm(sampleTime)"
 		// 第 5 轮的暂停中跳转（m）
 		seekGuard   = "\t\t\t\tif !isPaused {\n"
@@ -2085,6 +2029,16 @@ func TestPlayStateWiringCatchesKnownHoles(t *testing.T) {
 	moveRepause := func(to func(string) string) func(string) string {
 		return func(s string) string { return to(strings.Replace(s, repause, "", 1)) }
 	}
+	// atClaim 只改写换歌分支编号缺位一支（claimArmAt 之后）的部分：landFetch 的封面结果一支也有同样缩进的 backfill.arm，且在前。
+	atClaim := func(f func(string) string) func(string) string {
+		return func(s string) string {
+			i := strings.Index(s, claimArmAt)
+			if i < 0 {
+				return s
+			}
+			return s[:i] + f(s[i:])
+		}
+	}
 	cases := []struct {
 		name   string
 		want   string // 应由哪一条报出（问题的前缀）
@@ -2106,29 +2060,26 @@ func TestPlayStateWiringCatchesKnownHoles(t *testing.T) {
 		{"直接调 resume.observe", "b:", interpHead, insertBefore(interpHead, "\t\t_ = judge.resume.observe(step, sampleTime, time.Second)\n")},
 		{"直接调 classify", "b:", interpHead, insertBefore(interpHead, "\t\t_ = mem.Offsets().PlayState.classify(meta.PlayState)\n")},
 		{"isPaused 在别处被赋值", "c:", "\t\t\t\t\tresumeEmitted = true\n", insertAfter("\t\t\t\t\tresumeEmitted = true\n", "\t\t\t\t\tisPaused = false\n")},
-		{"补取块另发 playback_pause", "d:", fillRaw, insertAfter(fillRaw, "\t\t\t\t\t\tp.Emit(player.EventPlaybackPause, nil)\n")},
+		{"落地另发 playback_pause", "d:", landRaw, insertAfter(landRaw, "\t\tp.Emit(player.EventPlaybackPause, nil)\n")},
 		{"补发改用 Emit 直接发（不再试）", "d:", repauseOne,
 			replace(repauseOne, "\t\t\trepausePos = pos\n\t\t\tp.Emit(player.EventPlaybackPause, &player.PlaybackTimeInfo{Position: pos, Progress: prog})\n")},
 		{"补发改用 TryEmit 直接发", "d:", repauseOne,
 			replace(repauseOne, "\t\t\trepausePos = pos\n\t\t\trepausePending = !p.TryEmit(player.EventPlaybackPause, &player.PlaybackTimeInfo{Position: pos})\n")},
-		{"补取块另加一处补发", "d:", fillShow, insertAfter(fillShow, "\t\t\t\t\t\tif isPaused {\n\t\t\t\t\t\t\t_ = p.emitFrozenPause(0, currentDurationSec)\n\t\t\t\t\t\t}\n")},
+		{"落地另加一处补发", "d:", landShow, insertAfter(landShow, "\t\t\tif isPaused {\n\t\t\t\t_ = p.emitFrozenPause(0, currentDurationSec)\n\t\t\t}\n")},
 		{"在补发处与再试处之外经 emitFrozenPause 发", "d:", interpHead, insertBefore(interpHead, "\t\t_ = p.emitFrozenPause(0, currentDurationSec)\n")},
 		{"判恢复不重锚 anchorTime", "e:", resumeHead, replace(resumeHead, "\t\t\tisPaused = false\n\t\t\trepausePending = false\n")},
-		{"认领处的重读不换标志", "f:", reread, replace(reread, "_ = fresh")},
-		{"补取处的重读不换标志", "f:", reread, func(s string) string {
-			i := strings.LastIndex(s, reread)
-			return s[:i] + "_ = fresh" + s[i+len(reread):]
-		}},
-		{"重读只换 PlayState、不换 PlayStateOK", "f:", reread, replace(reread, "meta.PlayState = fresh.PlayState")},
+		{"补取块放回取词之后的重读", "f:", fillCookie, insertAfter(fillCookie,
+			"\t\t\t\t\tif fresh, rerr := mem.ReadAllMetadata(); rereadSameSong(fresh, rerr, lastName, lastMemProgress) {\n"+
+				"\t\t\t\t\t\tmeta.PlayState, meta.PlayStateOK = fresh.PlayState, fresh.PlayStateOK\n\t\t\t\t\t}\n")},
 		{"去掉补发", "g:", repause, replace(repause, "")},
-		{"补发挪到 fetchCoverURL 之后", "g:", repause, moveRepause(insertAfter(coverLine, repause))},
+		{"补发挪到补取块的 FindCookie 之后", "g:", repause, moveRepause(insertAfter(fillCookie, repause))},
 		{"补发挪到行匹配之后", "g:", repause, moveRepause(insertBefore(sampleHead, repause))},
 		{"补发条件去掉 isPaused", "g:", repause, replace(repause, strings.Replace(repause, "if isPaused {", "if true {", 1))},
 		{"拆开两条路径时漏掉无歌词一条", "g:", allEmitEnd, moveRepause(insertAfter(allEmitEnd, repause))},
-		{"补取块绕过 showLyrics 直接发歌词", "g:", fillShow, replace(fillShow,
-			"\t\t\t\t\t\tp.Emit(player.EventAllLyrics, &player.AllLyricsData{Title: currentTitle, Position: 0})\n")},
+		{"落地绕过 showLyrics 直接发歌词", "g:", landShow, replace(landShow,
+			"\t\t\tp.Emit(player.EventAllLyrics, &player.AllLyricsData{Title: currentTitle, Position: 0})\n")},
 		{"播放中换词绕过 showLyrics 直接发歌词", "g:", tickShow, replace(tickShow, "\t\t\tp.emitNoLyrics(currentTitle, currentDurationSec, 0, 0, \"\")\n")},
-		{"补取块不再发歌词（锚点）", "g:", fillShow, replace(fillShow, "")},
+		{"落地不再发歌词（锚点）", "g:", landShow, replace(landShow, "")},
 		{"认领不复位 judge.resume", "h:", "judge.resume.reset()", replace("judge.resume.reset()", "_ = judge")},
 		{"核对触发不 Warn", "i:", `log.Warn("QQ Music reports`, func(s string) string {
 			return strings.ReplaceAll(s, `log.Warn("QQ Music reports`, `log.Info("QQ Music reports`)
@@ -2142,12 +2093,13 @@ func TestPlayStateWiringCatchesKnownHoles(t *testing.T) {
 		{"backfillHold 子句放弃（修复之前的行为）", "k:", retryCase, insertBefore(retryCase, "\t\t\tcase backfillHold:\n\t\t\t\tlyricsPending = false\n")},
 		{"重试体另按 lastRetry 节流", "k:", retryBody, insertBefore(retryBody,
 			"\t\t\t\tif time.Since(backfill.lastRetry) < lyricRetryInterval {\n\t\t\t\t\tbreak\n\t\t\t\t}\n")},
-		{"认领处另记截止", "k:", claimArm, insertAfter(claimArm, "\t\t\t\tpendingDeadline = time.Now().Add(8 * time.Second)\n")},
-		{"认领处直接改窗口的截止", "k:", claimArm, insertAfter(claimArm, "\t\t\t\tbackfill.deadline = backfill.deadline.Add(8 * time.Second)\n")},
+		{"认领处另记截止", "k:", claimArmAt, atClaim(insertAfter(claimArm, "\t\t\t\tpendingDeadline = time.Now().Add(8 * time.Second)\n"))},
+		{"认领处直接改窗口的截止", "k:", claimArmAt, atClaim(insertAfter(claimArm, "\t\t\t\tbackfill.deadline = backfill.deadline.Add(8 * time.Second)\n"))},
+		{"补取块发起补取尝试挪出 case backfillRetry", "k:", backfillHead, insertBefore(backfillHead, "\t\t\tjobs.start(ctx, fetchOrigin{fill: true}, \"\")\n")},
 		{"补取块另按 lyricRetryWindow 比较", "k:", giveUpCase, insertAfter(giveUpCase,
 			"\t\t\t\tif time.Since(sampleTime) < lyricRetryWindow {\n\t\t\t\t\tbreak\n\t\t\t\t}\n")},
 		{"判恢复不重设补取窗口", "l:", resumeArm, replace(resumeArm, "_ = sampleTime")},
-		{"认领处不开补取窗口", "l:", claimArm, replace(claimArm, "\t\t\t\t_ = time.Now()\n")},
+		{"认领处不开补取窗口", "l:", claimArmAt, atClaim(replace(claimArm, "\t\t\t\t_ = time.Now()\n"))},
 		{"seek 的 playback_resume 不收进 if !isPaused（第 4 轮的写法）", "m:", seekResume, replace(seekResume, seekRound4)},
 		{"收进的 if 条件改为 isPaused", "m:", seekGuard, replace(seekGuard, "\t\t\t\tif isPaused {\n")},
 		{"收进的 if 条件改为 true", "m:", seekGuard, replace(seekGuard, "\t\t\t\tif true {\n")},

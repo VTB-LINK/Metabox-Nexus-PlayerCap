@@ -1105,9 +1105,14 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			}
 		case pollNone:
 			offsetChanged := pl.hasMemoryLyric && pl.lyricOffsetMs != currentLyricOffsetMs
-			if pl.hasMemoryLyric && unassociated {
+			// HasMemoryLyric 与 MemoryNoLyric 都只由内存读取者在快照不处于取消关联时发出，表明酷狗已不再取消关联。
+			// MemoryNoLyric 一项覆盖换歌屏障拦不住而误收上一首取消状态、新歌随后为搜词中的空 CLyric 或判定无词的情形：
+			// 此时 local.cur 已为 0，不进撤销分支，不在这里解除就一直无词（设计 §6.4.4 KindNone 第 3 步，#260）。
+			lifted := false
+			if unassociated && (pl.hasMemoryLyric || pl.memoryNoLyric) {
 				unassociated = false
 				onlineJobs.attempted = false
+				lifted = true
 			}
 			if !unassociated && len(rawLines) > 0 {
 				if offsetChanged {
@@ -1130,6 +1135,11 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					if !onlineJobs.attempted {
 						onlineJobs.start(localCtx, lastHash, int(currentDurationSec*1000), currentName, currentSinger)
 					}
+				} else if lifted && pl.recoverOnline && !onlineJobs.attempted {
+					// 条件同撤销分支的 recoverOnline：在线歌曲取词，合 localNone 的本地无词文件只解除、保持无词。只在解除的
+					// 这一次：未经取消关联的歌换歌拍取词为空之后，PlayedAt 落盘等重发的 MemoryNoLyric 不再取词。
+					currentLyricOffsetMs = pl.lyricOffsetMs
+					onlineJobs.start(localCtx, lastHash, int(currentDurationSec*1000), currentName, currentSinger)
 				}
 			}
 		}

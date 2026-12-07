@@ -31,7 +31,8 @@ import (
 
 // TestCoverBase64OnlyViaCoverDataURI 全部播放器强制：拼 data URI 的字面量只在 player/cover.go。
 //
-// 变异自证：把 player/applemusic/applemusic.go 的 setCover 改回把原字节直接拼成 data URI 的旧写法即红。
+// 变异自证：把 player/applemusic/applemusic.go 的 runCoverJob（#110 之前这一步在 setCover 里）改回把原字节直接拼成
+// data URI 的旧写法即红。
 func TestCoverBase64OnlyViaCoverDataURI(t *testing.T) {
 	root, err := repoRoot()
 	if err != nil {

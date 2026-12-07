@@ -82,6 +82,77 @@ func Guard() {
 	panic(r) // 原样 re-panic —— 保持「进程死」的语义分毫不变
 }
 
+// recoveredTag 是 ReportRecovered 事件的标签名，值为调用方给的 site。
+const recoveredTag = "recovered_panic"
+
+// ReportRecovered 上报一个已被调用方本地 recover 的 panic，**不再抛出**（issue #121）。
+//
+// 只给音频子系统用：主服务侧的音频 goroutine 按设计本地 recover、不挂 Guard（AGENTS.md §1.2），为可降级的附加
+// 能力 re-panic 杀主进程就是直播事故。别处照旧用 Guard——「该崩还是崩」的理由见 Guard 的注释。
+//
+// 在被 defer 直接调用、且自己调了 recover() 的那个函数里调用它，r 为 recover() 的非 nil 返回值；site 是那个
+// goroutine 的稳定名字，进 recovered_panic 标签，并作去重的 key：
+//
+//	defer func() {
+//		if r := recover(); r != nil {
+//			log.Warn(...)
+//			telemetry.ReportRecovered("audio-demux", r)
+//		}
+//	}()
+//
+// 三条保证，调用方不必另加防护：
+//   - 不阻塞：事件与栈在调用方 goroutine 上同步组装（此时 panic 现场的帧还在栈上），发送交给另一个 goroutine；
+//     真实传输在 Flush 期间会等缓冲锁，序列化也在发送路径上，都不该落在音频 goroutine 的 recover 里。
+//   - 不抛出：上报自身的 panic 在这里接住、记日志——调用方已在 recover 之后，再抛就是没人接的新 panic。
+//   - 不刷屏：同一个 site 每进程只报一次（与 ReportOnce 共用去重表）。写 goroutine 每个连接一个，同一处 panic
+//     会随重连反复发生。
+//
+// 级别为 error 而不是 Guard 的 fatal：进程没死。不钉 fingerprint，与 Guard 一样按栈分组。
+func ReportRecovered(site string, r any) {
+	if !Enabled() {
+		return
+	}
+	defer func() {
+		if e := recover(); e != nil {
+			log.Warn("Failed to report the recovered panic (%s): %v", site, e)
+		}
+	}()
+	if !firstReport(recoveredTag + "." + site) {
+		return
+	}
+	hub := sentry.CurrentHub()
+	client := hub.Client()
+	if client == nil { // 注入了 DSN 但 Init 失败
+		return
+	}
+	err, ok := r.(error)
+	if !ok {
+		err = fmt.Errorf("%v", r) // 非 error 值不包装就没有 Exception，见 Guard
+	}
+	// 须在本函数体里直接调用：最内两帧因此恒为本函数与调用方的 recover 函数，下面按位置裁掉。
+	event := client.EventFromException(err, sentry.LevelError)
+	for i := range event.Exception {
+		st := event.Exception[i].Stacktrace
+		if st == nil {
+			continue
+		}
+		if n := len(st.Frames); n >= 2 && st.Frames[n-1].Module == guardModule && st.Frames[n-1].Function == "ReportRecovered" {
+			// 同 trimGuardFrame：最内层恒定会让不同位置的 panic 有塌进同一个 issue 的风险。
+			st.Frames = st.Frames[:n-2]
+		}
+	}
+	scope := hub.Scope().Clone()
+	scope.SetTag(recoveredTag, site)
+	go func() {
+		defer func() {
+			if e := recover(); e != nil {
+				log.Warn("Failed to report the recovered panic (%s): %v", site, e)
+			}
+		}()
+		client.CaptureEvent(event, nil, scope)
+	}()
+}
+
 // trimGuardFrame 裁掉栈最内层的 Guard 帧。
 //
 // # 为什么这帧非裁不可

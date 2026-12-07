@@ -167,7 +167,7 @@ func TestSpotifyRUMBlockedZeroPathAndFlagAbsent(t *testing.T) {
 	}
 }
 
-// TestSpotifyRUMThreeTierFetchAndLateTokenRetry 验证 L1/L2/L3 取词来源标识、late_token_retry、
+// TestSpotifyRUMThreeTierFetchAndLateTokenRetry 验证 L2/L3 取词来源标识（L1 Go 直取自 #264 起停用、不被调用）、late_token_retry、
 // 兼容信号、退出 FlushRUM 完成屏障与零敏感泄露。
 func TestSpotifyRUMThreeTierFetchAndLateTokenRetry(t *testing.T) {
 	col := startSpotifyRUMCollector(t)
@@ -181,25 +181,20 @@ func TestSpotifyRUMThreeTierFetchAndLateTokenRetry(t *testing.T) {
 		t.Fatalf("解析样本歌词失败: %v", err)
 	}
 
-	// L1 Go 直取命中
-	fetchLyricsDirect = func(string, string, string, string, time.Duration) (*lyric.Response, error) {
+	// L1 停用：直取的桩能给出歌词也不被调用。
+	directCalls := 0
+	fetchLyricsDirect = func(string, string, string, string, string, time.Duration) (*lyric.Response, error) {
+		directCalls++
 		return parsedResp, nil
 	}
-	lines1, _, _, _, src1 := fetchLyricsWithSource(context.Background(), &stubSpotifyLyricsClient{token: "Bearer SECRET_TOKEN_VALUE"}, "trk1")
-	if len(lines1) == 0 || src1 != "spotify_l1_go" {
-		t.Fatalf("L1 应返回 spotify_l1_go，实得 len=%d src=%q", len(lines1), src1)
-	}
 
-	// L2 页面 fetch 命中（L1 403）
-	fetchLyricsDirect = func(string, string, string, string, time.Duration) (*lyric.Response, error) {
-		return nil, errors.New("HTTP 403")
-	}
+	// L2 页面 fetch 命中
 	lines2, _, _, _, src2 := fetchLyricsWithSource(context.Background(), &stubSpotifyLyricsClient{
 		token:    "Bearer SECRET_TOKEN_VALUE",
 		pageBody: syncedJSON,
 	}, "trk2")
-	if len(lines2) == 0 || src2 != "spotify_l2_page" {
-		t.Fatalf("L2 应返回 spotify_l2_page，实得 len=%d src=%q", len(lines2), src2)
+	if len(lines2) == 0 || src2 != "spotify_l2_page" || directCalls != 0 {
+		t.Fatalf("L2 应返回 spotify_l2_page 且不调 L1，实得 len=%d src=%q L1 调用 %d 次", len(lines2), src2, directCalls)
 	}
 
 	// L3 页面缓存命中（无 token）
@@ -339,9 +334,9 @@ func (c *rumSessionStubClient) FetchViaPageCache(string) (string, error) {
 func TestSpotifyRUMUnsyncedAnd404NotMarkedPureMusic(t *testing.T) {
 	col := startSpotifyRUMCollector(t)
 
-	origFindPID, origFindCLI, origReadNP, origDirect := findMainPID, findCLI, readNowPlaying, fetchLyricsDirect
+	origFindPID, origFindCLI, origReadNP := findMainPID, findCLI, readNowPlaying
 	t.Cleanup(func() {
-		findMainPID, findCLI, readNowPlaying, fetchLyricsDirect = origFindPID, origFindCLI, origReadNP, origDirect
+		findMainPID, findCLI, readNowPlaying = origFindPID, origFindCLI, origReadNP
 	})
 	findMainPID = func() (int, error) { return 4242, nil }
 	findCLI = func() (string, error) { return `C:\fake\spotify_cli.exe`, nil }
@@ -349,27 +344,26 @@ func TestSpotifyRUMUnsyncedAnd404NotMarkedPureMusic(t *testing.T) {
 	cases := []struct {
 		name     string
 		trackID  string
-		direct   func() (*lyric.Response, error)
+		pageBody string
 		pageErr  error
 		wantPure bool
 	}{
 		{
 			name:     "UNSYNCED_not_pure",
 			trackID:  "trk_unsynced",
-			direct:   func() (*lyric.Response, error) { return mustParse(t, unsyncedBody), nil },
+			pageBody: unsyncedBody,
 			wantPure: false,
 		},
 		{
 			name:     "HTTP_404_not_pure",
 			trackID:  "trk_404",
-			direct:   func() (*lyric.Response, error) { return nil, httpErr(404, "direct 404") },
 			pageErr:  httpErr(404, "page 404"),
 			wantPure: false,
 		},
 		{
 			name:     "pure_music_hint_is_pure",
 			trackID:  "trk_hint",
-			direct:   func() (*lyric.Response, error) { return mustParse(t, hintBody), nil },
+			pageBody: hintBody,
 			wantPure: true,
 		},
 	}
@@ -379,18 +373,15 @@ func TestSpotifyRUMUnsyncedAnd404NotMarkedPureMusic(t *testing.T) {
 			readNowPlaying = func(string) (watchdog.NowPlaying, error) {
 				return watchdog.NowPlaying{URI: "spotify:track:" + tc.trackID, IsPlaying: true, HasTrack: true}, nil
 			}
-			fetchLyricsDirect = func(string, string, string, string, time.Duration) (*lyric.Response, error) {
-				return tc.direct()
-			}
-
 			p := New(0, 50)
 			client := &rumSessionStubClient{
 				snap: &cdp.Snapshot{
 					OK: true, Title: "Secret Spotify Song", Artists: []string{"Alice Spotify Singer"},
 					DurationMs: 200000, PositionMs: 1000, State: "playing",
 				},
-				token:   "Bearer SECRET_TOKEN_VALUE",
-				pageErr: tc.pageErr,
+				token:    "Bearer SECRET_TOKEN_VALUE",
+				pageBody: tc.pageBody,
+				pageErr:  tc.pageErr,
 			}
 
 			done := make(chan struct{})
@@ -448,17 +439,14 @@ func TestSpotifyRUMGateRejectsPostFlushAndWaitsInFlightRegister(t *testing.T) {
 	t.Run("Flush后runSession拒绝新会话且nil安全", func(t *testing.T) {
 		col := startSpotifyRUMCollector(t)
 
-		origFindPID, origFindCLI, origReadNP, origDirect := findMainPID, findCLI, readNowPlaying, fetchLyricsDirect
+		origFindPID, origFindCLI, origReadNP := findMainPID, findCLI, readNowPlaying
 		t.Cleanup(func() {
-			findMainPID, findCLI, readNowPlaying, fetchLyricsDirect = origFindPID, origFindCLI, origReadNP, origDirect
+			findMainPID, findCLI, readNowPlaying = origFindPID, origFindCLI, origReadNP
 		})
 		findMainPID = func() (int, error) { return 4242, nil }
 		findCLI = func() (string, error) { return `C:\fake\spotify_cli.exe`, nil }
 		readNowPlaying = func(string) (watchdog.NowPlaying, error) {
 			return watchdog.NowPlaying{URI: "spotify:track:trk_post_flush", IsPlaying: true, HasTrack: true}, nil
-		}
-		fetchLyricsDirect = func(string, string, string, string, time.Duration) (*lyric.Response, error) {
-			return mustParse(t, hintBody), nil
 		}
 
 		p := New(0, 50)
@@ -470,7 +458,8 @@ func TestSpotifyRUMGateRejectsPostFlushAndWaitsInFlightRegister(t *testing.T) {
 				OK: true, Title: "Secret Spotify Song", Artists: []string{"Alice Spotify Singer"},
 				DurationMs: 200000, PositionMs: 1000, State: "playing",
 			},
-			token: "Bearer SECRET_TOKEN_VALUE",
+			token:    "Bearer SECRET_TOKEN_VALUE",
+			pageBody: hintBody,
 		}
 		done := make(chan struct{})
 		go func() {

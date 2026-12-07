@@ -232,13 +232,15 @@ const (
 	pollNone                           // 其余 KindNone：供会话按设计 §6.4.4 解除取消关联、重算偏移或触发异步在线恢复
 )
 
-// localPoll 是播放中 poll 非阻塞收一条结果后的返回结构。
+// localPoll 是播放中 poll 非阻塞收一条结果后的返回结构。recoverOnline 是该结果之后可在线取词（不合 localNone），
+// pollRevokeMemNone 与 pollNone 都带；memoryNoLyric 只 pollNone 带，供会话解除误收的取消状态（设计 §6.4.4 KindNone 第 3 步）。
 type localPoll struct {
 	kind           pollKind
 	lines          []klyric.Line
 	src            assoc.Source
 	lyricOffsetMs  int
 	hasMemoryLyric bool
+	memoryNoLyric  bool
 	recoverOnline  bool
 }
 
@@ -254,6 +256,9 @@ type localPoll struct {
 //
 // 清词（设计 §6.7「播放中」）：非 HasMemoryLyric 且合 localNone，且当前歌词是换歌拍沿用的（carried）或采纳自本地
 // 而 PlayedAt 不同时，清零来源与沿用标记、记下新 PlayedAt 并返回 pollClearLocalNone。
+//
+// 其余 KindNone 返回 pollNone，带 MemoryNoLyric 与 recoverOnline（不合 localNone），会话据此解除误收的取消状态并
+// 决定是否在线取词（设计 §6.4.4 KindNone 第 3、5 步）。
 func (s *localSession) classify(hash string, res assoc.Result) localPoll {
 	s.note(res)
 	if s.r == nil || res.Hash != hash {
@@ -297,6 +302,8 @@ func (s *localSession) classify(hash string, res assoc.Result) localPoll {
 			kind:           pollNone,
 			lyricOffsetMs:  res.LyricOffsetMs,
 			hasMemoryLyric: res.HasMemoryLyric,
+			memoryNoLyric:  res.MemoryNoLyric,
+			recoverOnline:  !s.localNone(res),
 		}
 	}
 	return localPoll{}

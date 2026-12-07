@@ -10,7 +10,6 @@ package qqmusic
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -655,256 +654,6 @@ func TestAssoc248FuriganaInvariant(t *testing.T) {
 	})
 }
 
-// TestAssoc248BackfillCoverDeferredWhileUndecided 回归 Codex 审查 P2 反例：
-// 关联表含本地条目、无编号认领（t=0）后，补取编号与在线 0 行（t=100ms）快于首轮本地认定；若当拍立即同步调用阻塞 5s 的
-// fetchCoverURL，会阻塞轮询线程推迟 takeResult / expireWait 解除未决态（超出 1s 硬上界）。
-// 本测试以真实 assocReader、lyricState、takeResult 与 backfillCoverGate 驱动 50ms 轮询拍，验证：
-//  1. RM 在 t=230ms 返回非本地（srcOnline）时，t=250ms 准时解除未决并发出无歌词，t=300ms 才执行延后的 5s 封面请求；
-//  2. RM 在 t=230ms 认出本地 49 行（srcLocal）时，t=250ms 准时发出 49 行且全程 0 次无歌词，t=300ms 才执行延后的 5s 封面请求；
-//  3. 慢盘 RM 超过 1s 仍未返回时，t=1s expireWait 准时解除未决并发出无歌词，t=1.05s 才执行延后的 5s 封面请求；
-//  4. 换歌丢弃旧 gen 的待补封面（reset 与 take 的 gen 守卫）、放行拍（released=true）不排空、非未决态当拍立即请求封面。
-//
-// 变异自证（隔离副本实测）：把 backfillCoverGate.schedule 的 if undecided 改为 if false（无条件立即请求封面），本例前三项时序
-// 子用例因发出时刻被阻塞到 5.1s 且第四项 schedule 返回 true 而全红；删掉 backfillCoverGate.take 的 pc.gen != curGen 核对，
-// 第四项与 TestRunSessionAssocWiring 同红。
-func TestAssoc248BackfillCoverDeferredWhileUndecided(t *testing.T) {
-	type coverCall struct {
-		at    time.Duration
-		sid   uint32
-		smid  string
-		title string
-	}
-	type emitEvent struct {
-		at       time.Duration
-		noLyrics bool
-		lines    int
-	}
-
-	// runTimeline 在 synctest 泡内模拟 50ms 轮询：t=0 无编号认领，t=100ms 补取拿到 widMid 与在线 0 行；
-	// rmAt 控制首轮 RM 放行时刻（<=0 表示不阻塞），localOpen 为真时 RM 认出 widF（49 行本地歌词）。
-	// 封面请求同步阻塞 5s（由通道放行或定时睡眠模拟阻塞）。
-	runTimeline := func(t *testing.T, items []assocItem, rmAt time.Duration, localOpen bool) (emits []emitEvent, covers []coverCall, finalSrc lyricSource) {
-		t.Helper()
-		e := widEnv(items...)
-		e.fs.put(widLyrF, []byte(makeLRC248(49, "本地海底")))
-		var rmGate gate
-		if rmAt > 0 {
-			e.beforeStart = rmGate.arm
-			e.rm.fn = func(paths []string) ([]uint32, error) {
-				rmGate.wait()
-				if localOpen {
-					return openBy([]string{widF}, testQQPID)(paths)
-				}
-				return nil, nil
-			}
-		} else if localOpen {
-			e.rm.fn = openBy([]string{widF}, testQQPID)
-		}
-
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			if rmAt > 0 {
-				defer rmGate.release()
-			}
-			t0 := time.Now()
-			var st lyricState
-			var pendingCover backfillCoverGate
-			var currentLyrics []lyricLine
-			lyricsPending := true
-			lastName := widMatch
-
-			showLyrics := func(lines []lyricLine) {
-				undecided := lyricsUndecided(lines, lyricsPending, st.source(), st.undecided())
-				if undecided && len(currentLyrics) == 0 {
-					return
-				}
-				currentLyrics = lines
-				if len(lines) == 0 && !undecided {
-					emits = append(emits, emitEvent{at: time.Since(t0), noLyrics: true})
-				} else {
-					emits = append(emits, emitEvent{at: time.Since(t0), lines: len(lines)})
-				}
-			}
-			runBackfillCover := func(sid uint32, smid, _, _, title string) {
-				covers = append(covers, coverCall{at: time.Since(t0), sid: sid, smid: smid, title: title})
-				// 同步阻塞 5s，模拟慢网络 fetchCoverURL（真实 httpClient 超时可达 10s）。
-				coverBlock := make(chan struct{})
-				go func() {
-					time.Sleep(5 * time.Second)
-					close(coverBlock)
-				}()
-				<-coverBlock
-			}
-
-			// t=0：无编号认领。
-			k := songKey{gen: 1, name: lastName}
-			pendingCover.reset()
-			st.reset(k.gen, r.LocalCheckPossible(), t0.Add(localDecideWindow))
-			r.Submit(k)
-			st.refresh(k.hasIDs(), stateOffsetSec)
-
-			// 异步在 rmAt 时刻放开首轮 RM 查询。
-			if rmAt > 0 {
-				go func() {
-					time.Sleep(rmAt)
-					rmGate.release()
-				}()
-			}
-
-			const poll = 50 * time.Millisecond
-			for step := 1; step <= 26; step++ {
-				time.Sleep(poll)
-				sampleTime := time.Now()
-				elapsed := sampleTime.Sub(t0)
-
-				// 模拟 t=100ms 补取拿到 widMid 与在线 0 行（快于首轮 RM）。
-				if lyricsPending && elapsed >= 100*time.Millisecond {
-					lyricsPending = false
-					if !k.hasIDs() {
-						k.songMid = widMid
-						k.detail = songDetail{}
-						r.Submit(k)
-					}
-					st.setOnlineRaw(nil)
-					shown, changed := st.refresh(k.hasIDs(), stateOffsetSec)
-					if l, ok := takeResult(&st, r.Results(), k.hasIDs(), stateOffsetSec); ok {
-						shown, changed = l, true
-					}
-					if !changed {
-						shown = currentLyrics
-					}
-					showLyrics(shown)
-					if pendingCover.schedule(st.undecided(), k.gen, 10, 0, widMid, lastName, "歌手", lastName+" - 歌手") {
-						runBackfillCover(0, widMid, lastName, "歌手", lastName+" - 歌手")
-					}
-				}
-
-				// 紧随补取块排空延后封面请求（与 runSession 同口径）。
-				if pc, ok := pendingCover.take(false, st.undecided(), true, k.gen); ok {
-					runBackfillCover(pc.sid, pc.smid, pc.name, pc.singer, pc.title)
-				}
-
-				// 每拍结果块：takeResult + !changed 时 expireWait。
-				lines, changed := takeResult(&st, r.Results(), k.hasIDs(), stateOffsetSec)
-				if !changed {
-					lines, changed = st.expireWait(sampleTime, k.hasIDs(), stateOffsetSec)
-				}
-				if changed {
-					showLyrics(lines)
-				}
-			}
-			finalSrc = st.source()
-		})
-		return emits, covers, finalSrc
-	}
-
-	t.Run("补取0行快于RM，t=230ms回srcOnline时先发无歌词再执行延后封面", func(t *testing.T) {
-		emits, covers, src := runTimeline(t, []assocItem{widItemF}, 230*time.Millisecond, false)
-		if src != srcOnline {
-			t.Fatalf("最终来源 %v，want srcOnline", src)
-		}
-		if len(emits) != 1 || !emits[0].noLyrics {
-			t.Fatalf("发出事件 %+v，want 恰 1 次无歌词", emits)
-		}
-		if emits[0].at != 250*time.Millisecond {
-			t.Fatalf("发出无歌词时刻 %v，want 250ms（不得被 5s 封面阻塞）", emits[0].at)
-		}
-		if len(covers) != 1 || covers[0].at != 300*time.Millisecond || covers[0].smid != widMid {
-			t.Fatalf("封面请求 %+v，want 在解除未决后的下一拍 300ms 发起 1 次", covers)
-		}
-	})
-
-	t.Run("补取0行快于RM，t=230ms回srcLocal 49行时先发49行且0次无歌词再执行延后封面", func(t *testing.T) {
-		emits, covers, src := runTimeline(t, []assocItem{widItemF}, 230*time.Millisecond, true)
-		if src != srcLocal {
-			t.Fatalf("最终来源 %v，want srcLocal", src)
-		}
-		if len(emits) != 1 || emits[0].noLyrics || emits[0].lines != 49 {
-			t.Fatalf("发出事件 %+v，want 恰 1 次 49 行且 0 次无歌词", emits)
-		}
-		if emits[0].at != 250*time.Millisecond {
-			t.Fatalf("发出本地 49 行时刻 %v，want 250ms（不得被 5s 封面阻塞）", emits[0].at)
-		}
-		if len(covers) != 1 || covers[0].at != 300*time.Millisecond || covers[0].smid != widMid {
-			t.Fatalf("封面请求 %+v，want 在解除未决后的下一拍 300ms 发起 1 次", covers)
-		}
-	})
-
-	t.Run("慢盘RM阻塞超1s，t=1s expireWait准时兜底发无歌词不被5s封面阻塞", func(t *testing.T) {
-		emits, covers, src := runTimeline(t, []assocItem{widItemF}, 2*time.Second, false)
-		if src != srcOnline {
-			t.Fatalf("最终来源 %v，want srcOnline", src)
-		}
-		if len(emits) != 1 || !emits[0].noLyrics {
-			t.Fatalf("发出事件 %+v，want 恰 1 次无歌词", emits)
-		}
-		if emits[0].at != time.Second {
-			t.Fatalf("expireWait 发出无歌词时刻 %v，want 1s（硬上界不得被 5s 封面突破）", emits[0].at)
-		}
-		if len(covers) != 1 || covers[0].at != 1050*time.Millisecond || covers[0].smid != widMid {
-			t.Fatalf("封面请求 %+v，want 在 1s 解除未决后的下一拍 1.05s 发起 1 次", covers)
-		}
-	})
-
-	t.Run("非未决态（无本地条目）当拍立即请求封面", func(t *testing.T) {
-		unrelatedOnline := assocItem{song: midURL("003OtherMid"), lyric: lyrOK}
-		emits, covers, src := runTimeline(t, []assocItem{unrelatedOnline}, 0, false)
-		if src != srcOnline {
-			t.Fatalf("最终来源 %v，want srcOnline", src)
-		}
-		if len(emits) != 1 || !emits[0].noLyrics || emits[0].at != 100*time.Millisecond {
-			t.Fatalf("无本地条目时应在补取当拍 100ms 立即发无歌词，实得 %+v", emits)
-		}
-		if len(covers) != 1 || covers[0].at != 100*time.Millisecond {
-			t.Fatalf("非未决态应在补取当拍 100ms 立即请求封面，实得 %+v", covers)
-		}
-	})
-
-	t.Run("换歌丢弃旧gen的pendingCover、放行拍与未决拍不排空", func(t *testing.T) {
-		// 1. 换歌调用 reset() 清空。
-		var g backfillCoverGate
-		if g.schedule(true, 1, 10, 100, "Mid1", "歌1", "歌手1", "歌1 - 歌手1") {
-			t.Fatal("undecided=true 时 schedule 应返回 false")
-		}
-		// 仍在未决态、放行拍或歌名不符时均不取出且保留暂存。
-		if _, ok := g.take(false, true, true, 1); ok {
-			t.Fatal("undecided=true 时不应排空")
-		}
-		if _, ok := g.take(true, false, true, 1); ok {
-			t.Fatal("released=true（暂扣放行拍）时不应排空")
-		}
-		if _, ok := g.take(false, false, false, 1); ok {
-			t.Fatal("非已认领歌名拍（占位串/换歌过渡）不应排空")
-		}
-		g.reset()
-		if _, ok := g.take(false, false, true, 1); ok {
-			t.Fatal("换歌 reset() 后不应再取出旧封面")
-		}
-
-		// 2. 即使未调用 reset()，curGen 前进后 take 也必须核对 gen 并丢弃旧封面。
-		if g.schedule(true, 1, 10, 100, "Mid1", "歌1", "歌手1", "歌1 - 歌手1") {
-			t.Fatal("undecided=true 时 schedule 应返回 false")
-		}
-		if _, ok := g.take(false, false, true, 2); ok {
-			t.Fatal("curGen 变为 2 时应丢弃 gen=1 的旧待补封面")
-		}
-		if _, ok := g.take(false, false, true, 1); ok {
-			t.Fatal("被 gen 守卫丢弃的旧待补封面不应残留在 gate 中")
-		}
-
-		// 3. 正常条件取出恰一次，且保留完整参数（含 coverGen）。
-		if g.schedule(true, 3, 30, 300, "Mid3", "歌3", "歌手3", "歌3 - 歌手3") {
-			t.Fatal("undecided=true 时 schedule 应返回 false")
-		}
-		pc, ok := g.take(false, false, true, 3)
-		if !ok || pc.gen != 3 || pc.coverGen != 30 || pc.sid != 300 || pc.smid != "Mid3" || pc.title != "歌3 - 歌手3" {
-			t.Fatalf("正常排空结果不符：ok=%v pc=%+v", ok, pc)
-		}
-		if _, ok := g.take(false, false, true, 3); ok {
-			t.Fatal("排空后不应重复取出")
-		}
-	})
-}
-
 // TestAssoc248PollSleep 覆盖 lyricState.pollSleep 各分支与边界，以及 QQMusicPlayer.sleepOrStop 的打断行为（#248）。
 func TestAssoc248PollSleep(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
@@ -1008,16 +757,18 @@ func TestAssoc248PollSleep(t *testing.T) {
 // TestAssoc248UndecidedDeadlineUnderLongPoll 回归长轮询配置、读失败拍与慢网络下未决态截止检查（#248）：
 // 配置合法最大轮询 qqmusic-poll=2000ms 且关联表含本地条目时，播放已有编号的在线纯音乐或遭遇 ReadAllMetadata 连续失败、
 // 换歌/补取网络耗时 >= 1s 时，未决态不得受长轮询或尾部跳过拖延突破 localDecideWindow（1s）硬上界。
-// 本测试使用 testing/synctest + 真实 assocReader + lyricState + pollSleep + EffectivePollInterval(2000) 覆盖：
+// 第 1～4 项使用 testing/synctest + 真实 assocReader + lyricState + pollSleep + EffectivePollInterval(2000)，第 5 项经
+// sessionreplay_test.go 的夹具在真 runSession 上跑（#220 起取词在后台，doc/design/qqmusic-async-fetch-220-design.md §6.3～§6.5）：
 //  1. poll=2000ms，网络 t=100ms 返回 0 行，后台 RM t=230ms 返回非本地 → <=300ms 采纳并发出 index:-1，随后休眠恢复 2000ms；
 //  2. poll=2000ms，网络 t=100ms 返回 0 行，后台 RM t=230ms 返回本地 49 行 → <=300ms 发出 49 行且 0 次 index:-1，随后恢复 2000ms；
 //  3. poll=2000ms，网络 t=123ms 返回 0 行，慢盘 RM 阻塞 >1s → 精准在 t=1.0s 由 expireWait 解除未决并发出 index:-1，随后恢复 2000ms；
 //  4. poll=2000ms，t=100ms 后 ReadAllMetadata 连续失败（仅走 if err != nil 的未决 drainAssoc），RM t=230ms 返回与慢盘 t=1.0s 到期
 //     均准时解除未决并发出 index:-1、不卡死也不自旋；
-//  5. 换歌与补取网络耗时 1.2s >= localDecideWindow 时，当拍 expireWait 直接解除未决并发出 index:-1（补取不误延后封面请求）。
+//  5. poll=2000ms，换歌与补取的在线结果（0 行）1.2s 后才到、晚于截止：在其后的拍落地（2.0s、4.0s），落地那一拍 expireWait 当即
+//     解除等待并发出 index:-1，不多等一拍；落地之前不发 index:-1、不缩短休眠；补取的封面下载与之同拍起，不推迟。
 //
-// 变异自证（隔离临时副本实测）：把 lyricstate.go 的 pollSleep 改为恒返回 poll，本例全部 5 项 poll=2000ms 时序子用例
-// （发出时刻被拖延至 2.1s / 2.123s）与 TestAssoc248PollSleep 均红。
+// 变异自证（隔离临时副本实测）：把 lyricstate.go 的 pollSleep 改为恒返回 poll，第 1～4 项（发出时刻被拖延至 2.1s / 2.123s）与
+// TestAssoc248PollSleep 均红；第 5 项不涉及（落地之前不进未决，落地那一拍即解除），绿。第 5 项另见各子例之前的说明。
 func TestAssoc248UndecidedDeadlineUnderLongPoll(t *testing.T) {
 	type emitEvent struct {
 		at       time.Duration
@@ -1221,233 +972,82 @@ func TestAssoc248UndecidedDeadlineUnderLongPoll(t *testing.T) {
 		}
 	})
 
-	t.Run("换歌网络耗时1.2s>=1s，当拍expireWait直接解除未决不多等一拍", func(t *testing.T) {
-		emits, sleeps, src := runClaimLongPoll(t, 1200*time.Millisecond, 3*time.Second, false, false)
-		if src != srcOnline {
-			t.Fatalf("最终来源 %v，want srcOnline", src)
-		}
-		if len(emits) != 1 || !emits[0].noLyrics || emits[0].at != 1200*time.Millisecond {
-			t.Fatalf("换歌当拍耗时 1.2s 时应于 t=1.2s 当拍即发无歌词，实得 %+v", emits)
-		}
-		if len(sleeps) == 0 || sleeps[0] != poll {
-			t.Fatalf("换歌当拍已解除未决，首拍休眠应直接为 %v，实得 %v", poll, sleeps)
-		}
-	})
+	// 第 5 项（#220）：在线结果 1.2 s 后才到，晚于 localDecideWindow 的截止。取词在后台，结果在其后的拍落地：轮询 2000 ms 时认领的
+	// 取词在 2.0 s 那一拍落地，补取在 2.0 s 那一拍才发起、4.0 s 那一拍落地。落地那一拍 expireWait 当即解除等待（截止已过）并发出
+	// index:-1，不多等一拍；落地之前在线原始行还空、没有结论，不发 index:-1，也不进未决（编号就绪的认领拍不折算，设计 §6.4 第 4 步；
+	// 补取那一拍补齐编号后到期解除，显示仍为「没有结论」），所以不按 localDecidePollStep 缩短休眠：拍一直是 0、2.0、4.0、6.0 s。
+	// 补取的封面结果与取词结果同拍落地即起下载，不因未决推迟。经 sessionreplay_test.go 的夹具在真 runSession 上跑。
+	// 变异自证（隔离副本实测）：qqmusic.go 里编号就绪的认领拍也 refresh（V20）：换歌一例认领拍即进未决、休眠缩短，各拍不再是 0、2.0、
+	// 4.0、6.0 s，红；showLyrics 对「没有结论而显示为空」不再返回、换歌拍不置 lyricsPending（asynclanding_test.go 的 S23、RF3 的补充
+	// 变异）：补取一例在 2.0 s 补齐编号、到期解除时即发，红；pollSleep 恒返回 poll：两例绿。
+	for _, c := range []struct {
+		name        string
+		song        replaySong
+		landAt      int // 落地并发出 index:-1 的那一拍
+		lrcAt, dlAt int // 取词发起、封面下载的时刻
+	}{
+		{"换歌网络耗时1.2s>=1s，落地拍expireWait直接解除未决不多等一拍",
+			replaySong{durMs: 200000, singer: "歌手", sid: widID, smid: widMid,
+				tries: []replayTry{{lines: nil, fetchMs: 1200, coverMs: 50, albumMid: "AM"}}}, 2000, 0, 2000},
+		{"补取网络耗时1.2s>=1s，落地拍expireWait直接解除未决且不误延后封面",
+			replaySong{durMs: 200000, singer: "歌手", sid: widID, smid: widMid, pending: true, idsAt: 100,
+				tries: []replayTry{{lines: nil, fetchMs: 1200, coverMs: 50, albumMid: "AM"}}}, 4000, 2000, 4000},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			needAsyncFetch(t)
+			e := widEnv(widItemF)
+			var rmGate gate
+			e.beforeStart = rmGate.arm
+			e.rm.fn = func([]string) ([]uint32, error) {
+				rmGate.wait()
+				return nil, nil
+			}
+			r := newReplay(t, 0, map[string]replaySong{widMatch: c.song})
+			r.reader = e
+			var ticks []int
+			r.run(0, 6000, 2000, func(ms int) (string, uint32) {
+				ticks = append(ticks, ms)
+				return widMatch, uint32(ms)
+			})
+			r.at(5000, rmGate.release)
 
-	t.Run("补取网络耗时1.2s>=1s，当拍expireWait直接解除未决且不误延后封面", func(t *testing.T) {
-		e := widEnv(widItemF)
-		var rmGate gate
-		e.beforeStart = rmGate.arm
-		e.rm.fn = func([]string) ([]uint32, error) {
-			rmGate.wait()
-			return nil, nil
-		}
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			defer rmGate.release()
-			t0 := time.Now()
-			var st lyricState
-			var pendingCover backfillCoverGate
-			var currentLyrics []lyricLine
-			var emits []emitEvent
-
-			showLyrics := func(lines []lyricLine) {
-				undecided := lyricsUndecided(lines, false, st.source(), st.undecided())
-				if undecided && len(currentLyrics) == 0 {
-					return
+			var lu []replayEvent
+			for _, ev := range r.allEvents() {
+				if ev.typ == "lyric_update" && ev.idx == -1 {
+					lu = append(lu, ev)
 				}
-				currentLyrics = lines
-				if len(lines) == 0 && !undecided {
-					emits = append(emits, emitEvent{at: time.Since(t0), noLyrics: true})
-				} else {
-					emits = append(emits, emitEvent{at: time.Since(t0), lines: len(lines)})
+				if ev.ms > 0 && ev.ms < c.landAt && (ev.typ == "all_lyrics" || ev.typ == "lyric_update") {
+					t.Errorf("%v：落地之前不应发歌词事件", ev)
 				}
 			}
-
-			// t=0：无编号认领。
-			k := songKey{gen: 1, name: widMatch}
-			st.reset(k.gen, r.LocalCheckPossible(), t0.Add(localDecideWindow))
-			r.Submit(k)
-			st.refresh(k.hasIDs(), stateOffsetSec)
-
-			// t=100ms 触发补取，fetchLRC 耗时 1.2s 于 t=1.3s 返回 0 行，截止检查以墙钟 time.Now() 判定。
-			time.Sleep(100 * time.Millisecond)
-			k.songMid = widMid
-			k.detail = songDetail{}
-			r.Submit(k)
-			time.Sleep(1200 * time.Millisecond)
-
-			st.setOnlineRaw(nil)
-			shown, changed := st.refresh(k.hasIDs(), stateOffsetSec)
-			if l, ok := takeResult(&st, r.Results(), k.hasIDs(), stateOffsetSec); ok {
-				shown, changed = l, true
-			} else if l, ok := st.expireWait(time.Now(), k.hasIDs(), stateOffsetSec); ok {
-				shown, changed = l, true
+			if len(lu) != 1 || lu[0].ms != c.landAt {
+				t.Fatalf("index:-1 %v，期望恰一条、在落地的 %dms 那一拍；全部：%s", lu, c.landAt, r.shapeAll())
 			}
-			if !changed {
-				shown = currentLyrics
+			if !slices.Equal(ticks, []int{0, 2000, 4000, 6000}) {
+				t.Errorf("各拍 %v，期望 0、2000、4000、6000ms（落地之前不进未决，不缩短休眠）", ticks)
 			}
-			showLyrics(shown)
-			runCoverNow := pendingCover.schedule(st.undecided(), k.gen, 10, 0, widMid, widMatch, "歌手", widMatch+" - 歌手")
-
-			if st.undecided() {
-				t.Fatal("补取耗时已超 1s，当拍 expireWait 应已解除未决")
+			if got := startsOf(reqs(r, "lrc", widMatch)); !slices.Equal(got, []int{c.lrcAt}) {
+				t.Errorf("取词在 %v，期望 %dms 一次", got, c.lrcAt)
 			}
-			if len(emits) != 1 || !emits[0].noLyrics || emits[0].at != 1300*time.Millisecond {
-				t.Fatalf("补取当拍应于 t=1.3s 直接发无歌词，实得 %+v", emits)
-			}
-			if !runCoverNow {
-				t.Fatal("当拍已解除未决，pendingCover.schedule 应返回 true（不误延后封面请求）")
-			}
-			if got := st.pollSleep(poll, time.Now()); got != poll {
-				t.Fatalf("当拍已解除未决，pollSleep 应返回 %v，实得 %v", poll, got)
+			if dls := r.downloadCalls(); len(dls) != 1 || dls[0].at != c.dlAt {
+				t.Errorf("封面下载 %+v，期望 %dms 与歌词同拍起", dls, c.dlAt)
 			}
 		})
-	})
+	}
 }
 
-// TestAssoc248WallClockDeadlineOnRereadFailure 回归重读失败（rereadSameSong 返回 false）导致 sampleTime 停留在旧时刻时，
-// 换歌拍、补取拍与每拍尾部的未决态截止检查改用墙钟 time.Now() 仍当拍解除未决并发出 index:-1（#248）。
+// TestAssoc248WallClockDeadlineAtTickTail 回归一拍中途被拖长（拍首读数之后的内存扫描，#220 设计 §6.11）、sampleTime 停在拍首
+// 时，每拍尾部的未决态截止检查改用墙钟 time.Now() 仍当拍解除未决并发出 index:-1（#248）。
 //
-// 变异自证（隔离临时副本实测）：把 qqmusic.go 换歌/补取/尾部任一处 time.Now() 改回 sampleTime，TestRunSessionAssocWiring
-// 各自变红；把本例复述的三处 time.Now() 改回 sampleTime，全部 5 个子用例（读失败/占位串/进度归零暂扣、补取重读失败、每拍尾部）均红。
-func TestAssoc248WallClockDeadlineOnRereadFailure(t *testing.T) {
+// #220 之前本例名为 TestAssoc248WallClockDeadlineOnRereadFailure，另有两处：换歌拍一例复述「同步取词耗时 1.2 s、取词之后的重读
+// 不被采用（rereadSameSong 返回假）、sampleTime 停在认领时刻」，补取拍一例同理。两例随 #220 删去：换歌拍不再取词、不再调
+// takeResult 与 expireWait，取词之后不再重读，rereadSameSong 已删；取词结果在落地处理（landFetch）里以 time.Now() 解除，landFetch
+// 定义在轮询循环之外、取不到 sampleTime，无从改回。落地拍的解除由 TestAssoc248UndecidedDeadlineUnderLongPoll 第 5 项在真会话上守。
+//
+// 变异自证（隔离临时副本实测）：本例复述里每拍尾部那一处 time.Now() 改回 sampleTime，本例红。qqmusic.go 每拍尾部的
+// drainAssoc(time.Now()) 改回 sampleTime：本例不涉及（复述），assocwiring_test.go 的 TestRunSessionAssocWiring 报出。
+func TestAssoc248WallClockDeadlineAtTickTail(t *testing.T) {
 	poll := EffectivePollInterval(2000)
-
-	// 三种会导致 rereadSameSong 返回 false、sampleTime 保持不更新的情形：读失败、窗口占位串、进度归零暂扣。
-	rereadFailures := []struct {
-		name  string
-		fresh *SongMetadata
-		err   error
-	}{
-		{"读失败", nil, errors.New("read failed")},
-		{"占位串", &SongMetadata{Name: "QQ音乐", ProgressMs: 30000}, nil},
-		{"进度归零暂扣", &SongMetadata{Name: widMatch, ProgressMs: 0}, nil},
-	}
-
-	t.Run("换歌拍网络耗时1.2s且rereadSameSong失败（sampleTime滞留t=0）", func(t *testing.T) {
-		for _, rf := range rereadFailures {
-			t.Run(rf.name, func(t *testing.T) {
-				e := widEnv(widItemF)
-				var rmGate gate
-				e.beforeStart = rmGate.arm
-				e.rm.fn = func([]string) ([]uint32, error) {
-					rmGate.wait()
-					return nil, nil
-				}
-				runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-					defer rmGate.release()
-					t0 := time.Now()
-					sampleTime := t0
-					const prevMs uint32 = 30000
-
-					var st lyricState
-					k := songKey{gen: 1, songID: widID, songMid: widMid, name: widMatch}
-					st.reset(k.gen, r.LocalCheckPossible(), sampleTime.Add(localDecideWindow))
-					r.Submit(k)
-
-					// 网络取词 + 封面耗时 1.2s 返回 0 行，但重读不满足 rereadSameSong，sampleTime 停留在 t=0。
-					time.Sleep(1200 * time.Millisecond)
-					if rereadSameSong(rf.fresh, rf.err, widMatch, prevMs) {
-						t.Fatalf("前置条件：%s 时 rereadSameSong 应返回 false", rf.name)
-					}
-
-					st.setOnlineRaw(nil)
-					currentLyrics, _ := st.refresh(k.hasIDs(), stateOffsetSec)
-					if !st.undecided() {
-						t.Fatal("前置条件：在线 0 行后应处于未决态")
-					}
-					// 对照验证：若仍传滞留在 t=0 的 sampleTime，expireWait 会漏判未过期。
-					if _, leaked := st.expireWait(sampleTime, k.hasIDs(), stateOffsetSec); leaked || !st.undecided() {
-						t.Fatal("对照断言：滞留在 t=0 的 sampleTime 不应触发 expireWait")
-					}
-					// 按墙钟 time.Now() 检查，当拍（t=1.2s）立即解除未决并发出 index:-1。
-					if lines, changed := takeResult(&st, r.Results(), k.hasIDs(), stateOffsetSec); changed {
-						currentLyrics = lines
-					} else if lines, changed := st.expireWait(time.Now(), k.hasIDs(), stateOffsetSec); changed {
-						currentLyrics = lines
-					}
-					emittedNoLyrics := len(currentLyrics) == 0 && !lyricsUndecided(currentLyrics, false, st.source(), st.undecided())
-					if st.undecided() || !emittedNoLyrics {
-						t.Fatalf("换歌拍重读失败（%s）时应凭墙钟 time.Now() 当拍解除未决并走 emitNoLyrics：undecided=%v emitted=%v",
-							rf.name, st.undecided(), emittedNoLyrics)
-					}
-					if got := st.pollSleep(poll, time.Now()); got != poll {
-						t.Fatalf("当拍已解除未决，pollSleep 应立即恢复 %v，实得 %v", poll, got)
-					}
-				})
-			})
-		}
-	})
-
-	t.Run("补取拍网络耗时1.2s且rereadSameSong失败（sampleTime滞留t=100ms），当拍解除且不误延后封面", func(t *testing.T) {
-		e := widEnv(widItemF)
-		var rmGate gate
-		e.beforeStart = rmGate.arm
-		e.rm.fn = func([]string) ([]uint32, error) {
-			rmGate.wait()
-			return nil, nil
-		}
-		runAssocReader(t, e, func(t *testing.T, r *assocReader) {
-			defer rmGate.release()
-			t0 := time.Now()
-			var st lyricState
-			var pendingCover backfillCoverGate
-			var currentLyrics []lyricLine
-			var noLyricsAt []time.Duration
-
-			showLyrics := func(lines []lyricLine) {
-				undecided := lyricsUndecided(lines, false, st.source(), st.undecided())
-				if undecided && len(currentLyrics) == 0 {
-					return
-				}
-				currentLyrics = lines
-				if len(lines) == 0 && !undecided {
-					noLyricsAt = append(noLyricsAt, time.Since(t0))
-				}
-			}
-
-			// t=0：无编号认领。
-			k := songKey{gen: 1, name: widMatch}
-			st.reset(k.gen, r.LocalCheckPossible(), t0.Add(localDecideWindow))
-			r.Submit(k)
-			st.refresh(k.hasIDs(), stateOffsetSec)
-
-			// t=100ms：进入补取拍（sampleTime = t0 + 100ms），fetchLRC 耗时 1.2s 于 t=1.3s 返回 0 行；
-			// 重读失败导致 sampleTime 停留在 t0 + 100ms（早于 waitDeadline = t0 + 1s）。
-			time.Sleep(100 * time.Millisecond)
-			sampleTime := time.Now()
-			k.songMid = widMid
-			k.detail = songDetail{}
-			r.Submit(k)
-			time.Sleep(1200 * time.Millisecond)
-			if rereadSameSong(nil, errors.New("read failed"), widMatch, 30000) {
-				t.Fatal("前置条件：读失败时 rereadSameSong 应返回 false")
-			}
-
-			st.setOnlineRaw(nil)
-			shown, changed := st.refresh(k.hasIDs(), stateOffsetSec)
-			if _, leaked := st.expireWait(sampleTime, k.hasIDs(), stateOffsetSec); leaked || !st.undecided() {
-				t.Fatal("对照断言：滞留在 t=100ms 的 sampleTime 不应触发 expireWait")
-			}
-			if l, ok := takeResult(&st, r.Results(), k.hasIDs(), stateOffsetSec); ok {
-				shown, changed = l, true
-			} else if l, ok := st.expireWait(time.Now(), k.hasIDs(), stateOffsetSec); ok {
-				shown, changed = l, true
-			}
-			if !changed {
-				shown = currentLyrics
-			}
-			showLyrics(shown)
-			runCoverNow := pendingCover.schedule(st.undecided(), k.gen, 10, 0, widMid, widMatch, "歌手", widMatch+" - 歌手")
-
-			if st.undecided() || len(noLyricsAt) != 1 || noLyricsAt[0] != 1300*time.Millisecond {
-				t.Fatalf("补取拍重读失败时应凭墙钟 time.Now() 于 t=1.3s 当拍解除并发无歌词：undecided=%v noLyricsAt=%v", st.undecided(), noLyricsAt)
-			}
-			if !runCoverNow {
-				t.Fatal("当拍已解除未决，pendingCover.schedule 应返回 true（不误延后封面请求）")
-			}
-		})
-	})
 
 	t.Run("每拍尾部sampleTime滞留t=800ms而墙钟已达t=1.1s，drainAssoc(time.Now())当拍解除未决", func(t *testing.T) {
 		e := widEnv(widItemF)

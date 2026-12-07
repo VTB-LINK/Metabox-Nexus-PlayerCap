@@ -53,8 +53,15 @@ func (e timedEvent) String() string {
 
 type startRun struct {
 	events    []timedEvent
+	all       []timedPlayerEvent // 全部事件（含歌名、歌词），按收到的先后
 	connectAt []time.Duration
 	returned  bool
+}
+
+// timedPlayerEvent 是一条事件与收到它的时刻（排空的那一刻，粒度为 runStartScript 的 50 ms 步进）。
+type timedPlayerEvent struct {
+	at time.Duration
+	e  player.Event
 }
 
 func runStartScript(t *testing.T, sc startScript) startRun {
@@ -110,6 +117,7 @@ func (r *startRun) drain(p *QQMusicPlayer, now time.Duration) {
 	for {
 		select {
 		case e := <-p.EventCh:
+			r.all = append(r.all, timedPlayerEvent{at: now, e: e})
 			switch e.Type {
 			case player.EventStatusUpdate:
 				r.events = append(r.events, timedEvent{at: now, typ: e.Type, s: e.Data.(*player.StatusInfo)})

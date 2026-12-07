@@ -2,14 +2,15 @@ package qqmusic
 
 // 本文件钉死 issue #116：取词成功但零行歌词（纯音乐）时，换歌那次与歌曲 ID 晚到的补取那次发出的事件
 // 必须一致——空的 all_lyrics 加 index:-1 的 lyric_update。补取路径原先只发前者，只认 index:-1 的
-// 前端在补取路径下收不到「没歌词」。runSession 要真进程，没有离线夹具，故分两层守：发出的内容守在
-// emitNoLyrics 上，两处调用点由源码扫描守住。
+// 前端在补取路径下收不到「没歌词」。分两层守：发出的内容守在 emitNoLyrics 上，调用点由源码扫描守住（#220 之后两条路径
+// 都在取词结果落地处经 showLyrics 发出，调用点只剩一处）。
 
 import (
 	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"strings"
 	"testing"
 
@@ -81,30 +82,41 @@ func TestEmitNoLyrics(t *testing.T) {
 	}
 }
 
-// TestRunSessionEmitsNoLyricsAtBothZeroLineSites 守住 runSession 里两处「取词成功但零行」都经 emitNoLyrics：
-// 换歌时的主路径与歌曲 ID 晚到的补取路径。少一处，那一处就又只发 all_lyrics 而漏了 index:-1。
+// TestRunSessionEmitsNoLyricsAtBothZeroLineSites 守住 runSession 里「取词成功但零行」经 emitNoLyrics 发出 index:-1。#220 之后
+// 换歌时与歌曲 ID 晚到的补取都在取词结果落地处经 showLyrics 发出，emitNoLyrics 在 runSession 里除 showLyrics 一处外，只有时长
+// 补发（resendDuration，#277）照最近一次发出的无歌词结论重发的一处；换歌分支只发空的 all_lyrics（没有结论，不带 index:-1）。
+// 少了 showLyrics 那一处，零行就只发 all_lyrics 而漏了 index:-1。
 //
-// 为什么用源码扫描：runSession 的轮询循环要真进程，补取分支离线喂不进去（回放夹具不取词，见
-// sessionreplay_test.go 头注）。门禁只认调用次数，不替代读代码。
+// 门禁只认调用次数与所在的闭包，不替代读代码；行为由会话级用例（纯音乐、durationlate_test.go 的时长补发）守。
 //
-// 变异自证：把补取分支的 p.emitNoLyrics(...) 改回只发 all_lyrics 的字面量即红（调用数 1）。
+// 变异自证：把 showLyrics 的 p.emitNoLyrics(...) 改回只发 all_lyrics 的字面量即红（调用数 1、showLyrics 里 0）；换歌分支另发
+// emitNoLyrics 即红（调用数 3）。
 func TestRunSessionEmitsNoLyricsAtBothZeroLineSites(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "qqmusic.go", nil, 0)
 	if err != nil {
 		t.Fatalf("解析 qqmusic.go 失败: %v", err)
 	}
-	calls := -1
+	calls, inShow := -1, 0
 	for _, d := range f.Decls {
 		fn, ok := d.(*ast.FuncDecl)
 		if !ok || fn.Name.Name != "runSession" {
 			continue
 		}
 		calls = 0
+		var show ast.Node
+		for _, s := range fn.Body.List {
+			if as, ok := s.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 && types.ExprString(as.Lhs[0]) == "showLyrics" {
+				show = as.Rhs[0]
+			}
+		}
 		ast.Inspect(fn, func(n ast.Node) bool {
 			if c, ok := n.(*ast.CallExpr); ok {
 				if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "emitNoLyrics" {
 					calls++
+					if show != nil && c.Pos() >= show.Pos() && c.End() <= show.End() {
+						inShow++
+					}
 				}
 			}
 			return true
@@ -113,7 +125,8 @@ func TestRunSessionEmitsNoLyricsAtBothZeroLineSites(t *testing.T) {
 	if calls < 0 {
 		t.Fatal("没找到 runSession —— 本门禁的判据失效了")
 	}
-	if calls != 2 {
-		t.Errorf("runSession 里应有 2 处 emitNoLyrics 调用（换歌主路径、ID 晚到的补取），实得 %d 处", calls)
+	if calls != 2 || inShow != 1 {
+		t.Errorf("runSession 里应恰有 2 处 emitNoLyrics 调用：showLyrics 里 1 处（取词结果落地与读取者结果共用）、时长补发 1 处（#277），"+
+			"实得 %d 处（showLyrics 里 %d 处）", calls, inShow)
 	}
 }

@@ -143,7 +143,7 @@ func stockEchoConfig() config.Config {
 	cfg := defaultEchoConfig()
 	markExplicit(&cfg, "addr", "offset", "poll", "prior-player", "prior-player-expire", "per-player-idle-hide",
 		"audio-normalize", "audio-normalize-target", "audio-normalize-max-gain", "audio-frame-rate", "song-info-keep-first", "cloudmusicv3-effect-strategy")
-	for name, offset := range map[string]int{"cloudmusicv3": -500, "qqmusic": -100, "kugou": -430, "sodamusic": -340, "applemusic": -900} {
+	for name, offset := range map[string]int{"cloudmusicv3": -500, "qqmusic": -100, "kugou": -430, "sodamusic": -340, "applemusic": -250} {
 		cfg.Players[name].Offset = intPtr(offset)
 		markExplicit(&cfg, name+"-offset")
 	}
@@ -214,7 +214,7 @@ func TestBannerGolden(t *testing.T) {
    播放器: qqmusic (*offset=-100ms poll=30ms idle-hide=0s audio-normalize=true)
    播放器: kugou (*offset=-430ms poll=30ms idle-hide=0s audio-normalize=true)
    播放器: sodamusic (*offset=-340ms poll=30ms → 200ms idle-hide=0s audio-normalize=true)
-   播放器: applemusic (*offset=-900ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
+   播放器: applemusic (*offset=-250ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
    播放器: spotify (offset=-200ms poll=30ms → 200ms idle-hide=0s audio-normalize=true)
    * = 显式设置（config.yml 或命令行）；a → b = 写下 a，实际生效 b
 `},
@@ -331,6 +331,8 @@ func TestBannerPlacesEveryKey(t *testing.T) {
 //
 // 变异自证（隔离副本，实测）：标记判断取反 → 每项都带 *，红；不显示写下的值（只列生效值）→ 没有箭头，红；
 // 写下的值与生效值相同时也写箭头 → 箭头数不符，红；去掉图例行 → 红。
+// 变异自证（实测）：没带 * 的项不写箭头（箭头条件加上 explicit[key]）→ 箭头数为 0，红（TestBannerGolden 四例、
+// TestBannerListsEveryEchoKey 各键同红）。
 func TestBannerDefaultHasNoMarks(t *testing.T) {
 	cfg := defaultEchoConfig()
 	lines := bannerLines(&cfg, false)

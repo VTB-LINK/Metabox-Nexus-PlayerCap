@@ -8,6 +8,7 @@ package launch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,21 +20,100 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// snapshotChildren 返回当前进程快照中全部 ParentProcessID 等于 ppid 的条目，与生产 hasLiveChild 判据一致。
+func snapshotChildren(ppid uint32) []windows.ProcessEntry32 {
+	var out []windows.ProcessEntry32
+	for _, e := range snapshot() {
+		if e.ParentProcessID == ppid {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // childless 起一个没有子进程、会活一阵的进程（测试二进制扮演 hang 角色），返回它的 PID；用例结束时结束它。
 // holdRelay 的旧句柄判定看「有没有存活的子进程」，用本测试进程自己的 PID 会因为它可能有别的子进程而不稳定。
+// 不加 CREATE_NO_WINDOW 以免给 hang 额外派生 conhost.exe；若新进程 PID 撞上外部已退出父进程遗留的存活孤儿
+// PPID，则先保活占位再重试，防止下一次启动立刻复用同一个撞车 PID。
 func childless(t *testing.T) int {
 	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := exec.Command(self)
-	c.Env = append(os.Environ(), envRole+"=hang", envReport+"="+filepath.Join(t.TempDir(), "hang.json"))
-	if err := c.Start(); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	var collided []*exec.Cmd
+	defer func() {
+		for _, c := range collided {
+			c.Process.Kill()
+			c.Wait()
+		}
+	}()
+	const maxAttempts = 10
+	for attempt := range maxAttempts {
+		c := exec.Command(self)
+		c.Env = append(os.Environ(), envRole+"=hang", envReport+"="+filepath.Join(dir, fmt.Sprintf("hang-%d.json", attempt)))
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshotChildren(uint32(c.Process.Pid))) == 0 {
+			t.Cleanup(func() { c.Process.Kill(); c.Wait() })
+			return c.Process.Pid
+		}
+		collided = append(collided, c)
 	}
-	t.Cleanup(func() { c.Process.Kill(); c.Wait() })
-	return c.Process.Pid
+	t.Fatalf("连续 %d 次启动 hang 进程均撞上已有孤儿 PPID", maxAttempts)
+	return 0
+}
+
+// hasForeignOrphanChild 报告中转进程 relay 在快照中是否存在前任同 PID 进程遗留的外部存活孤儿
+// （跳过本次拉起的假播放器 playerPID 与本次中转派生的 conhost.exe）。
+func hasForeignOrphanChild(relay, playerPID uint32, relayCreated int64) bool {
+	for _, e := range snapshotChildren(relay) {
+		if e.ProcessID == playerPID {
+			continue
+		}
+		ch, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, e.ProcessID)
+		if err == nil {
+			ct := creationTime(ch)
+			windows.CloseHandle(ch)
+			if ct > 0 && relayCreated > 0 && ct < relayCreated {
+				return true
+			}
+			continue
+		}
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			continue
+		}
+		if !strings.EqualFold(windows.UTF16ToString(e.ExeFile[:]), "conhost.exe") {
+			return true
+		}
+	}
+	return false
+}
+
+// waitNoSnapshotChildren 有界轮询快照直至不再有 ParentProcessID == ppid 的进程。
+// Detached 启动的 cmd.exe 带 CREATE_NO_WINDOW，其隐藏 conhost.exe 在高负载下可能晚于假播放器退出，
+// 需等它从快照消失后再调 holdRelay 验证旧句柄关闭。
+func waitNoSnapshotChildren(t *testing.T, ppid uint32, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	var kids []windows.ProcessEntry32
+	for {
+		kids = snapshotChildren(ppid)
+		if len(kids) == 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	desc := make([]string, 0, len(kids))
+	for _, e := range kids {
+		desc = append(desc, fmt.Sprintf("%s(%d)", windows.UTF16ToString(e.ExeFile[:]), e.ProcessID))
+	}
+	t.Fatalf("%v 内中转进程 %d 在快照中仍有残留子进程：%s", limit, ppid, strings.Join(desc, ", "))
 }
 
 // heldPIDs 返回某播放器路径下持有的全部句柄所指进程的 PID。
@@ -97,19 +177,63 @@ func TestDetachedHoldsRelayHandle(t *testing.T) {
 // 防的缺陷与变异（实测变红）：同一播放器再次拉起时无条件换掉旧句柄——上一个实例若还活着（例如网易云的
 // taskkill 失败而 EnsureDebugMode 照常往下拉起），它记着的中转 PID 又可被复用；永远不关闭旧句柄——重启不成功的
 // 播放器会让句柄无限累积。播放器还活着时旧句柄必须保留，播放器退出之后再拉起时必须关闭。
+//
+// 加固说明（issue #280）：生产 hasLiveChild 按 R3-92 只按 ParentProcessID 保守判定，因此用例避开中转 PID
+// 恰好撞上系统外部孤儿 PPID 的情形，并在假播放器退出后等待中转 cmd.exe 派生的隐藏 conhost.exe 退出快照。
 func TestHoldRelayKeepsHandleOfLivePlayer(t *testing.T) {
 	tmp := t.TempDir()
-	player := fakePlayer(t, filepath.Join(tmp, "player", "player.exe"))
-	rep := filepath.Join(tmp, "player.json")
 	t.Setenv(envRole, "player")
-	t.Setenv(envReport, rep)
 	t.Setenv(envLinger, lingerCap.String())
-	if detached, err := Detached(player, nil, ""); err != nil || !detached {
-		t.Fatalf("Detached = (%v, %v)，期望 (true, nil)", detached, err)
+
+	var (
+		player    string
+		ph        windows.Handle
+		relay     uint32
+		abandoned []string
+	)
+	defer func() {
+		if len(abandoned) == 0 {
+			return
+		}
+		heldMu.Lock()
+		defer heldMu.Unlock()
+		for _, oldExe := range abandoned {
+			key := strings.ToLower(oldExe)
+			for _, h := range held[key] {
+				windows.CloseHandle(h)
+			}
+			delete(held, key)
+		}
+	}()
+
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		cand := fakePlayer(t, filepath.Join(tmp, fmt.Sprintf("player-%d", attempt), "player.exe"))
+		rep := filepath.Join(tmp, fmt.Sprintf("player-%d.json", attempt))
+		t.Setenv(envReport, rep)
+		if detached, err := Detached(cand, nil, ""); err != nil || !detached {
+			t.Fatalf("Detached = (%v, %v)，期望 (true, nil)", detached, err)
+		}
+		r := waitReport(t, rep, 30*time.Second)
+		candPH := own(t, r.PID, cand)
+		candRelay := uint32(r.PPID)
+		var relayCreated int64
+		if rh, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, candRelay); err == nil {
+			relayCreated = creationTime(rh)
+			windows.CloseHandle(rh)
+		}
+		if hasForeignOrphanChild(candRelay, uint32(r.PID), relayCreated) {
+			windows.TerminateProcess(candPH, 1)
+			exited(candPH, 5*time.Second)
+			abandoned = append(abandoned, cand)
+			continue
+		}
+		player, ph, relay = cand, candPH, candRelay
+		break
 	}
-	r := waitReport(t, rep, 30*time.Second)
-	ph := own(t, r.PID, player)
-	relay := uint32(r.PPID)
+	if player == "" {
+		t.Fatalf("连续 %d 次拉起假播放器，中转 PID 均撞上外部孤儿 PPID", maxAttempts)
+	}
 
 	second := childless(t)
 	holdRelay(player, second) // 同一播放器再次拉起，而上一个实例还活着
@@ -122,10 +246,12 @@ func TestHoldRelayKeepsHandleOfLivePlayer(t *testing.T) {
 	if !exited(ph, 5*time.Second) {
 		t.Fatal("假播放器没有退出")
 	}
+	waitNoSnapshotChildren(t, relay, 5*time.Second)
+
 	third := childless(t)
 	holdRelay(player, third) // 播放器已退出后再次拉起
 	if got := heldPIDs(player); len(got) != 1 || got[0] != uint32(third) {
-		t.Errorf("播放器已退出，旧句柄应全部关闭、只剩最新的 %d，得到 %v", third, got)
+		t.Errorf("播放器已退出，旧句柄应全部关闭、只剩最新的 %d（旧中转 %d，次中转 %d），得到 %v", third, relay, second, got)
 	}
 }
 

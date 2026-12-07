@@ -15,14 +15,16 @@ import (
 // TestHTTPClientHasTimeout 守住取词 client 必须有超时。
 //
 // 缺陷背景：api.go 的四处远程调用（fetchLRCBySongMid / fetchLRC / fetchCoverURLBySongMid /
-// fetchCoverURL）原用裸 http.Client（Timeout=0）与 http.Get。它们在 qqmusic.go 的 poll 循环
+// fetchCoverURL）原用裸 http.Client（Timeout=0）与 http.Get。它们当时在 qqmusic.go 的 poll 循环
 // 里同步调用，网络挂起（对端照常 ACK 但不吐数据）会永久阻塞取词 goroutine——且 router 对
-// 卡死的 playing 状态永不过期，qqmusic 变成 activeNames 里的永久幽灵，只能重启恢复。
+// 卡死的 playing 状态永不过期，qqmusic 变成 activeNames 里的永久幽灵，只能重启恢复。#220 之后
+// 它们在 fetchJobs 的尝试 goroutine 里执行，卡死不再挡住轮询，但这首歌不再补取，读取者的编号兜底
+// 请求也只靠超时返回，超时仍是必须的（见 api.go 的 httpClient）。
 //
 // 变异自证：把 httpClient 的 Timeout 去掉（Timeout: 0）即红。
 func TestHTTPClientHasTimeout(t *testing.T) {
 	if httpClient.Timeout <= 0 {
-		t.Fatal("取词 httpClient 必须有超时——Timeout=0 会在网络挂起时永久卡死 qqmusic poll goroutine")
+		t.Fatal("取词 httpClient 必须有超时——Timeout=0 时网络挂起会让取词尝试一直在飞（这首歌不再补取），读取者的编号兜底请求也不返回")
 	}
 	if httpClient.Timeout > 30*time.Second {
 		t.Errorf("超时 %v 过长，失去意义", httpClient.Timeout)

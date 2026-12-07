@@ -166,7 +166,8 @@ func TestTwinPrefilterNeverDropsCandidate(t *testing.T) {
 //   - 地址不加基址：地址不对而红。
 //   - 循环条件 `off+twinSize <= len(data)` 改成 `<`：顶到块尾的那个收不到而红。
 //
-// 整个去掉预筛（只用 isTwinCandidate）时本文件全绿（实测）：预筛只省时间，不改变结果。
+// 整个去掉预筛（appendTwinCandidates 只用 isTwinCandidate）时 player/applemusic 及其 mem、lyric 子包全绿（实测）：
+// 预筛只省时间，不改变结果。
 func TestAppendTwinCandidates(t *testing.T) {
 	const base = uintptr(0x1F000000000)
 	data := make([]byte, 4096)

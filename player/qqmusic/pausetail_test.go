@@ -1,16 +1,19 @@
 package qqmusic
 
 // 本文件测已判暂停时的恢复判定 resumeGate（#171，doc/design/qqmusic-pause-tail-design.md），并经
-// sessionreplay_test.go 的复述回放实测读数与设计 §3.2 各情形。
+// sessionreplay_test.go 的会话夹具（真 runSession）回放实测读数与设计 §3.2 各情形。
 //
 // QQ 音乐暂停后进度先停 1.85–3.0s，再补写一次 +93～116ms 才停住；旧规则（暂停中读数一变即判恢复）把补写
 // 判成恢复，1s 后再判暂停。
 //
-// 变异自证（均实测）：回放夹具改回旧规则，TestReplayPauseTailMeasured 三例与 TestReplayPauseTailCases 七例全红，
-// 除「补写之后 1s 内采到小步」一例是恢复位置落在补写读数上之外，得到的序列都含「pause resume pause」；observe 的 `step >= resumeStepMs` 改成 `>`，「首步恰为 500」红；窗口
+// 变异自证（均实测，#171 时在当时的回放复述上）：判定改回旧规则（暂停中读数一变即判恢复），TestReplayPauseTailMeasured
+// 三例与 TestReplayPauseTailCases 七例全红，除「补写之后 1s 内采到小步」一例是恢复位置落在补写读数上之外，得到的序列都含「pause resume pause」；observe 的 `step >= resumeStepMs` 改成 `>`，「首步恰为 500」红；窗口
 // 判据 `<=` 改成 `<`，「恰 1s」红。runSession 在判出暂停或认领新歌时不清空待确认，全包仍绿：等价变异——
 // 待确认时刻不晚于最后一次变化，新的暂停要再停满 pauseTimeout 才判出，其后的变化必已过窗。（#172 起 resumeGate 移进
 // judgeState，判出暂停与认领新歌时的清空在 judgeTick 与认领处。）
+//
+// #220（取词改为异步）之后各例的序列开头多一条 all：认领拍只发空的 all_lyrics，歌词与第 0 行在下一拍（取词桩耗时为 0）落地
+// （doc/design/qqmusic-async-fetch-220-design.md §6.8），其余不变。
 
 import (
 	"testing"
@@ -90,9 +93,9 @@ var tailPause1 = [][2]int{
 
 func TestReplayPauseTailMeasured(t *testing.T) {
 	t.Run("第 1 次暂停：补写 +116 后恢复首步 +1137", func(t *testing.T) {
-		r := newReplay(0, tailSongs)
+		r := newReplay(t, 0, tailSongs)
 		r.run(0, 8000, 30, sampled("Y", tailPause1...))
-		r.expectShape(t, "all lu0 pause resume")
+		r.expectShape(t, "all all lu0 pause resume")
 		if e := r.find(t, "playback_pause", 0); !approx(e.pos, 55.363) {
 			t.Errorf("playback_pause 的位置 %.3f，期望补写之前的读数 55.363", e.pos)
 		}
@@ -103,22 +106,22 @@ func TestReplayPauseTailMeasured(t *testing.T) {
 
 	// 实测第 4 次暂停（02:58:56.978 起，《Change of Coast》）：补写 +93 在停 3014ms 处，恢复首步 +1045。
 	t.Run("第 4 次暂停：补写 +93 后恢复首步 +1045", func(t *testing.T) {
-		r := newReplay(0, tailSongs)
+		r := newReplay(t, 0, tailSongs)
 		r.run(0, 9000, 30, sampled("Y",
 			[2]int{0, 51898}, [2]int{326, 52223}, [2]int{657, 52572}, [2]int{877, 52781}, [2]int{1202, 53106},
 			[2]int{1532, 53431}, [2]int{1751, 53663},
 			[2]int{4766, 53756}, // 补写
 			[2]int{7850, 54801}, [2]int{8096, 55033}, [2]int{8421, 55358}))
-		r.expectShape(t, "all lu0 pause resume")
+		r.expectShape(t, "all all lu0 pause resume")
 		if e := r.find(t, "playback_resume", 0); !approx(e.pos, 54.801) {
 			t.Errorf("playback_resume 的位置 %.3f，期望 54.801", e.pos)
 		}
 	})
 
 	t.Run("补写之后一直停着：只判一次暂停", func(t *testing.T) {
-		r := newReplay(0, tailSongs)
+		r := newReplay(t, 0, tailSongs)
 		r.run(0, 9000, 30, sampled("Y", tailPause1[:7]...))
-		r.expectShape(t, "all lu0 pause")
+		r.expectShape(t, "all all lu0 pause")
 	})
 }
 
@@ -141,23 +144,23 @@ func TestReplayPauseTailCases(t *testing.T) {
 		wantPos float32 // 第一个 playback_resume 的位置；0 为不查
 	}{
 		{"恢复首步 <500（未实测），330ms 后第二步：在第二步判恢复",
-			append([][2]int{{6375, 55711}}, playing(6705, 56036, 9000)...), "all lu0 pause resume", 56.036},
+			append([][2]int{{6375, 55711}}, playing(6705, 56036, 9000)...), "all all lu0 pause resume", 56.036},
 		{"补写之后 1s 内采到小步：与补写构成两步，在该步判恢复",
-			append([][2]int{{4000, 55711}}, playing(4330, 56036, 9000)...), "all lu0 pause resume", 55.711},
+			append([][2]int{{4000, 55711}}, playing(4330, 56036, 9000)...), "all all lu0 pause resume", 55.711},
 		{"补写之后超过 1s 才采到小步：该步待确认，下一步判恢复",
-			append([][2]int{{4600, 55711}}, playing(4900, 56036, 9000)...), "all lu0 pause resume", 56.036},
+			append([][2]int{{4600, 55711}}, playing(4900, 56036, 9000)...), "all all lu0 pause resume", 56.036},
 		{"补写之后单次小步、其后不再变：保持暂停",
-			[][2]int{{5000, 55711}}, "all lu0 pause", 0},
+			[][2]int{{5000, 55711}}, "all all lu0 pause", 0},
 		{"暂停中回退 1.5s（不构成 seek）、其后不再变：保持暂停",
-			[][2]int{{5000, 53979}}, "all lu0 pause", 0},
+			[][2]int{{5000, 53979}}, "all all lu0 pause", 0},
 		{"暂停中单次 ≥500 的前进（快速恢复又暂停）：判恢复，1s 后再判暂停（同现行）",
-			[][2]int{{5000, 56338}}, "all lu0 pause resume pause", 56.338},
+			[][2]int{{5000, 56338}}, "all all lu0 pause resume pause", 56.338},
 		{"暂停中回跳 3s（seek）：立即判恢复，行号随位置重发（同现行）",
-			playing(5000, 52479, 9000), "all lu0 pause resume lu0", 52.479},
+			playing(5000, 52479, 9000), "all all lu0 pause resume lu0", 52.479},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newReplay(0, tailSongs)
+			r := newReplay(t, 0, tailSongs)
 			r.run(0, 9000, 30, sampled("Y", append(append([][2]int{}, base...), c.after...)...))
 			r.expectShape(t, c.want)
 			if c.wantPos != 0 {
@@ -172,9 +175,9 @@ func TestReplayPauseTailCases(t *testing.T) {
 // TestReplayStablePlaybackNoPause 实测稳定播放的间隔（211–393ms）与恢复后第二步的最长间隔 699ms 都不足 1s，
 // 不判暂停。
 func TestReplayStablePlaybackNoPause(t *testing.T) {
-	r := newReplay(0, tailSongs)
+	r := newReplay(t, 0, tailSongs)
 	r.run(0, 3000, 30, sampled("Y",
 		[2]int{0, 62666}, [2]int{699, 63363}, [2]int{1092, 63619}, [2]int{1303, 63828}, [2]int{1660, 64185},
 		[2]int{1993, 64510}, [2]int{2326, 64835}, [2]int{2660, 65160}, [2]int{2993, 65485}))
-	r.expectShape(t, "all lu0")
+	r.expectShape(t, "all all lu0")
 }

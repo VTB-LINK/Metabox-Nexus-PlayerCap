@@ -239,6 +239,9 @@ func TestLoadLocalLyricsFuriganaAndTransIsolation(t *testing.T) {
 	})
 }
 
+// 变异自证（实测）：enforceLocalFuriganaBudget 的条件去掉分段数一项（只看字节）→「200001段清空全曲」两行
+// 未清空、未打日志而红；分段数比较 > 改成 >= →「恰好200000段保留」被清空而红；条件去掉字节一项（只看分段数）
+// →「4MiB加1字节降级清空」两行未清空、未打日志而红。
 func TestLoadLocalLyricsFuriganaBudgetDegradesGracefully(t *testing.T) {
 	budgetLogLine := fmt.Sprintf(i18n.T("Skipped QQ Music local furigana: %s"), i18n.T("furigana exceeds local lyric size budget"))
 

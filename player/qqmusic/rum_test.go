@@ -653,14 +653,14 @@ func TestQQRUMBackfillCoverGenRejectsStaleOldCover(t *testing.T) {
 		t.Errorf("第 2 首无新封面应记录 cover_action=none，实得 %#v", tracks[1])
 	}
 
-	// 6. AST 核验 qqmusic.go 补取成功分支在 NewSongGen 之后、onTrackLyricSettled 与 pendingCover.schedule 之前
+	// 6. AST 核验 qqmusic.go 取词结果落地的成功一支（landFetch，#220 设计 §6.5）在 NewSongGen 之后、onTrackLyricSettled 之前
 	// 立即调用 rumSess.bindCoverGen(assocKey.gen, coverGen, true) 作废旧封面统计代次。
 	anchors, fail := findQQSessionAnchors(readQQMusicSource(t))
 	if fail != "" {
 		t.Fatalf("解析 qqmusic.go 锚点失败：%s", fail)
 	}
-	var genPos, bindPos, settlePos, schedPos token.Pos
-	ast.Inspect(anchors.success.Body, func(n ast.Node) bool {
+	var genPos, bindPos, settlePos token.Pos
+	ast.Inspect(anchors.landOK, func(n ast.Node) bool {
 		c, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -681,17 +681,11 @@ func TestQQRUMBackfillCoverGenRejectsStaleOldCover(t *testing.T) {
 			if settlePos == 0 {
 				settlePos = c.Pos()
 			}
-		case "pendingCover.schedule":
-			if schedPos == 0 {
-				schedPos = c.Pos()
-			}
 		}
 		return true
 	})
-	if bindPos == 0 || genPos == 0 || settlePos == 0 || schedPos == 0 ||
-		!(genPos < bindPos && bindPos < settlePos && bindPos < schedPos) {
-		t.Fatalf("补取分支接线次序异常：NewSongGen(%d) < bindCoverGen(%d) < onTrackLyricSettled(%d) < pendingCover.schedule(%d)",
-			genPos, bindPos, settlePos, schedPos)
+	if bindPos == 0 || genPos == 0 || settlePos == 0 || !(genPos < bindPos && bindPos < settlePos) {
+		t.Fatalf("取词成功落地的接线次序异常：NewSongGen(%d) < bindCoverGen(%d) < onTrackLyricSettled(%d)", genPos, bindPos, settlePos)
 	}
 }
 
@@ -912,8 +906,8 @@ func TestQQRUMInitialFetchFailIgnoresEmptyOnlineDrain(t *testing.T) {
 	sess.beginTrack(1, "native_state", "song_id")
 	sess.bindCoverGen(1, 401, false)
 
-	// 换歌拍有在线 ID 但 fetchLRC 失败：lyricSt 已 reset 且未调用 refresh（adopted=false，prevUndecided=false），
-	// 未调用 onTrackLyricSettled（needInitialSettle=true）。
+	// 编号就绪的认领拍一律处于此状态（#220 设计 §6.4 第 4 步）：lyricSt 已 reset 且未调用 refresh（adopted=false，
+	// prevUndecided=false），未调用 onTrackLyricSettled（needInitialSettle=true）；取词失败时一直如此，直到补取成功落地。
 	var st lyricState
 	st.reset(1, true, time.Now().Add(localDecideWindow))
 	st.setTitle("Secret QQ Song - Alice QQ Singer")

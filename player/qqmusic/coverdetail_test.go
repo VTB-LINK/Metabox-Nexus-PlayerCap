@@ -5,6 +5,7 @@ package qqmusic
 // 每次调用恰一次请求。不联网：httpClient 换成假 Transport，记下每次请求的地址与请求体。
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -80,7 +81,7 @@ func TestFetchCoverURLDetail(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			reqs := fakeAPI(t, c.status, c.body, c.err)
-			cover, d := fetchCoverURL(100, "")
+			cover, d := fetchCoverURL(context.Background(), 100, "")
 			if cover != c.wantCover {
 				t.Fatalf("封面 = %q，应为 %q", cover, c.wantCover)
 			}
@@ -138,7 +139,7 @@ func TestFetchCoverURLBySongMidDetail(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			// 经 fetchCoverURL 进入：songmid 非空即走单曲接口，songid 一并给出也不改走详情接口。
 			reqs := fakeAPI(t, 200, c.body, c.err)
-			cover, d := fetchCoverURL(100, mid)
+			cover, d := fetchCoverURL(context.Background(), 100, mid)
 			if cover != c.wantCover {
 				t.Fatalf("封面 = %q，应为 %q", cover, c.wantCover)
 			}
@@ -183,14 +184,14 @@ func TestFetchCoverURLOddID(t *testing.T) {
 		}
 		t.Run("按 songid/"+name, func(t *testing.T) {
 			fakeAPI(t, 200, trackBody(0, idField+`"mid":"000TestMid0001",`+testAlbum), nil)
-			cover, d := fetchCoverURL(268359544, "")
+			cover, d := fetchCoverURL(context.Background(), 268359544, "")
 			if cover != albumCover || d.state != detailFailed || d.songID != 0 || d.songMid != "" || d.seen == "" {
 				t.Fatalf("fetchCoverURL = %q, %+v；应为 %q 与已失败", cover, d, albumCover)
 			}
 		})
 		t.Run("按 songmid/"+name, func(t *testing.T) {
 			fakeAPI(t, 200, singleBody(0, `{`+idField+`"mid":"000TestMid0001",`+testAlbum+`}`), nil)
-			cover, d := fetchCoverURL(0, "000TestMid0001")
+			cover, d := fetchCoverURL(context.Background(), 0, "000TestMid0001")
 			if cover != albumCover || d.state != detailFailed || d.songID != 0 || d.songMid != "" || d.seen == "" {
 				t.Fatalf("fetchCoverURL = %q, %+v；应为 %q 与已失败", cover, d, albumCover)
 			}
@@ -231,7 +232,7 @@ func TestFetchCoverURLOddMid(t *testing.T) {
 		} {
 			t.Run(name+"/"+c.name, func(t *testing.T) {
 				reqs := fakeAPI(t, 200, singleBody(0, `{"id":268000001,`+midField+c.fields+`}`), nil)
-				cover, d := fetchCoverURL(0, mid)
+				cover, d := fetchCoverURL(context.Background(), 0, mid)
 				if cover != c.cover || d.state != detailFailed || d.songID != 0 || d.songMid != "" || d.seen == "" {
 					t.Fatalf("fetchCoverURL = %q, %+v；应为 %q 与已失败、带 seen", cover, d, c.cover)
 				}
@@ -245,7 +246,7 @@ func TestFetchCoverURLOddMid(t *testing.T) {
 		}
 		t.Run(name+"/另一首正常", func(t *testing.T) {
 			fakeAPI(t, 200, singleBody(0, `{"id":268000002,`+midField+testAlbum+`},{"id":268000001,"mid":"`+mid+`"}`), nil)
-			cover, d := fetchCoverURL(0, mid)
+			cover, d := fetchCoverURL(context.Background(), 0, mid)
 			if want := (songDetail{state: detailGot, songID: 268000001}); cover != albumCover || d != want {
 				t.Fatalf("fetchCoverURL = %q, %+v；应为 %q 与 %+v", cover, d, albumCover, want)
 			}
@@ -271,7 +272,7 @@ func TestFetchCoverURLRequestCount(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			reqs := fakeAPI(t, 200, c.body, c.err)
-			fetchCoverURL(c.sid, c.smid)
+			fetchCoverURL(context.Background(), c.sid, c.smid)
 			if len(*reqs) != 1 {
 				t.Fatalf("请求 %d 次（%q），应恰一次", len(*reqs), *reqs)
 			}

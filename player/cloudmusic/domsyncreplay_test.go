@@ -8,10 +8,16 @@ package cloudmusic
 // 时钟读数（posNow），模拟前端也按发出的时刻落锚。两者之差是本拍的阻塞时长（tickOpt.blockMs），没有
 // 阻塞的拍上相同。
 //
-// **回放不经 runSession 本身**：轮询循环要真 CDP 连接，没有离线夹具，下面的 replay.tick 是照着它抄的。
+// **回放不经 runSession 本身**：下面的 replay.tick 是照着它抄的。
 // 它守得住三件合起来对不对，以及「按这个顺序、取这些读数」得到的结论；runSession 是否真的这样接线
 // 守不住，那部分靠读代码与真机。注释里写「注入在回放里」的变异，改的是 replay.tick，不是 runSession。
 // 带位置的事件是否都经 emitPos 发出另有 AST 门禁（player/cloudmusicanchor_lint_test.go）。
+//
+// #231 起 puremusic_test.go、startstatus_test.go 经客户端桩驱动 runSession，但不核对位置、行号与对表。直接改
+// runSession 的下列写法，player 与 player/cloudmusic/... 的用例仍全绿（2026-12-02 逐条实测）：行匹配取 at、
+// 行号变化的 lyric_update 的位置取 lineAt、seek 置位改用 adjust、换歌拍不重取 now、对表恒传 seeked=false、
+// 各处 posNow() 换回 clock.at(now)（全部，或只换行号变化的 lyric_update 一处）、位置采样传 now 与
+// clock.at(now)、lateLyrics 的调用挪回对表之前。
 //
 // 时间一律由用例给定，单位毫秒，自 syncT0 起算。p 是界面进度对应的连续位置；落后量 = p − 位置。
 

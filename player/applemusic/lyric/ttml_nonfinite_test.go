@@ -7,7 +7,7 @@ import (
 )
 
 // 回归：strconv.ParseFloat 接受 "NaN"/"Inf"/"1e999"，非有限时间一路进入 Line.Time / Detailed，
-// 最终让 all_lyrics 载荷 json.Marshal 失败（AGENTS §3.7：会让 WS 写协程退出而连接不关）。
+// 最终让 all_lyrics 载荷 json.Marshal 失败（AGENTS §3.7：事件序列化失败；server.go 的 WS 写协程随即关掉该连接）。
 func TestParseTSRejectsNonFinite(t *testing.T) {
 	for _, s := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "Infinity", "1e999", "1e39", "0:NaN", "1:Inf", "-5", "-0.5"} {
 		if v, ok := parseTS(s); ok {

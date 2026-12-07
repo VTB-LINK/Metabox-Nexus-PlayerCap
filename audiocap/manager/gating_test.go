@@ -126,6 +126,10 @@ func TestIdlePlayers(t *testing.T) {
 
 // TestJudgeWatchdog 覆盖看门狗判定：stale 与播放状态无关；只有「本次下发后收到过真帧且未超阈值」
 // 的行算 helper 存活证据，基线、has=false、dispatchedAt 零值都不算。
+//
+// 变异自证（实测）：存活判据去掉「dispatchedAt 非零且 last 晚于它」（未超阈值即算存活，基线也算）→「只有基线
+// 未超阈值」「有近帧但 dispatchedAt 为零值」两例 killHelper 为假而红；After 改成不早于（!Before，last 恰为下发
+// 时刻的基线也算）→「只有基线未超阈值」红。
 func TestJudgeWatchdog(t *testing.T) {
 	now := time.Now()
 	dispatched := now.Add(-5 * time.Second)
@@ -182,6 +186,8 @@ func TestJudgeWatchdog(t *testing.T) {
 
 // TestRecordCaptureFailureQuick 模拟「每次下发 3s 后失败」：前 4 次未放弃、退避依次 1/2/4/8s，
 // 第 5 次放弃。次数按字面写死，放弃阈值被改动即红。
+//
+// 变异自证（实测）：maxQuickFails 改为 6、或放弃比较 >= 改成 > →「第 5 次失败应放弃」红。
 func TestRecordCaptureFailureQuick(t *testing.T) {
 	var f captureFailure
 	at := time.Now()
@@ -240,6 +246,9 @@ func TestCaptureBackoffCap(t *testing.T) {
 }
 
 // TestCaptureStable 断言下发后跑满 quickFailWindow 才算跑稳。
+//
+// 变异自证（实测）：captureStable 去掉时长比较、只看下发时刻非零 →「不足窗口应为假」红（同时
+// TestCheckWatchdogKeepsUnstableFailures 与 TestReconcileFilterWant 的「退避期满」红）。
 func TestCaptureStable(t *testing.T) {
 	d := time.Now()
 	if !captureStable(d, d.Add(quickFailWindow)) {
@@ -254,6 +263,9 @@ func TestCaptureStable(t *testing.T) {
 }
 
 // TestFilterWant 覆盖过滤：退避期内剔除、到期放行、已放弃剔除、PID 变化清账并放行、无记账放行。
+//
+// 变异自证（实测）：filterWant 去掉 PID 变化时的清账放行 → sodamusic 按已放弃被剔除而红（同时
+// TestReconcileFilterWant 的「PID 变化」红）。
 func TestFilterWant(t *testing.T) {
 	now := time.Now()
 	want := map[string]uint32{"kugou": 1, "wesing": 2, "qqmusic": 3, "sodamusic": 40, "cloudmusicv3": 5}

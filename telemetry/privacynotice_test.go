@@ -39,6 +39,7 @@ var noticeCoverage = map[string]string{
 	"config.effect_strategy": "config.yml", // 是 config.yml 里的一项
 	"unexpected":             "异常类型",
 	"process":                "音频采集", // 只有音频采集 helper 的事件带它（Options.Process）
+	"recovered_panic":        "调用栈",  // ReportRecovered 的事件带它，值是发生 panic 的音频 goroutine 名（recoveredpanic_test.go 核对）
 }
 
 // noticeExempt 是**不必**写进隐私提示的 context —— 它们由 sentry 自动附加，且不含任何

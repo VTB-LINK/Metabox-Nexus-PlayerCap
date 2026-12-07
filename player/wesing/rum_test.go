@@ -72,11 +72,12 @@ func startWesingRUMCollector(t *testing.T) *wesingRUMCollector {
 		HTTPClient: c.srv.Client(),
 	})
 	rum.Start()
+	t.Cleanup(func() { rum.Shutdown(time.Second) })
 	return c
 }
 
 func (c *wesingRUMCollector) flushAndRead() (string, []wesingRUMEvent) {
-	rum.Flush(2 * time.Second)
+	rum.Flush(5 * time.Second)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	evs := make([]wesingRUMEvent, len(c.events))
@@ -135,7 +136,14 @@ func TestWesingRUMSessionAndBlockedEdge(t *testing.T) {
 	enumModules = func(uint32) ([]proc.Module, error) {
 		return []proc.Module{{Name: "KSongsLyric.dll", Base: 0x1000, Size: 0x1000}}, nil
 	}
+	var enterOnce sync.Once
+	entered := make(chan struct{})
+	var afterAttach time.Time
 	getPlayState = func(uint32) proc.PlayState {
+		enterOnce.Do(func() {
+			afterAttach = time.Now()
+			close(entered)
+		})
 		return proc.PlayState{Phase: proc.PhaseStandby}
 	}
 
@@ -148,18 +156,35 @@ func TestWesingRUMSessionAndBlockedEdge(t *testing.T) {
 	bt.onRecovered()
 	bt.onRecovered() // 重复恢复不得刷屏
 
-	// 驱动一次真实 runSession：连上后立刻令进程退出
+	// 驱动一次真实 runSession：进入轮询后再令进程退出
 	done := make(chan struct{})
+	beforeAttach := time.Now()
 	go func() {
 		defer close(done)
 		p.runSession(syscall.Handle(0x100), 4242, 0, 30*time.Millisecond, &bt, 12)
 	}()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("runSession 在进入轮询前提前退出")
+	case <-time.After(10 * time.Second):
+		mu.Lock()
+		alive = false
+		mu.Unlock()
+		p.Stop()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		t.Fatal("等待 runSession 进入轮询超时")
+	}
 	mu.Lock()
 	alive = false
 	mu.Unlock()
 	p.Stop()
 	<-done
+
+	maxAttachMs := int64(12) + afterAttach.Sub(beforeAttach).Milliseconds()
 
 	raw, evs := col.flushAndRead()
 	assertWesingNoSecrets(t, raw)
@@ -187,8 +212,9 @@ func TestWesingRUMSessionAndBlockedEdge(t *testing.T) {
 			switch ev.Props["action"] {
 			case "attached":
 				attachedCount++
-				if ev.Props["attach_ms"] != float64(12) {
-					t.Errorf("attach_ms = %v，期望 12", ev.Props["attach_ms"])
+				gotMs, ok := ev.Props["attach_ms"].(float64)
+				if !ok || gotMs < 12 || gotMs > float64(maxAttachMs) || gotMs != float64(int64(gotMs)) {
+					t.Errorf("attach_ms = %v，期望整数且位于 [12, %d]", ev.Props["attach_ms"], maxAttachMs)
 				}
 			case "detached":
 				detachedCount++

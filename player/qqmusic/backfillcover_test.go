@@ -211,23 +211,12 @@ func TestBackfillCover(t *testing.T) {
 			t.Fatalf("url 为空时不应发出任何 song_info_update，实得 %+v", got)
 		}
 	})
-
-	t.Run("下载返回空串时不发事件", func(t *testing.T) {
-		p := New(0, 50)
-		ops := qqCoverOps{download: func(url string) string { return "" }}
-
-		g := p.NewSongGen()
-		done := p.startCover(ops, g, "https://example.com/empty.jpg", "A", "X", "A - X")
-		<-done
-		if got := drainSongInfoEvents(t, p); len(got) != 0 {
-			t.Fatalf("下载返回空串时不应发出 song_info_update，实得 %+v", got)
-		}
-	})
 }
 
 // TestClaimNewSongInvalidatesPreviousCover 验证认领新歌时先作废上一首封面任务再发宣告事件（#229 终审 P2）：
 //   - 认领歌曲 A 启动封面下载后，认领歌曲 B 先调 NewSongGen 再发 B 的宣告事件；A 的下载在 B 宣告后完成、
-//     且 B 封面下载失败时，A 的旧封面任务被代次拦截，不得回写覆盖 B；
+//     且 B 封面下载失败时，A 的旧封面任务被代次拦截，不得回写覆盖 B；B 的下载失败照发一条带 B 地址、cover_base64
+//     为空串的回写（#220 设计 §9 第 4 项，失败回写本身见 coverfailemit_test.go）；
 //   - 对照子例将 B 的 NewSongGen 挪到 B 宣告之后、A 的下载完成之后，证实测试确能观测到 B→A 覆盖。
 //
 // 变异自证（隔离副本实测，全部可编译）：
@@ -273,11 +262,20 @@ func TestClaimNewSongInvalidatesPreviousCover(t *testing.T) {
 		<-doneB
 
 		got := drainSongInfoEvents(t, p)
-		if len(got) != 1 {
-			t.Fatalf("换到 B 且 B 封面失败后应仅有 1 条 B 的 song_info_update，实得 %d 条: %+v", len(got), got)
+		for i, info := range got {
+			if info.Name == "SongA" || info.Cover == "https://example.com/a.jpg" || info.CoverBase64 != "" {
+				t.Fatalf("换到 B 之后第 %d 条出现 A 的回写: %+v", i, info)
+			}
+		}
+		if len(got) != 2 {
+			t.Fatalf("换到 B 且 B 封面失败后应有 B 的宣告与 B 的失败回写共 2 条，实得 %d 条: %+v", len(got), got)
 		}
 		if got[0].Name != "SongB" || got[0].Singer != "SingerB" || got[0].Title != "SongB - SingerB" {
-			t.Fatalf("唯一事件应为 SongB，实得 %+v", got[0])
+			t.Fatalf("第 1 条应为 SongB 的宣告，实得 %+v", got[0])
+		}
+		wantFail := player.SongInfo{Name: "SongB", Singer: "SingerB", Title: "SongB - SingerB", Cover: "https://example.com/b.jpg"}
+		if *got[1] != wantFail {
+			t.Fatalf("第 2 条应为 B 的带地址、cover_base64 为空串的失败回写 %+v，实得 %+v", wantFail, got[1])
 		}
 	})
 

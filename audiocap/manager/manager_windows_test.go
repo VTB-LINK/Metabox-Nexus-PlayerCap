@@ -293,6 +293,9 @@ func TestRunPanicTearsDownHelper(t *testing.T) {
 //
 // kugou 预置 3 次旧失败，本次捕获下发 12s 后失败（跑过窗口）→ 次数应重置为 1。若先删 dispatchedAt
 // 再记账，下发时刻缺失按不足窗口加 1，次数为 4。
+//
+// 变异自证（实测）：checkWatchdog 去掉跑稳清账的循环 →「qqmusic 已跑稳，记账应清除」红；非 kill 分支不调
+// stopCapture（不停该路）→ 下发为空而红；记账挪到 stopCapture 之后 → kugou 记账 count=4 而红。
 func TestCheckWatchdogSingleCapture(t *testing.T) {
 	w := &recWriter{}
 	m := newApplyManager(w, NormParams{})
@@ -332,6 +335,9 @@ func TestCheckWatchdogSingleCapture(t *testing.T) {
 
 // TestCheckWatchdogKeepsUnstableFailures 断言未跑稳（最后收帧距本次下发不足 quickFailWindow）的 player
 // 即便正在出帧、未超阈值，其失败记账也原样保留，不下发任何控制。
+//
+// 变异自证（实测）：清账条件去掉 captureStable（有记账即清，未跑稳也清账）、或 captureStable 只看下发时刻
+// 非零 → kugou 记账被删而红。
 func TestCheckWatchdogKeepsUnstableFailures(t *testing.T) {
 	w := &recWriter{}
 	m := newApplyManager(w, NormParams{})
@@ -365,6 +371,10 @@ func (stubSink) ActivePlayer() string               { return "" }
 // capture；退避期满且 PID 未变时下发一次并保留记账；PID 与记账不同时清账并下发一次。用例把 sodamusic
 // 的进程名临时改为本测试进程独有的名字，把测试二进制复制为该名字并以 TestHelperProcess 长睡启动，
 // 使其进入真实进程快照，又不与真实播放器进程同名。
+//
+// 变异自证（实测）：删掉 reconcile 里的 filterWant 调用 → 四个子例的下发均不符而红；传给它的时刻改为零值
+// （time.Time{}）→「退避期满」不下发而红（其后「PID 变化」的会话号随之错位）；filterWant 去掉 PID 变化清账 →「PID
+// 变化」不下发而红；checkWatchdog 未跑稳也清账 →「退避期满」记账被删而红。
 func TestReconcileFilterWant(t *testing.T) {
 	const player = "sodamusic"
 	orig := procscan.PlayerProcess[player]
@@ -445,6 +455,9 @@ func TestSpawnHelperResetsDispatchState(t *testing.T) {
 
 // TestCheckWatchdogKillHelper 端到端断言 helper 假死路径：唯一一路持续无帧 → 记账 1 次、不下发 stop、
 // 关 stdin、关 job 并置 0；随后 reap 不计 helper 快速失败。
+//
+// 变异自证（实测）：stale 各路不论 killHelper 一律 stopCapture（kill 路径也下发 stop）→「kill 路径不应下发
+// 任何控制」红。
 func TestCheckWatchdogKillHelper(t *testing.T) {
 	job, err := createKillOnCloseJob()
 	if err != nil {

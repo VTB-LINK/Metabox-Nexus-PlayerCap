@@ -45,6 +45,7 @@ var forbiddenInHeartbeat = map[string]string{
 	"fetchAssets":           "会下载全部附件并写成 .new",
 	"receive":               "会往磁盘写文件",
 	"renameWithRetry":       "会替换正在运行的 exe",
+	"renameExeToBackup":     "会把正在运行的 exe 改名为备份",
 	"restartSelf":           "会重启进程 —— 直播进行到一半重启就是事故",
 	"relaunchSelf":          "会启动另一份自身并在它结束后退出本进程，restartSelf 即经它重启",
 	"runAndWait":            "会启动另一份自身并阻塞到它结束",

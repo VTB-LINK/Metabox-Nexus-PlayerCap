@@ -589,33 +589,55 @@ func narrowField(b []byte, ptr uint32) []byte {
 }
 
 // 假内存的布局：Struct1 在映像区（扫描不读），按 22.82 的偏移放三个 32 位指针，指向其后私有可写区里的三个 UTF-16 串
-// （扫描会读到，UTF-16 不会命中 UTF-8 的前缀）；useNarrow 之后改按 22.16 的偏移放三个 24 字节的 std::string，堆上的串在
-// 同一私有可写区，各带结尾的 NUL（不会命中前缀）。记录在 fakeRecordBase 起的私有可写区，每条之前垫 16 字节；用例另加的区域
-// 按地址插在其间；fakeTailBase 处另有一个小的私有可写区，是一次扫描的末块。
+// （扫描会读到，UTF-16 不会命中 UTF-8 的前缀）；useNarrow 或窄字符版本改按对应偏移放三个 24 字节的 std::string，堆上的串在
+// 同一私有可写区，各带结尾的 NUL（不会命中前缀）。启用指针链时在映像区预留 fakeChainAddr 存放 32 位目标指针，链所指的
+// UTF-16 网址放在私有可写区 fakeChainStrBase（< fakeRecordBase，不触发 onRead 钩子；UTF-16 不命中 UTF-8 前缀）。
+// 记录在 fakeRecordBase 起的私有可写区，每条之前垫 16 字节；用例另加的区域按地址插在其间；fakeTailBase 处另有一个小的私有
+// 可写区，是一次扫描的末块。
 const (
-	fakeStruct1    = 0x10000
-	fakeStrBase    = 0x20000
-	fakeRecordBase = 0x100000
-	fakeTailBase   = 0x7F0000
-	fakeAlbum      = "测试专辑"
-	fakeSinger     = "测试歌手"
+	fakeStruct1           = 0x10000
+	fakeChainAddr         = fakeStruct1 + 0x80
+	fakeStrBase           = 0x20000
+	fakeChainStrBase      = 0x30000
+	fakeChainDanglingAddr = 0x40000
+	fakeRecordBase        = 0x100000
+	fakeTailBase          = 0x7F0000
+	fakeAlbum             = "测试专辑"
+	fakeSinger            = "测试歌手"
+)
+
+type fakeChainKind uint8
+
+const (
+	fakeChainOff      fakeChainKind = iota // 未配置链（默认 22.82/22.16 下 source().chain == 0）
+	fakeChainURL                           // 链根指向 fakeChainStrBase 处的 UTF-16LE NUL 结尾网址
+	fakeChainZero                          // 链根存 32 位 0 指针
+	fakeChainUnavail                       // 链根地址不可读
+	fakeChainDangling                      // 链根存悬空目标指针（指向未映射地址）
+	fakeChainRaw                           // 链根指向 fakeChainStrBase 处的原始字节切片（可测无 NUL）
 )
 
 // fakeMem 是读取者读 QQ 内存的桩：setPlaying 改 Struct1 所指的专辑、歌手、歌名，putRecord 往记录区追加一条；自地址 0 起的
 // 查询即一次扫描的开始，记下时刻。onRead 非空时在读记录区、另加的区域与末块之前于锁外调用，可阻塞；qfail、fail 同 fakeSpace。
 // closes 是关闭句柄的次数。
 type fakeMem struct {
-	mu      sync.Mutex
-	t0      time.Time
-	narrow  bool      // 窄字符模型（22.16），见 useNarrow
-	strs    [3]string // 专辑、歌手、歌名
-	records []byte
-	extra   []fakeRegion
-	scans   []time.Duration
-	onRead  func(addr uintptr)
-	qfail   func(addr uintptr) error
-	fail    func(addr uintptr, n int) int
-	closes  int
+	mu        sync.Mutex
+	t0        time.Time
+	narrow    bool          // 窄字符模型（22.16），见 useNarrow
+	ver       string        // 指定模拟的版本（如 "21.81"、"22.52"），空即按 narrow 取 "22.16" / "22.82"
+	chainOn   bool          // 是否在 source() 中启用链（chain = fakeChainAddr）
+	chainKind fakeChainKind // 指针链形态
+	chainURL  string        // fakeChainURL 时的目标串
+	chainRaw  []byte        // fakeChainRaw 时的目标原始字节
+	chainHits []time.Duration
+	strs      [3]string // 专辑、歌手、歌名
+	records   []byte
+	extra     []fakeRegion
+	scans     []time.Duration
+	onRead    func(addr uintptr)
+	qfail     func(addr uintptr) error
+	fail      func(addr uintptr, n int) int
+	closes    int
 }
 
 func (m *fakeMem) setPlaying(album, singer, name string) {
@@ -632,8 +654,71 @@ func (m *fakeMem) useNarrow() {
 	m.narrow = true
 }
 
+// useVersion 指定假内存仿照的 knownVersions 版本（如只读链版本 "21.81"、"22.52"）。只读链版本默认开启链
+// （source().chain = fakeChainAddr）。须在 source 之前调用。
+func (m *fakeMem) useVersion(ver string) {
+	offs, ok := knownVersions[ver]
+	if !ok {
+		panic("fakeMem.useVersion: 未知版本 " + ver)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ver = ver
+	if offs.SongURLChain != 0 && !offs.SongRecord {
+		m.chainOn = true
+		if m.chainKind == fakeChainOff {
+			m.chainKind = fakeChainZero
+		}
+	}
+}
+
+// setChainURL 启用指针链并令链根指向编码为 UTF-16LE（带 NUL）的网址 u。
+func (m *fakeMem) setChainURL(u string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chainOn = true
+	m.chainKind = fakeChainURL
+	m.chainURL = u
+}
+
+// setChainZero 启用指针链并令链根处的 32 位指针为 0。
+func (m *fakeMem) setChainZero() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chainOn = true
+	m.chainKind = fakeChainZero
+}
+
+// setChainUnreadable 启用指针链并令链根地址落在未映射区（读指针失败）。
+func (m *fakeMem) setChainUnreadable() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chainOn = true
+	m.chainKind = fakeChainUnavail
+}
+
+// setChainDangling 启用指针链并令链根指向未映射的目标地址（读串失败）。
+func (m *fakeMem) setChainDangling() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chainOn = true
+	m.chainKind = fakeChainDangling
+}
+
+// setChainRaw 启用指针链并令链根指向原始字节切片 raw（供测无 NUL 或自定义编码）。
+func (m *fakeMem) setChainRaw(raw []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chainOn = true
+	m.chainKind = fakeChainRaw
+	m.chainRaw = bytes.Clone(raw)
+}
+
 // version 是假内存所仿的版本，调用方持锁。
 func (m *fakeMem) version() string {
+	if m.ver != "" {
+		return m.ver
+	}
 	if m.narrow {
 		return "22.16"
 	}
@@ -645,6 +730,14 @@ func (m *fakeMem) putRecord(album, singer, name, url, param0 string) {
 	defer m.mu.Unlock()
 	m.records = append(m.records, bytes.Repeat([]byte{0xEE}, 16)...)
 	m.records = append(m.records, recordBytes(album, singer, name, url, param0)...)
+}
+
+// putRawRecord 往记录区追加原始字节（如半截截断记录），前置 16 字节填充。
+func (m *fakeMem) putRawRecord(raw []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.records = append(m.records, bytes.Repeat([]byte{0xEE}, 16)...)
+	m.records = append(m.records, raw...)
 }
 
 // play 让 Struct1 指向 name（专辑、歌手取 fakeAlbum、fakeSinger），并放上它的记录：网址 url、参数 0 为 param0。
@@ -683,7 +776,7 @@ func (m *fakeMem) space() *fakeSpace {
 	offs := knownVersions[m.version()]
 	fields := [...]uintptr{offs.AlbumOff, offs.SingerOff, offs.NameOff}
 	var strs, st []byte
-	if m.narrow {
+	if !offs.UseWideStrings {
 		st = make([]byte, max(fields[0], fields[1], fields[2])+24)
 		for i, off := range fields {
 			s := []byte(m.strs[i])
@@ -699,8 +792,35 @@ func (m *fakeMem) space() *fakeSpace {
 			strs = append(strs, utf16z(m.strs[i])...)
 		}
 	}
+	if m.chainOn && m.chainKind != fakeChainUnavail {
+		const need = int(fakeChainAddr - fakeStruct1 + 4)
+		if len(st) < need {
+			grown := make([]byte, need)
+			copy(grown, st)
+			st = grown
+		}
+		var ptr uint32
+		switch m.chainKind {
+		case fakeChainURL, fakeChainRaw:
+			ptr = fakeChainStrBase
+		case fakeChainDangling:
+			ptr = fakeChainDanglingAddr
+		}
+		binary.LittleEndian.PutUint32(st[fakeChainAddr-fakeStruct1:], ptr)
+	}
 	image := fakeRegion{memRegion{base: fakeStruct1, size: uintptr(len(st)), state: windows.MEM_COMMIT, protect: windows.PAGE_READWRITE, typ: memImage}, st}
 	rs := []fakeRegion{image, privRegion(fakeStrBase, strs), privRegion(fakeRecordBase, append(bytes.Repeat([]byte{0xEE}, 16), m.records...))}
+	if m.chainOn {
+		switch m.chainKind {
+		case fakeChainURL:
+			b := utf16z(m.chainURL)
+			buf := make([]byte, max(wideReadPage, len(b)))
+			copy(buf, b)
+			rs = append(rs, privRegion(fakeChainStrBase, buf))
+		case fakeChainRaw:
+			rs = append(rs, privRegion(fakeChainStrBase, m.chainRaw))
+		}
+	}
 	rs = append(rs, m.extra...)
 	rs = append(rs, privRegion(fakeTailBase, bytes.Repeat([]byte{0xEE}, 64)))
 	sort.Slice(rs, func(i, j int) bool { return rs[i].base < rs[j].base })
@@ -718,6 +838,9 @@ func (m *fakeMem) query(addr uintptr) (memRegion, error) {
 
 func (m *fakeMem) read(addr uintptr, buf []byte) (int, error) {
 	m.mu.Lock()
+	if addr == fakeChainAddr {
+		m.chainHits = append(m.chainHits, time.Since(m.t0))
+	}
 	hook := m.onRead
 	m.mu.Unlock()
 	if hook != nil && addr >= fakeRecordBase {
@@ -731,9 +854,13 @@ func (m *fakeMem) read(addr uintptr, buf []byte) (int, error) {
 func (m *fakeMem) source() *recordSource {
 	m.mu.Lock()
 	offs := knownVersions[m.version()]
+	var chain uintptr
+	if m.chainOn {
+		chain = fakeChainAddr
+	}
 	m.mu.Unlock()
 	return &recordSource{
-		mem: memSource{query: m.query, read: m.read}, struct1: fakeStruct1, offs: offs,
+		mem: memSource{query: m.query, read: m.read}, struct1: fakeStruct1, chain: chain, offs: offs,
 		close: func() {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -748,6 +875,22 @@ func (m *fakeMem) scanTimes() []time.Duration {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Clone(m.scans)
+}
+
+// chainReads 等读取者停下，返回读指针链根的次数。
+func (m *fakeMem) chainReads() int {
+	synctest.Wait()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.chainHits)
+}
+
+// chainReadTimes 等读取者停下，返回各次读指针链根的时刻。
+func (m *fakeMem) chainReadTimes() []time.Duration {
+	synctest.Wait()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.chainHits)
 }
 
 func (m *fakeMem) closeCount() int {
@@ -767,6 +910,7 @@ type readerEnv struct {
 	noRecord    bool
 	configDir   string
 	pid         uint32
+	qqVersion   string // 空即使用 testQQVersion
 	beforeStart func() // 非空时在泡内、启动读取者之前调用（如 arm 一个 gate）
 }
 
@@ -778,9 +922,13 @@ func newReaderEnv() *readerEnv {
 }
 
 func (e *readerEnv) deps() assocDeps {
+	ver := e.qqVersion
+	if ver == "" {
+		ver = testQQVersion
+	}
 	d := assocDeps{
 		configDir: e.configDir, read: e.fs.read, stat: e.fs.stat, holders: e.rm.holders, resolveID: e.byID.resolve,
-		resolveMid: e.byMid.resolve, now: time.Now, qqPID: e.pid, qqVersion: testQQVersion,
+		resolveMid: e.byMid.resolve, now: time.Now, qqPID: e.pid, qqVersion: ver,
 	}
 	if !e.noRecord {
 		d.record = e.mem.source()

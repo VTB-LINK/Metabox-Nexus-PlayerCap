@@ -153,6 +153,8 @@ func TestLastStatus(t *testing.T) {
 }
 
 // 载荷为空或类型不对的状态事件不让它 panic，也不记。
+//
+// 变异自证（实测）：emit 里去掉 si != nil 的判断 → 类型为 *StatusInfo 的空指针解引用，本例 panic 而红。
 func TestEmitStatusIfChangedToleratesMalformedStatusEvents(t *testing.T) {
 	b := NewBaseEmitter("test")
 	b.Emit(EventStatusUpdate, nil)

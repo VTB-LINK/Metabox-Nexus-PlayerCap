@@ -37,8 +37,8 @@ var songRecordWindowsAllowed = []string{
 	"ERROR_INVALID_PARAMETER",
 }
 
-// songRecordMemAllowed 是 songrecord.go 可调用的 QQMusicMem 方法：只判版本，不读内存。
-var songRecordMemAllowed = []string{"songRecordEnabled", "Version"}
+// songRecordMemAllowed 是 songrecord.go 可调用的 QQMusicMem 方法：只判版本或算链根地址，不读内存。
+var songRecordMemAllowed = []string{"songRecordEnabled", "songURLChainAddr", "Version"}
 
 // songRecordBannedSelectors 是动态取系统调用的方法名（syscall 与 x/sys/windows 的 LazyDLL、DLL）。
 var songRecordBannedSelectors = []string{"NewProc", "NewLazyDLL", "NewLazySystemDLL", "LoadDLL", "MustLoadDLL", "FindProc",

@@ -51,6 +51,9 @@ func joinTestFlags() *flag.FlagSet {
 //   - 布尔字面量只认 true 与 false；字面量不分大小写。
 //   - 合并后一律写成一个横线；查名字时只去掉一个横线；等号之后的部分也算进名字。
 //   - 就地改写入参；不查实参长度（空串处越界）；不看首字符是不是横线；末尾的参数之后不查越界。
+//
+// 等价变异一条，不红（实测）：查名字之前对 `--`、`---x`、`-=x` 另作判断（去掉横线与等号之后的名字为空或以横线
+// 开头即停）→ config 包与根包的 CLI 用例全绿：这些写法的名字本就查不到，与不作判断结果相同。
 func TestJoinBoolArgs(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		// 空格写法：strconv.ParseBool 认的全部字面量

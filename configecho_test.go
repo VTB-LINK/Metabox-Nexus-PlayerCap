@@ -76,6 +76,9 @@ func TestConfigEchoKeysMatch(t *testing.T) {
 }
 
 // TestConfigEchoPlayerPollFloors 默认配置（poll 30）下，播放器层下限只进 config_effective。
+//
+// 变异自证（实测）：buildConfigEcho 去掉播放器层下限（不经 playerPollIntervals）→ cloudmusicv3、sodamusic、
+// applemusic、spotify 四项的生效值等于写下的 30 而红（TestConfigEchoClampedPoll 同红）。
 func TestConfigEchoPlayerPollFloors(t *testing.T) {
 	cfg := defaultEchoConfig()
 	written, effective, _ := buildConfigEcho(&cfg, echoPlayers, cfg.EffectStrategy)
@@ -100,6 +103,10 @@ func TestConfigEchoPlayerPollFloors(t *testing.T) {
 
 // TestConfigEchoClampedPoll 写 poll: 5（配置层钳为 10）：全局 5/10，未覆盖的播放器继承写下的 5，
 // 生效值再经各自下限。
+//
+// 变异自证（实测）：组装处全局 poll 的写下值改读运行值 cfg.Poll → poll 得 10/10 而红；每播放器 poll 的写下值
+// 改读 GetPlayerPoll → 各播放器写下值得 10 而红；config 包的 WrittenPlayerPoll 对无覆盖的播放器不取全局写下值
+// （per-player 不继承全局写下值）→ 各播放器写下值得 10 而红。
 func TestConfigEchoClampedPoll(t *testing.T) {
 	cfg := defaultEchoConfig()
 	cfg.Poll = 10
@@ -145,6 +152,9 @@ func TestConfigEchoPriorPlayerNeverNull(t *testing.T) {
 
 // TestConfigEchoAudioAndStrategy audio 键回显写下值与生效值、显式标记按键序进 config_overwritten；
 // 效果策略的写下值与生效值（如 Win11 降级后的 fadeout）分开回显。
+//
+// 变异自证（实测）：生效策略改读 cfg.EffectStrategy（不用传入的降级结果）→ cloudmusicv3-effect-strategy 得
+// park/park 而红；audio-normalize-target 的写下值改读运行值 → 得 0/0 而红。
 func TestConfigEchoAudioAndStrategy(t *testing.T) {
 	cfg := defaultEchoConfig()
 	cfg.AudioNormalizeTarget = 0 // 写 10，钳为 0

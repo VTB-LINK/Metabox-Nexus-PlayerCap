@@ -30,7 +30,6 @@ import (
 	"hash/fnv"
 	"math"
 	"reflect"
-	"slices"
 	"sort"
 	"time"
 
@@ -38,7 +37,6 @@ import (
 	"Metabox-Nexus-PlayerCap/i18n"
 	"Metabox-Nexus-PlayerCap/logger"
 	"Metabox-Nexus-PlayerCap/player"
-	"Metabox-Nexus-PlayerCap/player/applemusic/lyric"
 	"Metabox-Nexus-PlayerCap/player/applemusic/mem"
 	"Metabox-Nexus-PlayerCap/player/krc"
 	"Metabox-Nexus-PlayerCap/telemetry"
@@ -101,16 +99,6 @@ const (
 	// unannouncedAfter 位置结构确认了却这么久还宣告不出歌（取不到标题）：多半认错了。之后按候选扫描的
 	// 节奏继续找别的，找到在走的就换过去。
 	unannouncedAfter = 5 * time.Second
-
-	// lyricDurSlack TTML 的 <body dur> 最多比位置结构时长长这么多秒才可能属于当前歌（实测长 0.03~3.77s）。
-	// **只有上限，没有下限**：<body dur> 是歌词正文的长度，尾奏长的歌它比音频短得多（2026-10-08 真机：
-	// 231.752 对 245、130.820 对 159）。旧实现要求它不短于音频时长，这些歌整首被当成没有歌词。
-	lyricDurSlack = 6.0
-
-	// keptDocsMax 留存歌词文档全文的份数上限（见 session.docKept），超出时丢掉最久没在全扫里见到的。
-	// 一份 TTML 解码后几千到几万字节（Line 型的《晴天》夹具 8KB，逐字的 Word 型更大），按几万字节一份算
-	// 48 份约一两兆。
-	keptDocsMax = 48
 
 	// titleConfirmWindow 换歌后这段时间内读到另一个标题，按「首扫读到的是上一首」纠正（见 applyMeta）。
 	titleConfirmWindow = 3 * time.Second
@@ -306,8 +294,29 @@ func (p *AppleMusicPlayer) Start() {
 	}
 }
 
-// runSession 轮询内存并 emit 事件，直到目标进程退出或收到 Stop。
+// legacySource 是 runLegacySession 对旧版内存读取器的需求（生产由 *mem.Reader 实现）。
+type legacySource interface {
+	memReader
+	Valid() bool
+}
+
+// wrapLegacyReader 仅供回退路径离线单测注入可控 legacySource；生产直接透传 *mem.Reader。
+var wrapLegacyReader = func(r *mem.Reader) legacySource { return r }
+
+// runSession 优先以精确只读模式监控；静态布局校验或模块定位失败时打日志并无缝回退既有扫描会话。
 func (p *AppleMusicPlayer) runSession(r *mem.Reader, attachMs int64) {
+	if src, err := openPrecise(r); err == nil {
+		defer src.Close()
+		p.runPreciseSession(src, attachMs)
+		return
+	} else {
+		log.Info("Precise layout unavailable (%v), falling back to legacy memory scan", err)
+	}
+	p.runLegacySession(wrapLegacyReader(r), attachMs)
+}
+
+// runLegacySession 轮询内存并 emit 事件，直到目标进程退出或收到 Stop。
+func (p *AppleMusicPlayer) runLegacySession(r legacySource, attachMs int64) {
 	s := newSession(p, r, time.Now)
 	rumSess := p.registerSessionRUM(s, attachMs)
 	disconnectCause := "process_exited"
@@ -351,20 +360,7 @@ type songState struct {
 	coverURI  string // 已落地的 cover_base64（见 putCover）
 }
 
-// preAttachOwner 是附加时就在内存里的 TTML 在归属表里的主人：来历不明。曲目 key 以标题开头，不会是这个串。
-const preAttachOwner = "\x00附加前"
-
-// metaKey 是 TTML 归属表里的曲目标识：标题 + 歌手。不带时长与专辑——文档可能在加载中（时长未知）
-// 就记到这首歌名下；同一首歌的单曲版与专辑版歌词文档逐字相同，也应通用。
-func metaKey(title, artist string) string { return title + "\x00" + artist }
-
 func (s songState) key() string { return metaKey(s.title, s.artist) }
-
-// keptDoc 是一份留存的歌词文档：全文，与最近一次在全扫里见到它的时刻（超出 keptDocsMax 时按它淘汰）。
-type keptDoc struct {
-	text   string
-	seenAt time.Time
-}
 
 // memReader 是 session 对目标进程的全部需求（实现：*mem.Reader；测试注入假实现回放事件序列）。
 type memReader interface {
@@ -466,15 +462,9 @@ type session struct {
 	coverSrc  []byte           // song.coverHash 那张图的原始字节与 MIME，起缩放用
 	coverMIME string
 
-	// 歌词归属
-	docOwner   map[uint64]string    // TTML 全文哈希 → 它属于哪首歌（metaKey）；"" = 分不清；preAttachOwner = 附加前就在
-	docSeenAt  map[uint64]time.Time // 最近一次给它记归属的时刻（第一次见到、或出现新副本）
-	docAddrs   map[uint64][]uintptr // 上一次全扫时各文档的副本地址（那次没扫到的不在表里）
-	docMissed  map[uint64]int       // 来历不明的文档连续几次全扫没见到
-	docKept    map[uint64]keptDoc   // 记在具体歌名下的文档的全文（见 noteDocs）；归属仍以 docOwner 为准
-	docDur     map[uint64]float64   // 文档最近一次被采用时的曲目时长（见 lyricCandidates）；没被采用过的不在表里
-	scanned    bool                 // 本会话已做过第一次全扫
-	songsBegun int                  // 本会话开始过几首歌
+	// 歌词归属（复用共用 ttmlTracker；匿名嵌入以保留 legacy 测试对 docOwner/docKept/docDur 的直接观测）
+	ttmlTracker
+	songsBegun int // 本会话开始过几首歌
 
 	clk         clock
 	lastLineIdx int
@@ -492,11 +482,7 @@ func newSession(p *AppleMusicPlayer, r memReader, clock func() time.Time) *sessi
 		now:         clock,
 		offsetSec:   float32(p.offsetMs) / 1000,
 		twins:       twinStats{attachedAt: now},
-		docOwner:    map[uint64]string{},
-		docSeenAt:   map[uint64]time.Time{},
-		docMissed:   map[uint64]int{},
-		docKept:     map[uint64]keptDoc{},
-		docDur:      map[uint64]float64{},
+		ttmlTracker: newTTMLTracker(),
 		prevChains:  map[uintptr]string{},
 		curChains:   map[uintptr]string{},
 		dirtyGap:    minScanGap,
@@ -1030,7 +1016,7 @@ func (s *session) applySnapshot(snap mem.Snapshot, now time.Time, songReady, dir
 		announce = s.applyMeta(np, now)
 	}
 	if s.song.resolved && s.needLyrics {
-		if lines, h, found := pickTTML(s.lyricCandidates(snap.Docs), s.song.dur, s.docOwner, s.song.key(), s.songsBegun <= 1); found {
+		if lines, h, found := pickTTML(s.candidates(snap.Docs, s.song.dur), s.song.dur, s.docOwner, s.song.key(), s.allowPreAttach(s.songsBegun)); found {
 			s.applyLyrics(lines, h)
 		}
 	}
@@ -1090,134 +1076,13 @@ func (s *session) scheduleSongScan(now time.Time) {
 	s.songScanAt = next
 }
 
-// noteDocs 给 TTML 文档记归属：**一份文档出现新副本时「正在播放」存储里是哪首歌，它就是哪首歌的**。
-// 新副本 = 这次全扫里它有上一次全扫没有的地址，含文档第一次出现、整份消失后重新出现。
-//
-// TTML 里没有任何歌曲标识，时长又只能当上限用（见 lyricDurSlack），归属只能靠「什么时候出现的」。
-// 真机（2026-10-08，歌词面板关闭，每秒采样各文档的副本地址）：
-//
-//   - 每次一首歌成为当前曲目，它的文档都会出现新地址的副本（重放《白月光》x1→x3、《爱如潮水》0→x3、
-//     《别怕我伤心》x4→x5、《紅蓮華》0→x5）。手动点播时新副本与新存储同一采样出现，早于时长写入约 1s；
-//     自然播完切到下一首时，文档在开播之后才出现（见过 0.3~0.5s，也见过约 2s）。
-//   - 会预取：播放列表起播约 7s 时，当前歌与列表里另一首的文档在同一采样里一起出现。
-//   - 不再是当前曲目后，副本在几十秒到几分钟内陆续回收，可能整份消失、重放时重新出现。
-//
-// 所以归属跟着最近一次新副本走，**覆盖原归属**：只在第一次见到时记的话，附加前就在内存里的文档
-// （preAttachOwner）除第一首外永不采用，预取的文档则记在上一首名下、轮到它时被拒——两种都是等满
-// lyricGrace 报无歌词（同日真机两种都复现了）。两种情形不改记：
-//
-//   - 本会话第一次全扫：只建基线。内存里已有的文档来历不明（附加前各首歌的都在，实测 7 份留了 7 分钟），
-//     一律记 preAttachOwner，只有时长严格对得上才给第一首用（见 pickTTML）。
-//   - 这次没认出任何存储：第一次出现的记 ""，已有归属的不动。
-//
-// 来历不明的文档连续两次全扫都不在内存里就忘掉：之后再出现是重新取回的，按第一次出现算（那次没认出
-// 存储就记 ""，不再算「附加前就在」）。
-//
-// 记在具体歌名下的文档，全文留在 docKept 里，离开内存后仍可用（来历不明的两种不留）。文档可能只在内存里
-// 待一秒（2026-10-09 真机，逐秒采样）：存储换成《信仰》的同一秒它的文档出现 2 份，1 秒后整份消失，这一次
-// 播放期间再没出现过；而这首歌起播慢——时长写入约 1s 后又归零，其后约 9s 才开始走，超过 loadingGrace
-// 走了清屏——就绪时文档早已不在内存里。归属在加载中的那次全扫就记下了，当时却只从当次快照里挑，等满
-// lyricGrace 报了无歌词。文档的寿命差别很大：同一首再放时留了 42 秒，另一首的一直留着。挑歌词时留存的
-// 与当次扫到的一起交给 pickTTML（见 lyricCandidates），归属照旧以 docOwner 为准、随改记与标题纠正转移；
-// clearSong、换歌都不清它，超出 keptDocsMax 丢掉最久没在全扫里见到的。留存的副本只配给采用它时同一时长
-// 的曲目：applyLyrics 把那时的曲目时长记进 docDur，文档改记到另一首歌名下时这条记录作废（同一歌名下出现
-// 新副本、标题纠正、留存被淘汰时保留，见 dropOldestKept），核对在 lyricCandidates。
-//
-// 已知的缝（不用代码去堵）：① 当前歌没有自己的歌词时，其间出现新副本的别的文档（预取的下一首、很晚才到
-// 的上一首）只要过得了时长上限，就会被当前歌采用，并留在它名下，直到这份文档在别的歌名下再出现新副本。
-// ② 预取的文档轮到自己那首时若没有再出现新副本，仍记在别的歌名下、配不上（2026-10-08 五次观察都出现了）。
-// ③ 附加时正在放的那首，文档比音频短就配不上。④ 留存只在本会话内：服务重启后是空的，重启前放过的歌轮到
-// 它时若文档没有出现新副本，仍按来历不明处理（2026-10-09 真机：《crossing field》重启后再放，文档 3 份的
-// 地址都没变；它的 <body dur> 239.054 比曲目时长 248 短 9 秒，严格窗口也配不上，报了无歌词）。⑤ 同名同
-// 歌手的两个版本只靠时长分开，且只管留存的：时长相同的两个版本分不开；短版的文档还留在内存里时（由全扫
-// 带入、不经时长核对），长版仍可能采用它，留存之前就是这样；留存的文档从未被采用过（只在加载中见过）时
-// 没有时长可核对；两个时长不同的版本共用逐字相同的文档时，留存的那份只配给最近采用它的那个时长，另一个
-// 版本要等文档在内存里再出现。
+// noteDocs 委派给共用 ttmlTracker，保留签名供既有单测直接驱动。
 func (s *session) noteDocs(docs []mem.TTMLDoc, np mem.NowPlaying, haveStore bool, now time.Time) {
-	addrs := make(map[uint64][]uintptr, len(docs))
-	for _, d := range docs {
-		h := hashDoc(d.Text)
-		addrs[h] = d.Addrs
-		delete(s.docMissed, h)
-		prev, seenLast := s.docAddrs[h]
-		_, known := s.docOwner[h]
-		switch {
-		case !s.scanned:
-			s.docOwner[h], s.docSeenAt[h] = preAttachOwner, now
-		case haveStore && (!seenLast || hasNewAddr(d.Addrs, prev)):
-			key := metaKey(np.Title, np.Artist)
-			if s.docOwner[h] != key {
-				delete(s.docDur, h) // 改记到另一首歌名下：记着的时长是原先那首的
-			}
-			s.docOwner[h], s.docSeenAt[h] = key, now
-		case !known:
-			s.docOwner[h], s.docSeenAt[h] = "", now
-		}
-		if o := s.docOwner[h]; o != "" && o != preAttachOwner {
-			s.docKept[h] = keptDoc{text: d.Text, seenAt: now}
-		}
+	key := ""
+	if haveStore {
+		key = metaKey(np.Title, np.Artist)
 	}
-	for len(s.docKept) > keptDocsMax {
-		s.dropOldestKept()
-	}
-	s.docAddrs = addrs
-	for h, o := range s.docOwner {
-		if _, seen := addrs[h]; seen || (o != preAttachOwner && o != "") {
-			continue
-		}
-		if s.docMissed[h]++; s.docMissed[h] >= 2 {
-			delete(s.docOwner, h)
-			delete(s.docSeenAt, h)
-			delete(s.docMissed, h)
-		}
-	}
-	s.scanned = true
-}
-
-// dropOldestKept 丢掉留存里最久没在全扫里见到的一份；同一次全扫见到的取哈希小的，结果不随 map 迭代序变。
-// 它被采用时记下的时长（docDur）不删：这份文档日后在同一歌名下再被留存时，仍只配给那个时长——删了的话，
-// 它若只在加载中被重新见到（没再被采用），就没有时长可核对，会被同名的另一个版本采用。每份 16 字节，
-// 量级同 docOwner。
-func (s *session) dropOldestKept() {
-	var oldest uint64
-	found := false
-	for h, k := range s.docKept {
-		if o := s.docKept[oldest]; !found || k.seenAt.Before(o.seenAt) || (k.seenAt.Equal(o.seenAt) && h < oldest) {
-			oldest, found = h, true
-		}
-	}
-	delete(s.docKept, oldest)
-}
-
-// lyricCandidates 返回交给 pickTTML 的候选：这次全扫里的文档，加上留存的。留存的都记在具体歌名下（见
-// noteDocs），是不是当前曲目的、过不过得了时长上限，照旧由 pickTTML 按归属表判。这次也扫到的会重复一份：
-// 全文与哈希相同，副本数记 0、排在扫到的那份之后，挑中哪份结果都一样。
-//
-// 留存的副本若被采用过（docDur 记着那时的曲目时长）、而当前曲目时长不同，不并入：归属键是（标题, 歌手），
-// 分不出同名同歌手的两个版本，<body dur> 又只有上限——先放过 200 秒的短版，再放 300 秒的长版时，留下的
-// 短版文档首扫就被采用，长版自己的文档随后出现也换不上（已有歌词就不再挑），整首用短版的字和时间轴
-// （PR #60 审查 R21）。位置结构的时长是整数秒，同一首歌每次放都一样（2026-10-09 的记录里三首歌各放两三
-// 次，每次相同），按相等比。没被采用过的（只在加载中见过）没有时长可核对，照旧并入。这次全扫里扫到的
-// 文档不经这道核对，规则与留存之前相同。
-func (s *session) lyricCandidates(docs []mem.TTMLDoc) []mem.TTMLDoc {
-	out := slices.Clip(docs)
-	for h, k := range s.docKept {
-		if dur, used := s.docDur[h]; used && dur != s.song.dur {
-			continue
-		}
-		out = append(out, mem.TTMLDoc{Text: k.text})
-	}
-	return out
-}
-
-// hasNewAddr 报告 cur 里有没有 prev 没有的地址。
-func hasNewAddr(cur, prev []uintptr) bool {
-	for _, a := range cur {
-		if !slices.Contains(prev, a) {
-			return true
-		}
-	}
-	return false
+	s.ttmlTracker.noteDocs(docs, key, haveStore, s.songsBegun, now)
 }
 
 // applyMeta 采用扫到的标题，返回是否该宣告曲目（标题变了，含换歌后首次取到）。宣告由调用方在同一次
@@ -1245,12 +1110,7 @@ func (s *session) applyMeta(np mem.NowPlaying, now time.Time) bool {
 			// 新歌的，转给它；更早就属于旧标题的（上一首自己的歌词）不动——旧实现在这里把旧标题名下的
 			// 认领全撤了，时长相同的两首歌相邻时，新歌当场领走上一首的歌词。
 			s.resetTrackRUM(s.rum.isTrackReported())
-			old, key := s.song.key(), metaKey(np.Title, np.Artist)
-			for h, k := range s.docOwner {
-				if k == old && !s.docSeenAt[h].Before(s.songChangedAt) {
-					s.docOwner[h] = key
-				}
-			}
+			s.migrateOwner(s.song.key(), metaKey(np.Title, np.Artist), s.songChangedAt)
 		} else {
 			// 时长没变、也没看到归零：时长相同的下一首（自然播完衔接时归零只有几十毫秒）。按新歌重来。
 			s.flushTrackRecognized()
@@ -1279,8 +1139,7 @@ func (s *session) applyMeta(np mem.NowPlaying, now time.Time) bool {
 // （kugou 踩过同一处）。
 func (s *session) applyLyrics(lines []krc.Line, h uint64) {
 	applyDetailedOffset(lines, s.offsetSec)
-	s.docOwner[h] = s.song.key()
-	s.docDur[h] = s.song.dur // 留存的副本之后只配给同一时长的曲目（见 lyricCandidates）
+	s.recordAdopted(h, s.song.key(), s.song.dur)
 	hint, pure := player.PureMusicHint(toLyricLines(lines, s.offsetSec), buildTitle(s.song.title, s.song.artist))
 	if pure {
 		s.song.pureHint = hint
@@ -1728,96 +1587,6 @@ func betterRep(a, b mem.NowPlaying) bool {
 		return ac
 	}
 	return a.Addr < b.Addr
-}
-
-// pickTTML 从候选的 TTML（一次全扫到的，加上留存的，见 lyricCandidates）里挑属于当前歌的那份并解析。
-// 先过两道与归属无关的筛：<body dur> 不比位置结构时长长出 lyricDurSlack（只是上限，见该常量），最后
-// 一行的起点不晚于音频结束。再看归属（owner，由 noteDocs 按文档最近一次出现新副本时的存储记下）：
-//
-//   - 记在当前歌名下的：用。
-//   - 来历不明的（""）、附加时就在内存里的（preAttachOwner）：只有 <body dur> 落在
-//     [时长, 时长+lyricDurSlack] 才用——这是别无凭据时唯一像样的证据；附加时就在的还要求 allowPreAttach
-//     （只给本会话的第一首：它们能在内存里留几分钟、跨好几首）。
-//   - 记在别的歌名下的：不用。上一首的 TTML 换歌后会残留数秒到十几秒，副本数还可能比新歌多（审查方
-//     真机：两首各 4 份），旧实现按副本数挑，5 次换歌 4 次配上了第一首的歌词。
-//
-// 都满足的里依次比：记在当前歌名下、时长落在严格窗口内、与时长的差、副本数、全文长度、哈希——结果
-// 确定。都不满足就按（暂时）没有歌词处理：宁可没有，不配错。
-func pickTTML(docs []mem.TTMLDoc, dur float64, owner map[uint64]string, key string, allowPreAttach bool) ([]krc.Line, uint64, bool) {
-	type cand struct {
-		lines  []krc.Line
-		hash   uint64
-		mine   bool
-		strict bool
-		off    float64
-		count  int
-		size   int
-	}
-	var cs []cand
-	for _, d := range docs {
-		docDur, ok := lyric.DocDuration(d.Text)
-		if !ok {
-			continue
-		}
-		diff := float64(docDur) - dur
-		if !(diff <= lyricDurSlack) {
-			continue
-		}
-		strict := diff >= 0
-		h := hashDoc(d.Text)
-		o, known := owner[h]
-		mine := known && o == key
-		switch {
-		case mine:
-		case !known, o == "":
-			if !strict {
-				continue
-			}
-		case o == preAttachOwner:
-			if !strict || !allowPreAttach {
-				continue
-			}
-		default:
-			continue
-		}
-		lines := lyric.ParseTTML(d.Text)
-		if len(lines) == 0 {
-			continue // 实测偶见解析出 0 行的变体文档
-		}
-		if !(float64(lines[len(lines)-1].Time) <= dur+1) {
-			continue
-		}
-		cs = append(cs, cand{lines: lines, hash: h, mine: mine, strict: strict, off: math.Abs(diff), count: d.Count, size: len(d.Text)})
-	}
-	if len(cs) == 0 {
-		return nil, 0, false
-	}
-	sort.SliceStable(cs, func(i, j int) bool {
-		a, b := cs[i], cs[j]
-		if a.mine != b.mine {
-			return a.mine
-		}
-		if a.strict != b.strict {
-			return a.strict
-		}
-		if a.off != b.off {
-			return a.off < b.off
-		}
-		if a.count != b.count {
-			return a.count > b.count
-		}
-		if a.size != b.size {
-			return a.size > b.size
-		}
-		return a.hash < b.hash
-	})
-	return cs[0].lines, cs[0].hash, true
-}
-
-func hashDoc(s string) uint64 {
-	h := fnv.New64a()
-	h.Write([]byte(s))
-	return h.Sum64()
 }
 
 func hashBytes(b []byte) uint64 {

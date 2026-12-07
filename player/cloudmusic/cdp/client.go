@@ -360,7 +360,7 @@ func (c *Client) Extract() (*ExtractionData, error) {
 	}
 
 	if err := c.conn.WriteJSON(req); err != nil {
-		c.closed = true
+		c.markClosed()
 		return nil, err
 	}
 
@@ -368,7 +368,7 @@ func (c *Client) Extract() (*ExtractionData, error) {
 	for {
 		var res Result
 		if err := c.conn.ReadJSON(&res); err != nil {
-			c.closed = true
+			c.markClosed()
 			return nil, err
 		}
 
@@ -391,11 +391,17 @@ func (c *Client) Extract() (*ExtractionData, error) {
 	}
 }
 
-func (c *Client) Close() {
+// markClosed 置已断标志并关闭底层连接（幂等）。读写失败的路径须经它，不得只置标志：runSession 因 IsClosed() 退出后
+// 不调 Close，只置标志的连接没有别的关闭点，滞留到网易云退出或被回收（issue #261）。
+func (c *Client) markClosed() {
 	if !c.closed {
 		c.conn.Close()
 		c.closed = true
 	}
+}
+
+func (c *Client) Close() {
+	c.markClosed()
 }
 
 func (c *Client) IsClosed() bool {
@@ -420,7 +426,7 @@ func (c *Client) Evaluate(expression string) (string, error) {
 	}
 
 	if err := c.conn.WriteJSON(req); err != nil {
-		c.closed = true
+		c.markClosed()
 		return "", err
 	}
 
@@ -428,7 +434,7 @@ func (c *Client) Evaluate(expression string) (string, error) {
 	for {
 		var res Result
 		if err := c.conn.ReadJSON(&res); err != nil {
-			c.closed = true
+			c.markClosed()
 			return "", err
 		}
 		if res.ID == id {
@@ -463,7 +469,7 @@ func (c *Client) EvaluateAsync(expression string) (string, error) {
 	}
 
 	if err := c.conn.WriteJSON(req); err != nil {
-		c.closed = true
+		c.markClosed()
 		return "", err
 	}
 
@@ -471,7 +477,7 @@ func (c *Client) EvaluateAsync(expression string) (string, error) {
 	for {
 		var res Result
 		if err := c.conn.ReadJSON(&res); err != nil {
-			c.closed = true
+			c.markClosed()
 			return "", err
 		}
 

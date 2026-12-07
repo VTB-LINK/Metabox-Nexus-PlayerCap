@@ -1,7 +1,7 @@
 package assoc
 
 // 本文件是后台读取者（设计 §6.2～§6.7）：每个酷狗会话一个 goroutine，承担确认、内存只读快照、
-// 换歌双拍归属核验、单飞后台文件/队列表 I/O、以及降级后的数据库解析与监视。
+// 换歌归属核验（流式 hash、换歌屏障与双拍稳定窗口，§6.3 第 2 条）、单飞后台文件/队列表 I/O、以及降级后的数据库解析与监视。
 // 会话的轮询线程只写入 hash、非阻塞地取结果，不做文件或进程内存 I/O。
 
 import (
@@ -40,6 +40,7 @@ const (
 	memPollEvery   = 200 * time.Millisecond // 内存模式常规轮询间隔
 	memFastRetry   = 50 * time.Millisecond  // 内存未对齐/撕裂/搜词中/虚表异常的快速重试间隔
 	memSettleDelay = 25 * time.Millisecond  // 换歌归属双拍稳定窗口
+	memBarrierMax  = time.Second            // 换歌屏障自首次命中起的上限，满即退回现行做法
 	playGrace      = 5 * time.Second        // PlayedAt 相对切歌时刻的容差
 	maxMemNotReady = 10                     // 打开进程内存未就绪的上限次数
 	maxBadVtable   = 3                      // 运行期连续虚表校验失败降级阈值
@@ -196,7 +197,62 @@ type fileStat struct {
 	ok   bool
 }
 
-// settleState 是换歌归属双拍稳定窗口的基准快照。
+// lyricMgrState 是换歌屏障比对的歌词管理器 8 项（设计 §6.3 第 2 条）：都随 CLyric 对象走，酷狗换歌前的复位
+// （TaskID 写 0，SearchDone、NoLyricFound 清零）碰不到它们，故不比这三项；IsUserUnassociated 复位是否清未核实，
+// 取消关联另由 AssocPath 带着。不含播放链 7 项：它们属于新歌一侧，换歌时必变；不含两项快慢偏移：
+// 「调节歌词快慢」在同一个 CLyric 上原地改写它们，不标识歌曲。
+type lyricMgrState struct {
+	implPtr       uintptr
+	clyricPtr     uintptr
+	krcID         uint32
+	assocPath     string
+	vecBegin      uintptr
+	vecEnd        uintptr
+	formatType    uint32
+	lyricFilePath string
+}
+
+func lyricMgrOf(s memSnapshot) lyricMgrState {
+	return lyricMgrState{
+		implPtr:       s.ImplPtr,
+		clyricPtr:     s.CLyricPtr,
+		krcID:         s.KrcID,
+		assocPath:     s.AssocPath,
+		vecBegin:      s.VecBegin,
+		vecEnd:        s.VecEnd,
+		formatType:    s.FormatType,
+		lyricFilePath: s.LyricFilePath,
+	}
+}
+
+// isUnassocSnap 判快照是否处于酷狗的「用户取消关联」。
+func isUnassocSnap(s memSnapshot) bool {
+	return s.IsUserUnassociated || s.AssocPath == "用户取消关联"
+}
+
+// switchBarrier 是换歌屏障（#260）：酷狗换歌时先写 Overlay，OnSongChanged 换 CLyric 晚到；它先分配新 CLyric 再释放旧的，
+// 执行之后的 CLyricPtr 必不等于执行之前的。新 hash 下读到的 8 项与上一首的 lm 完全相同、且 TaskID 不大于上一首的值，
+// 即酷狗尚未为新歌执行 OnSongChanged：不发结果、按 memFastRetry 重读，自 firstHit 起满 memBarrierMax 撤掉，
+// 以兜底分配器复用地址的误拦。
+type switchBarrier struct {
+	set      bool
+	lm       lyricMgrState
+	taskID   uint32    // 上一首的 TaskID：LocalCheckTask 每次写入的值逐次增大、不受复位影响，读到更大的值即新歌已起搜词
+	firstHit time.Time // 本首第一次命中的时刻；零值即本首还没命中
+}
+
+// barrierOf 以上一首的屏障候选设屏障。候选为取消关联且 CLyric 为空时不设：在新 hash 下放出去只能是 KindUnassociated，
+// 没有歌词可错推；设了反而会在新歌为取消关联重播（不写 TaskID）且复用该 CLyric 地址时拦满 memBarrierMax，
+// 其间会话超时在线取词、显示在线歌词，违背取消关联的歌重播保持无词（设计 §6.3 第 2 条设计审 c1）。
+func barrierOf(cand memSnapshot) switchBarrier {
+	if isUnassocSnap(cand) && cand.LyricFilePath == "" && cand.VecBegin == cand.VecEnd {
+		return switchBarrier{}
+	}
+	return switchBarrier{set: true, lm: lyricMgrOf(cand), taskID: cand.TaskID}
+}
+
+// settleState 是换歌归属双拍稳定窗口的基准快照。屏障撤掉之后才进入这一关，它过滤 OnSongChanged 执行中途的状态
+// （新 CLyric 已写入，+0x70、+0x90..0x92 尚未清），与屏障各管一段。
 type settleState struct {
 	handle    songHandle
 	clyricPtr uintptr
@@ -498,6 +554,9 @@ type worker struct {
 	memFoundPtr         uintptr
 	memRevoked          bool
 	settleBase          settleState
+	barrier             switchBarrier
+	barrierCand         memSnapshot // 屏障候选：本首最近一份过了第一关的快照，换 hash 时经 barrierOf 转作屏障
+	hasBarrierCand      bool
 	songStart           time.Time
 	prevSongPlayedAt    int64
 	curPlayedAt         int64
@@ -670,6 +729,13 @@ func (w *worker) onHash(ctx context.Context, h string) {
 		w.memFoundPtr = 0
 		w.memRevoked = false
 		w.settleBase = settleState{}
+		// 换歌屏障以上一首的屏障候选设（候选为取消关联且 CLyric 为空时不设、并清掉已有屏障）；上一首没有过第一关的快照时
+		// 保留已有屏障（仍是更早一首的状态）。计时按本首重新算。
+		if w.hasBarrierCand {
+			w.barrier = barrierOf(w.barrierCand)
+		}
+		w.barrier.firstHit = time.Time{}
+		w.barrierCand, w.hasBarrierCand = memSnapshot{}, false
 		w.songStart = time.Now()
 		w.prevSongPlayedAt = max(w.prevSongPlayedAt, w.curPlayedAt)
 		w.curPlayedAt = 0
@@ -780,6 +846,7 @@ func (w *worker) pollMem(ctx context.Context) {
 		w.memFoundPtr = 0
 		w.memRevoked = false
 		w.settleBase = settleState{}
+		w.barrier, w.barrierCand, w.hasBarrierCand = switchBarrier{}, memSnapshot{}, false
 		w.lastMemSnap = memSnapshot{}
 		w.hasLastMemSnap = false
 		w.lastMemSent = memSentSig{}
@@ -809,6 +876,7 @@ func (w *worker) pollMem(ctx context.Context) {
 			w.memFoundPtr = 0
 			w.memRevoked = false
 			w.hasLastMemSnap = false
+			w.barrier, w.barrierCand, w.hasBarrierCand = switchBarrier{}, memSnapshot{}, false
 			w.memNextPoll = time.Time{}
 			w.memNextDBStat = time.Time{}
 			w.memDBGen++
@@ -832,11 +900,31 @@ func (w *worker) pollMem(ctx context.Context) {
 	w.badVtableCount = 0
 	targetHash := strings.TrimSpace(w.hash)
 
-	// 第一关：当前播放句柄有效且流式 Hash 精确匹配（跨音质缓存不再比对内嵌 <32hex>）。
+	// 第一关：当前播放句柄有效且流式 Hash 精确匹配（跨音质缓存不再比对内嵌 <32hex>）。不过时屏障保留、不计时。
 	if snap.Handle.ListPtr == 0 || !strings.EqualFold(strings.TrimSpace(snap.CurrentSongHash), targetHash) {
 		w.settleBase = settleState{}
 		w.memNextPoll = now.Add(memFastRetry)
 		return
+	}
+
+	// 换歌屏障：屏障候选不论本快照是否被拦下、是否过第二关都更新，上一首未稳即被切走时下一首仍有屏障（设计 §6.3 第 2 条）。
+	// 8 项与屏障不同或 TaskID 大于屏障值即撤掉，本首之后不再比对；否则自首次命中起未满 memBarrierMax 不发结果、快速重读。
+	w.barrierCand, w.hasBarrierCand = snap, true
+	if w.barrier.set && !w.hashSettled {
+		if lyricMgrOf(snap) != w.barrier.lm || snap.TaskID > w.barrier.taskID {
+			w.barrier = switchBarrier{}
+		} else {
+			if w.barrier.firstHit.IsZero() {
+				w.barrier.firstHit = now
+			}
+			held := now.Sub(w.barrier.firstHit)
+			if held < memBarrierMax {
+				w.memNextPoll = now.Add(memFastRetry)
+				return
+			}
+			log.Detail("KuGou lyric manager still matches the previous song %dms after the song change; proceeding with its current state", held.Milliseconds())
+			w.barrier = switchBarrier{}
+		}
 	}
 
 	// 第二关：切歌进入的双拍稳定窗口启发式。
@@ -897,7 +985,7 @@ func (w *worker) cancelMemFileIO() {
 
 func (w *worker) evaluateMemSnap(ctx context.Context, snap memSnapshot, now time.Time) time.Duration {
 	// 1. 取消关联最高优先：立即作废在飞文件读并清词，不受卡死文件 I/O 阻塞。
-	if snap.IsUserUnassociated || snap.AssocPath == "用户取消关联" {
+	if isUnassocSnap(snap) {
 		w.cancelMemFileIO()
 		w.memFoundPtr = 0
 		w.memRevoked = false
@@ -995,12 +1083,15 @@ func (w *worker) evaluateMemSnap(ctx context.Context, snap memSnapshot, now time
 	}
 
 	// 4. 其余（搜词进行中）：若本首已发过 KindFound 或处于已撤销态，发 MemoryNoLyric=true 撤销误采纳旧词，并继续快速复检。
-	if w.memFoundPtr != 0 || w.memRevoked {
+	// 本首上次发出的是 KindUnassociated 时同样发出，作为取消关联之后的解除信号：换歌屏障拦不住时新歌可能误收上一首的
+	// 取消状态，其后新歌为搜词中的空 CLyric，不发则会话无从得知酷狗已不再取消关联（设计 §6.4.2 第 4 条，#260）。
+	// 第 1 条先于本条判定，MemoryNoLyric 为真的结果只在快照不处于取消关联时发出。
+	if w.memFoundPtr != 0 || w.memRevoked || w.lastMemSent.kind == KindUnassociated {
 		if w.memFoundPtr != 0 {
 			w.cancelMemFileIO()
 			w.memFoundPtr = 0
-			w.memRevoked = true
 		}
+		w.memRevoked = true
 		w.sendMem(Result{
 			Hash:          w.hash,
 			Kind:          KindNone,
@@ -1158,6 +1249,8 @@ func (w *worker) confirm(ctx context.Context) bool {
 			w.badVtableCount = 0
 			w.memFoundPtr = 0
 			w.memRevoked = false
+			w.lastMemSnap, w.hasLastMemSnap = memSnapshot{}, false
+			w.barrier, w.barrierCand, w.hasBarrierCand = switchBarrier{}, memSnapshot{}, false
 		}
 		w.conf, w.dbPath, w.lastPID = &c, filepath.Join(c.DataDir, dbFileName), c.PID
 		log.Info("Local lyric association enabled (KuGou %s, data directory %s)", c.Version, c.DataDir)

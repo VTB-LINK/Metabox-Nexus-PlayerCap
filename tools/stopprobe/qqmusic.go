@@ -6,11 +6,13 @@ package main
 // QQMusicMem.ReadAllMetadata（歌名、歌手、songID、songMid、进度、时长、播放状态字段原值），即 qqmusic.go 每拍做的
 // 同一读取；不调 InjectSliderAOB / InjectProgressAOB。ReadAllMetadata 只交出解析后的结构，故记录该结构的全部字段。
 //
-// 读取核对：生产的 ReadBytes 不看 ReadProcessMemory 的返回值与实际读到的字节数，读失败时交出全零缓冲、解析成空歌名，
-// 与「没有歌」分不开。本工具另开一个只读句柄（PROCESS_QUERY_INFORMATION | PROCESS_VM_READ，同 qqProcessAccess，
+// 读取核对：ReadAllMetadata 把读失败的歌名交成空歌名，与「没有歌」分不开（宽字符串读失败由 ReadWideString 报出、
+// ReadAllMetadata 按空串处理；SSO 与 songID 经 ReadBytes、ReadUint32，不看 ReadProcessMemory 的返回值与实际读到的
+// 字节数，读失败时交出全零缓冲）。本工具另开一个只读句柄（PROCESS_QUERY_INFORMATION | PROCESS_VM_READ，同 qqProcessAccess，
 // 进程照 ConnectQQMusic 取第一个载入了 QQMusic.dll 的 QQMusic.exe），在每次 ReadAllMetadata 之后按同样的地址与长度
-// 重读歌名、歌手（两个结构）与 songID，核对是否都读满，记为 read_ok。两次读取相隔微秒级，不是同一次读取；songMid、
-// 进度、时长、播放状态的读取不在核对之内（播放状态 ReadAllMetadata 已自带 play_state_ok）。
+// 重读歌名、歌手（两个结构）与 songID（宽字符串经生产的 qqmusic.ReadWide 按页分段读），核对是否都读满，记为 read_ok。
+// 两次读取相隔微秒级，不是同一次读取；songMid、进度、时长、播放状态的读取不在核对之内（播放状态 ReadAllMetadata 已自带
+// play_state_ok）。
 //
 // 前提：QQ 音乐在运行，版本在 knownVersions 里；未收录的版本生产代码按距离借用偏移表（日志有告警），读到的歌名
 // 可能是垃圾、播放状态字段不读（play_state_ok 恒为假）。
@@ -164,15 +166,15 @@ func (c *qqCheck) check() string {
 	miss := func(what string, addr uintptr, n int) string {
 		return fmt.Sprintf("%s %#x 读 %d 字节未读满", what, addr, n)
 	}
-	// wide 读 WCHAR* 指针及其所指（ReadWideString(ptr, 256) 读 512 字节；指针为 0 时不读）。
+	// wide 读 WCHAR* 指针及其所指（同 ReadWideString(ptr, 256)：按页分段读到结束符，至多 256 个码元；指针为 0 时不读）。
 	wide := func(what string, addr uintptr) string {
 		p, ok := u32(addr)
 		if !ok {
 			return miss(what+"指针", addr, 4)
 		}
 		if p != 0 {
-			if _, ok := c.read(uintptr(p), 512); !ok {
-				return miss(what, uintptr(p), 512)
+			if _, ok := qqmusic.ReadWide(c.read, uintptr(p), 256); !ok {
+				return fmt.Sprintf("%s %#x 读到结束符之前未读满", what, p)
 			}
 		}
 		return ""

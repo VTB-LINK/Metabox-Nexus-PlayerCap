@@ -36,6 +36,7 @@ var noticeCoverageEN = map[string]string{
 	"config.effect_strategy": "config.yml",
 	"unexpected":             "anomaly type",
 	"process":                "Audio capture",
+	"recovered_panic":        "call stack",
 }
 
 // gatewayNoticeCoverageEN 是 gatewayNoticeCoverage 的英文对照：请求头 → 更新段英文关键词。

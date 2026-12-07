@@ -10,6 +10,9 @@ import "testing"
 // defer，但那条路径要有真进程，没有离线测试。
 //
 // 变异自证（隔离副本，实测）：去掉 eachRegion 里的 `defer r.dropOversizedBuf()`，超限的缓冲仍留着而红。
+//
+// 区筛选没有离线用例：本用例的 Reader 不遍历任何区。把 eachRegion 的条件放宽为只看 State == memCommit（去掉
+// MEM_PRIVATE 与 PAGE_READWRITE 两项），player/applemusic 及其 mem、lyric 子包全绿（实测）。
 func TestEachRegionDropsOversizedBufOnReturn(t *testing.T) {
 	r := &Reader{buf: make([]byte, maxKeptBuf+1)}
 	called := false

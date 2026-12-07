@@ -69,6 +69,7 @@ func (b *amBlockTracker) onRecovered() {
 type amPendingTrack struct {
 	songChangedAt time.Time
 	lyricReadyAt  time.Time
+	clockMode     string
 	lyricSource   string
 	lyricFormat   string
 	lineCount     int
@@ -91,6 +92,7 @@ type amSessionRUM struct {
 
 	metaBlockedAt time.Time
 
+	clockMode      string
 	announcedAt    time.Time
 	lyricReadyAt   time.Time
 	trackReported  bool
@@ -112,16 +114,14 @@ func (p *AppleMusicPlayer) FlushRUM() {
 	})
 }
 
-func (p *AppleMusicPlayer) registerSessionRUM(s *session, attachMs int64) *amSessionRUM {
+func (p *AppleMusicPlayer) registerRUM(r *amSessionRUM, now time.Time, attachMs int64) *amSessionRUM {
 	if attachMs < 0 {
 		attachMs = 0
 	}
-	now := s.now()
 	rumSess, ok := p.rumGate.Register(
 		func() *amSessionRUM {
-			r := s.rum
 			if r == nil {
-				r = newAMSessionRUM(s.now)
+				r = newAMSessionRUM(time.Now)
 			}
 			r.mu.Lock()
 			r.sessionActive = true
@@ -143,9 +143,17 @@ func (p *AppleMusicPlayer) registerSessionRUM(s *session, attachMs int64) *amSes
 		},
 	)
 	if !ok {
-		s.rum = nil
 		return nil
 	}
+	return rumSess
+}
+
+func (p *AppleMusicPlayer) registerSessionRUM(s *session, attachMs int64) *amSessionRUM {
+	r := s.rum
+	if r == nil {
+		r = newAMSessionRUM(s.now)
+	}
+	rumSess := p.registerRUM(r, s.now(), attachMs)
 	s.rum = rumSess
 	return rumSess
 }
@@ -205,6 +213,59 @@ func (r *amSessionRUM) isTrackReported() bool {
 	return v
 }
 
+func (r *amSessionRUM) setClockMode(mode string) {
+	if r == nil || mode == "" {
+		return
+	}
+	r.mu.Lock()
+	r.clockMode = mode
+	if r.pending != nil && !r.pending.emitted {
+		r.pending.clockMode = mode
+	}
+	r.mu.Unlock()
+}
+
+func (r *amSessionRUM) resetTrack(keepReported bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.announcedAt = time.Time{}
+	r.lyricReadyAt = time.Time{}
+	r.stagedCoverOut = player.CoverOutcome{Action: player.CoverActionNone}
+	r.pending = nil
+	if !keepReported {
+		r.trackReported = false
+	}
+	r.mu.Unlock()
+}
+
+func (r *amSessionRUM) emitLatePanelLyricUpdate(now time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.ended {
+		r.mu.Unlock()
+		return
+	}
+	annAt := r.announcedAt
+	r.mu.Unlock()
+
+	var sinceMs int64
+	if !annAt.IsZero() {
+		sinceMs = now.Sub(annAt).Milliseconds()
+		if sinceMs < 0 {
+			sinceMs = 0
+		}
+	}
+	rum.Track(rum.CatLyricTrack, "track_lyric_updated", rum.Props{
+		"player":            PlayerName,
+		"reason":            "late_panel_opened",
+		"since_announce_ms": sinceMs,
+	})
+}
+
 func (r *amSessionRUM) onAnnounced(now, songChangedAt time.Time, docHash uint64, lyrics []krc.Line, pureHint string, lyricsReady bool) {
 	if r == nil {
 		return
@@ -219,6 +280,7 @@ func (r *amSessionRUM) onAnnounced(now, songChangedAt time.Time, docHash uint64,
 		r.pending = &amPendingTrack{
 			songChangedAt: songChangedAt,
 			lyricReadyAt:  r.lyricReadyAt,
+			clockMode:     r.clockMode,
 			lyricSource:   src,
 			lyricFormat:   format,
 			lineCount:     lineCount,
@@ -410,10 +472,14 @@ func emitAMTrackRecognized(p *amPendingTrack, now time.Time) {
 	if lyricFmt == "" {
 		lyricFmt = "none"
 	}
+	clockMode := p.clockMode
+	if clockMode == "" {
+		clockMode = "memory_twin"
+	}
 	player.NoteTrackRecognized()
 	rum.Track(rum.CatLyricTrack, "track_recognized", rum.Props{
 		"player":                PlayerName,
-		"clock_mode":            "memory_twin",
+		"clock_mode":            clockMode,
 		"lyric_source":          lyricSrc,
 		"lyric_format":          lyricFmt,
 		"line_count":            p.lineCount,
@@ -465,18 +531,7 @@ func (s *session) endSessionRUM(disconnectCause string) {
 }
 
 func (s *session) resetTrackRUM(keepReported bool) {
-	if s.rum == nil {
-		return
-	}
-	s.rum.mu.Lock()
-	s.rum.announcedAt = time.Time{}
-	s.rum.lyricReadyAt = time.Time{}
-	s.rum.stagedCoverOut = player.CoverOutcome{Action: player.CoverActionNone}
-	s.rum.pending = nil
-	if !keepReported {
-		s.rum.trackReported = false
-	}
-	s.rum.mu.Unlock()
+	s.rum.resetTrack(keepReported)
 }
 
 func (s *session) emitCompat(signal string, elapsedMs int64) {
@@ -573,29 +628,7 @@ func (s *session) flushTrackRecognized() {
 }
 
 func (s *session) emitLatePanelLyricUpdate(now time.Time) {
-	if s.rum == nil {
-		return
-	}
-	s.rum.mu.Lock()
-	if s.rum.ended {
-		s.rum.mu.Unlock()
-		return
-	}
-	annAt := s.rum.announcedAt
-	s.rum.mu.Unlock()
-
-	var sinceMs int64
-	if !annAt.IsZero() {
-		sinceMs = now.Sub(annAt).Milliseconds()
-		if sinceMs < 0 {
-			sinceMs = 0
-		}
-	}
-	rum.Track(rum.CatLyricTrack, "track_lyric_updated", rum.Props{
-		"player":            PlayerName,
-		"reason":            "late_panel_opened",
-		"since_announce_ms": sinceMs,
-	})
+	s.rum.emitLatePanelLyricUpdate(now)
 }
 
 func emitAMClockGuard(outcome string, deltaSec float64, held time.Duration) {

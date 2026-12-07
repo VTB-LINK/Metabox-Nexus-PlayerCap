@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"Metabox-Nexus-PlayerCap/rum"
+	"Metabox-Nexus-PlayerCap/telemetry"
 
 	"github.com/gorilla/websocket"
 )
@@ -174,12 +175,16 @@ func (s *Server) AudioHub() *audioHub {
 
 // audioRecover 是音频子系统 goroutine 的本地 panic 兜底（§1 主服务侧 panic 隔离的有意豁免）。
 // 音频相关 goroutine 一律用它、**绝不挂 telemetry.Guard**——Guard 会 re-panic 杀主进程=直播事故，
-// 而音频故障必须被隔离在音频子系统内、不拖垮歌词/特效主线。仅记日志、不 re-panic。
+// 而音频故障必须被隔离在音频子系统内、不拖垮歌词/特效主线。记日志并上报（reportRecovered）、不 re-panic。
 func audioRecover(label string) {
 	if r := recover(); r != nil {
 		serverLog.Warn("[audio] %s panic recovered locally: %v", label, r)
+		reportRecovered(label, r)
 	}
 }
+
+// reportRecovered 上报 audioRecover 接住的 panic、不再抛出（issue #121，见 telemetry.ReportRecovered）；测试换成桩。
+var reportRecovered = telemetry.ReportRecovered
 
 // handleAudioWS 是 /audio-ws（playerName==""，root 跟随 activePlayer）与
 // /<player>/audio-ws（playerName 固定）的连接处理器工厂，形态照 handleWS/handleEffectWS。

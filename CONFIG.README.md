@@ -89,7 +89,7 @@ sodamusic-offset: -340
 # sodamusic-audio-normalize: false   # 波形音量归一化开关：不写=跟随全局 audio-normalize
 
 # Apple Music 配置
-applemusic-offset: -900
+applemusic-offset: -250
 # applemusic-poll: 50     # 低于 50 会被静默抬到 50
 # applemusic-idle-hide: 15   # 无活跃自动隐藏（秒）：不写=跟随全局 per-player-idle-hide，0=关
 # applemusic-audio-normalize: false   # 波形音量归一化开关：不写=跟随全局 audio-normalize

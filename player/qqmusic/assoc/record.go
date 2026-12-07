@@ -7,13 +7,14 @@ import (
 	"unicode/utf8"
 )
 
-// QQ 内存里当前歌曲记录的读取上限（设计 §6.4 第 4 步）。
+// QQ 内存里当前歌曲记录的读取上限（#218 设计 §6.4 第 4 步，#238 设计 §4.2）。
 const (
 	RecordTailMax  = 192 // 每处前缀命中自 http 起至多看的字节数（尾部窗口）
 	RecordURLMax   = 128 // 网址须在尾部的前 128 字节内
 	RecordParamMax = 32  // 参数 0 连同其后的 & 须在 0= 或 =&0= 之后的 32 字节内
 	RecordHitsMax  = 64  // 前缀命中至多看 64 处，第 65 处即停、判不唯一
 	RecordStrMax   = 256 // 专辑、歌手、歌名各至多读 256 个 UTF-16 码元，其内须有 NUL
+	ChainURLMax    = 128 // 指针链所指 UTF-16 网址至多读 128 个码元，其内须有 NUL
 )
 
 // RecordNeedle 拼出当前歌曲记录的前缀（设计 §6.4 第 4 步「前缀」）：专辑、歌手、歌名三段 UTF-8 原样直接相接（不去空白、
@@ -123,7 +124,7 @@ type RecordConclusion struct {
 // 不合的作废，作废的命中一律不计。合格命中按网址种类分为 id 键与 mid 键两组，各自去重。再按次序定结论，先成立的为准：
 //  1. OverCap：不唯一，完整与否都如此。
 //  2. 扫描完整、有合格的 id 键网址：只看 id 键网址，一种即认出，多于一种为不唯一；合格的 mid 键网址与待换算的命中都不看
-//     （id 键优先：两种键的记录并存时 QQ 所用的都是 id 键，是观察所得的经验规则，见设计 §6.4 第 4 步）。
+//     （id 键优先：仅在未走指针链或读链未通过而退回扫描时起作用，是两种键记录并存时的经验规则，见 #218 设计 §6.4 第 4 步、#238 设计 §4.4）。
 //  3. 有待换算：待换算。
 //  4. 扫描不完整：不完整。
 //  5. 其余（完整，合格命中只有 mid 键网址或没有）：0 种为找不到，1 种为认出，多于 1 种为不唯一。
@@ -185,12 +186,50 @@ func ConcludeRecord(sc RecordScan, songID uint32, songMid string) RecordConclusi
 	return c
 }
 
-// MergeConclusion 把本代次此前的结论 prev 与这一次的结论 cur 并成本代次的结论（设计 §6.4 第 4 步「结论」）：cur 为认出或不唯一
-// 即取 cur（认出别的网址即改换，不唯一即作废此前认出的）；否则 prev 为认出即取 prev（找不到、不完整、待换算与读不出的零值只是
-// 这一次没看到，不推翻已认出的）；否则取 cur。
+// MergeConclusion 把本代次此前的结论 prev 与这一次的结论 cur 并成本代次的结论（#218 设计 §6.4 第 4 步「结论」、#238 设计 §4.4）：
+// 链的认出按认出合并。cur 为认出或不唯一即取 cur（认出别的网址即改换，不唯一即作废此前认出的）；否则 prev 为认出即取 prev
+// （找不到、不完整、待换算与读不出的零值只是这一次没看到，不推翻已认出的）；否则取 cur。
 func MergeConclusion(prev, cur RecordConclusion) RecordConclusion {
 	if cur.Verdict != RecordFound && cur.Verdict != RecordAmbiguous && prev.Verdict == RecordFound {
 		return prev
 	}
 	return cur
+}
+
+// ChainVerdict 是对指针链读出的网址做归属核对的结果（#238 设计 §4.3）。
+type ChainVerdict int
+
+const (
+	ChainMalformed ChainVerdict = iota // 格式不合：ClassifySongURL 不归为 KindID 或 KindMid
+	ChainOK                            // 通过：网址的键等于当前歌曲的对应编号
+	ChainMismatch                      // 核不上：对应编号已知，但与网址的键不等（如换歌后缓冲尚未改写的旧值）
+	ChainPending                       // 核不了：对应编号尚未就绪（id 键缺 songID，或 mid 键缺 songMid）
+)
+
+// CheckChainURL 核对指针链读出的网址 u 是否属于当前歌曲（#238 设计 §4.3）。先经 ClassifySongURL 归类，非 KindID/KindMid 为
+// 格式不合（ChainMalformed）；KindID 在 songID 为 0 时核不了（ChainPending）、等于 songID 为通过（ChainOK）、否则核不上
+// （ChainMismatch）；KindMid 在 songMid 为空时核不了（ChainPending）、区分大小写等于 songMid 为通过（ChainOK）、否则核不上
+// （ChainMismatch）。
+func CheckChainURL(u string, songID uint32, songMid string) ChainVerdict {
+	kind, mid, id := ClassifySongURL(u)
+	switch kind {
+	case KindID:
+		if songID == 0 {
+			return ChainPending
+		}
+		if id == songID {
+			return ChainOK
+		}
+		return ChainMismatch
+	case KindMid:
+		if songMid == "" {
+			return ChainPending
+		}
+		if mid == songMid {
+			return ChainOK
+		}
+		return ChainMismatch
+	default:
+		return ChainMalformed
+	}
 }

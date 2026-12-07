@@ -121,7 +121,8 @@ type assocDeps struct {
 }
 
 // defaultAssocDeps 是出货代码的依赖。取不到 %APPDATA% 时配置目录不是绝对路径，读取者启动即停用。rec 见 assocDeps.record。
-func defaultAssocDeps(pid uint32, version string, rec *recordSource) assocDeps {
+// 声明为变量只为会话级用例（sessionreplay_test.go）给真 runSession 换上读取者的桩依赖，生产恒为这一实现。
+var defaultAssocDeps = func(pid uint32, version string, rec *recordSource) assocDeps {
 	dir, _ := os.UserConfigDir()
 	return assocDeps{
 		configDir: filepath.Join(dir, "Tencent", "QQMusic"),
@@ -302,15 +303,18 @@ type fillState struct {
 	got     songDetail
 }
 
-// recordState 是一个代次读当前歌曲记录的状态（设计 §6.4 第 4 步「何时读」）：本代次首次有候选时当即读第 0 次，此后按
-// localAttemptAt 读完，认出之后照读（复扫），至多 recordReadsMax 次；各次的结论经 assoc.MergeConclusion 并成本代次的结论，
-// 缓存到代次变化，关联表变化只按它重选、不重读。
+// recordState 是一个代次读当前歌曲记录的状态（#218 设计 §6.4 第 4 步「何时读」，#238 设计 §4.4）：本代次首次有候选时
+// 当即读第 0 次，此后按 localAttemptAt 读完，认出之后照读（复读），至多 recordReadsMax 次；每次读在启用链的版本上先读
+// 当前歌曲网址指针链，未通过时按版本决定是否退回前缀扫描；各次的结论经 assoc.MergeConclusion 并成本代次的结论，缓存到
+// 代次变化，关联表变化只按它重选、不重读。lastChain 记本代次最近一次已完成读取（未中止）的读链结果，供补读与上报，随代次
+// 变化清空。
 type recordState struct {
-	base     time.Time              // 本轮日程的起点；零值即本轮尚未开始
-	step     int                    // 下一次按日程读在 localAttemptAt 中的下标
-	reads    int                    // 本代次已读的次数（中止的不计）
-	conc     assoc.RecordConclusion // 本代次的结论；尚未读、或各次都读不出前缀或歌名不符时为零值（RecordNone）
-	rereadAt time.Time              // 补读的时刻（idsUpdated）：待换算之后所缺的编号补上，或已认出而已在用的编号换了值之时；零值即没有
+	base      time.Time              // 本轮日程的起点；零值即本轮尚未开始
+	step      int                    // 下一次按日程读在 localAttemptAt 中的下标
+	reads     int                    // 本代次已读的次数（中止的不计）
+	conc      assoc.RecordConclusion // 本代次的结论；尚未读、只读链未通过、或各次都读不出前缀或歌名不符时为零值（RecordNone）
+	lastChain chainStatus            // 本代次最近一次已完成读取（未中止）的读链结果；不读链或尚未读时为 chainNone
+	rereadAt  time.Time              // 补读的时刻（idsUpdated）：待换算或读链核不了之后所缺的编号补上，或已认出而已在用的编号换了值之时；零值即没有
 }
 
 // run 定位并解析关联表，然后等会话写入歌曲与各项定时处理，直到取消或停用。每轮先处理新写入的歌，否则只做一项到期的
@@ -667,19 +671,23 @@ func (w *assocWorker) fillIDs(now time.Time) {
 	w.evaluate()
 }
 
-// idsUpdated 在同一代次里编号可能变了之后调用（会话交来详情结果、兜底成功），id0、mid0 是之前的 ids()（设计 §6.4 第 4 步
-// 「何时读」）。都不清日程与次数，补读不占日程、计入 recordReadsMax：
-//   - 已在用的编号换了值（如兜底所得被不同的会话已得取代）而本代次已认出：认出只经旧编号核对过，作废（结论置零值，求结果时
-//     按无条目），排一次补读按新编号重新核对；已读满即不再读，保持无条目。
+// idsUpdated 在同一代次里编号可能变了之后调用（会话交来详情结果、兜底成功），id0、mid0 是之前的 ids()（#218 设计 §6.4 第 4 步
+// 「何时读」，#238 设计 §4.4）。都不清日程与次数，补读不占日程、计入 recordReadsMax：
+//   - 已在用的编号换了值（如兜底所得被不同的会话已得取代）而本代次已认出：认出只经旧编号核对过，作废（结论置零值、lastChain
+//     清为 chainNone，求结果时按无条目），排一次补读按新编号重新核对；已读满即不再读，保持无条目。
 //   - 补上原本缺的编号不作废已认出的：认出的网址已经过当时已知编号的核对，属于当前歌曲（§6.4 第 4 步「归属核对」），作废只会让
 //     显示在关联与在线之间来回一次。
 //   - 两个编号都有了而本代次的结论为待换算（合并后为待换算即最近一次读得待换算、此前没有认出，assoc.MergeConclusion）：排一次补读。
+//   - 本会话读链、本代次最近一次已完成读取的读链结果为核不了（chainPending），随后补上了原本缺的编号（id0 为 0 而 id 非 0，
+//     或 mid0 为空而 mid 非空）：即使此前退回扫描已认出另一键或日程已用完，仍排一次补读以按补全的编号重核指针链。
 func (w *assocWorker) idsUpdated(id0 uint32, mid0 string, now time.Time) {
 	id, mid := w.ids()
 	switch {
 	case w.rec.conc.Verdict == assoc.RecordFound && (id0 != 0 && id != id0 || mid0 != "" && mid != mid0):
-		w.rec.conc, w.rec.rereadAt = assoc.RecordConclusion{}, now
+		w.rec.conc, w.rec.lastChain, w.rec.rereadAt = assoc.RecordConclusion{}, chainNone, now
 	case id != 0 && mid != "" && w.rec.conc.Verdict == assoc.RecordPending:
+		w.rec.rereadAt = now
+	case w.d.record != nil && w.d.record.chain != 0 && w.rec.lastChain == chainPending && (id0 == 0 && id != 0 || mid0 == "" && mid != ""):
 		w.rec.rereadAt = now
 	}
 }
@@ -785,17 +793,18 @@ func (w *assocWorker) recordDue() time.Time {
 	return time.Time{}
 }
 
-// readRecord 读一次当前歌曲记录，把这一次的结论经 assoc.MergeConclusion 并入本代次的结论（设计 §6.4 第 4 步「结论」），
-// 计一次读取；changed 为合并前后本代次认出的网址不同，即要重新求结果。合并前已认出而网址变了（复扫认出别的网址或判不唯一）
-// 时打一条 Detail，不计每首的额度。now 是这一次的时刻：日程里不晚于它的各次都由这一次抵过（扫描慢于日程间隔、或中途没有
-// 候选而错过的，不补读），都未到期即为补读、不占日程。日程因这一次用完而本代次仍不是认出时上报一次
-// qqmusic.song_record_unresolved（带 QQ 版本、本代次的结论与命中数，不带歌名）。扫描在块间察觉 ctx 取消或有新写入的歌即
-// 中止：这一次作废、不计次数、不占日程，状态不变，ok 为假。
+// readRecord 读一次当前歌曲记录，把这一次的结论经 assoc.MergeConclusion 并入本代次的结论（#218 设计 §6.4 第 4 步「结论」，
+// #238 设计 §4.4），记下本次读链结果（lastChain）并计一次读取；changed 为合并前后本代次认出的网址不同，即要重新求结果。
+// 合并前已认出而网址变了（复读认出别的网址或扫描判不唯一）时打一条 Detail，不计每首的额度。now 是这一次的时刻：日程里不晚于
+// 它的各次都由这一次抵过（扫描慢于日程间隔、或中途没有候选而错过的，不补读），都未到期即为补读、不占日程。日程因这一次用完而
+// 本代次仍不是认出时上报一次 qqmusic.song_record_unresolved（带 QQ 版本、本代次的结论、命中数与最近一次读链结果 chain，不带
+// 歌名）。扫描在块间察觉 ctx 取消或有新写入的歌即中止：这一次作废、不计次数、不占日程、不写 lastChain，状态不变，ok 为假。
 func (w *assocWorker) readRecord(now time.Time) (changed, ok bool) {
-	cur, ok := w.scanCurrentRecord()
+	cur, chain, ok := w.scanCurrentRecord()
 	if !ok {
 		return false, false
 	}
+	w.rec.lastChain = chain
 	prev := w.rec.conc
 	conc := assoc.MergeConclusion(prev, cur)
 	w.rec.conc, w.rec.rereadAt = conc, time.Time{}
@@ -815,21 +824,57 @@ func (w *assocWorker) readRecord(now time.Time) (changed, ok bool) {
 	if conc.Verdict != assoc.RecordFound && before < len(localAttemptAt) && w.rec.step == len(localAttemptAt) {
 		reportOnce("qqmusic.song_record_unresolved", "QQ 音乐当前歌曲记录一轮日程用完仍认不出，这首有候选的在线歌曲按无条目处理",
 			map[string]string{"qqmusic.version": w.d.qqVersion},
-			map[string]any{"verdict": conc.Verdict.String(), "qualified": conc.Qualified, "voided": conc.Voided, "malformed": conc.Malformed})
+			map[string]any{
+				"verdict": conc.Verdict.String(), "qualified": conc.Qualified, "voided": conc.Voided,
+				"malformed": conc.Malformed, "chain": w.rec.lastChain.reportCode(),
+			})
 	}
 	return changed, true
 }
 
-// scanCurrentRecord 是 readRecord 的读取部分：读 Struct1 的专辑、歌手、歌名；歌名经 sanitizeString 须等于会话写入的歌名，
-// 否则歌已换或读到一半，本次作罢；拼出前缀扫描（块间查 ctx 与新写入），按已知的编号（ids）下结论。读不出前缀、歌名不符时
-// 结论为零值（RecordNone）。扫描中止时 ok 为假。
-func (w *assocWorker) scanCurrentRecord() (c assoc.RecordConclusion, ok bool) {
+// scanCurrentRecord 是 readRecord 的读取部分（#218 设计 §6.4 第 4 步，#238 设计 §4.4）：
+//  1. 本会话读链（rec.chain != 0）：先经 readURLChain 读当前歌曲网址指针链并由 assoc.CheckChainURL 按 ids() 核对归属；
+//     通过即打一条认出 Detail（不计每首额度）并直接返回认出结论与 chainFound，本次不扫描、不发 scan_perf_sample；
+//     未通过则按原因经 once 打 Detail（同一原因每首一条），若本版本不启用扫描（!rec.offs.SongRecord，如 21.81、22.52）即
+//     直接返回零值结论与本次读链结果 chain。
+//  2. 其余情形（未读链，或读链未通过且本版本启用扫描）：读 Struct1 的专辑、歌手、歌名；歌名经 sanitizeString 须等于会话写入的
+//     歌名，否则歌已换或读到一半，本次返回零值结论并保留本次 chain；拼出前缀扫描（块间查 ctx 与新写入），按 ids() 下结论。
+//     扫描中止时 ok 为假（调用方不写 lastChain）。
+func (w *assocWorker) scanCurrentRecord() (c assoc.RecordConclusion, chain chainStatus, ok bool) {
 	rec := w.d.record
+	id, mid := w.ids()
+	if rec.chain != 0 {
+		u, st := readURLChain(rec.mem, rec.chain)
+		if st == chainReadOK {
+			switch assoc.CheckChainURL(u, id, mid) {
+			case assoc.ChainOK:
+				chain = chainFound
+			case assoc.ChainMismatch:
+				chain = chainMismatch
+			case assoc.ChainPending:
+				chain = chainPending
+			default:
+				chain = chainMalformed
+			}
+		} else {
+			chain = st
+		}
+		if chain == chainFound {
+			log.Detail("Identified the current QQ Music song record via pointer chain: %s", u)
+			return assoc.RecordConclusion{Verdict: assoc.RecordFound, URL: u}, chainFound, true
+		}
+		if w.once("chain " + chain.reportCode()) {
+			log.Detail("Cannot identify the current QQ Music song record via pointer chain: %s", i18n.T(chain.reason()))
+		}
+		if !rec.offs.SongRecord {
+			return assoc.RecordConclusion{}, chain, true
+		}
+	}
 	album, singer, name, read := readSongPrefix(rec.mem, rec.struct1, rec.offs)
 	var needle []byte
 	if read {
 		if sanitizeString(name) != w.cur.name {
-			return assoc.RecordConclusion{}, true
+			return assoc.RecordConclusion{}, chain, true
 		}
 		needle, read = assoc.RecordNeedle(album, singer, name)
 	}
@@ -837,17 +882,16 @@ func (w *assocWorker) scanCurrentRecord() (c assoc.RecordConclusion, ok bool) {
 		if w.once("record prefix") {
 			log.Detail("Cannot read the album, singer and title of the current song from QQ Music memory")
 		}
-		return assoc.RecordConclusion{}, true
+		return assoc.RecordConclusion{}, chain, true
 	}
 	sc, st, aborted := scanRecord(rec.mem, needle, recordScanLimits, func() bool { return w.ctx.Err() != nil || w.r.pending() })
 	if aborted {
-		return assoc.RecordConclusion{}, false
+		return assoc.RecordConclusion{}, chainNone, false
 	}
-	id, mid := w.ids()
 	c = assoc.ConcludeRecord(sc, id, mid)
 	emitQQSongRecordScanSample(st, c.Verdict)
 	w.logRecord(c, sc.Complete, st)
-	return c, true
+	return c, chain, true
 }
 
 // logRecord 记下一次扫描（设计 §6.9）：不完整（原因、失败块数）与认出（网址、合格作废与截取不合的命中数、读取量、耗时；
