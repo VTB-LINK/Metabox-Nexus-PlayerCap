@@ -54,6 +54,7 @@ type clearOpts struct {
 	local   map[string][]reply                                       // 非 nil 即带假读取者（空表即读取者不回结果）
 	apiBody string                                                   // 封面 API 兜底的回复，空为 {}
 	cover   func(url string) string                                  // 非 nil 即替换封面下载；在泡内调用
+	src     playInfoSource                                           // 非 nil 即以它作读数源、不用 reads（取词桩中途换读数，#287）
 }
 
 // runClear 以 reads 跑一次会话，返回其间发出的全部事件（含已取消的封面 goroutine 退出之前发出的）。
@@ -84,7 +85,11 @@ func runClear(t *testing.T, o clearOpts, reads ...*cdp.PlayInfo) []player.Event 
 		if o.local != nil {
 			start = newFakeLocal(o.local).starter()
 		}
-		p.runSession(&scriptedSource{reads: reads}, start)
+		var src playInfoSource = &scriptedSource{reads: reads}
+		if o.src != nil {
+			src = o.src
+		}
+		p.runSession(src, start)
 		// 取词桩不看 ctx：会话早于它结束时（变异下即如此）在泡内等它跑完，否则泡的主 goroutine 退出时仍有睡眠中的
 		// goroutine，synctest 让整个测试进程 panic，其余用例的结果随之丢失。
 		time.Sleep(time.Minute)
@@ -383,8 +388,9 @@ func TestNoSongAtConnectExplicit(t *testing.T) {
 	checkSeq(t, "全部事件", sum, []string{waitingSong, player.EventClearSongData})
 }
 
-// 第 16 条（反例）：A 播放中同一 hash 读到 stopped（#207 的情形）：不清空，也不告警；按 #231 设计 11.9 当作换歌过渡，
-// 再读到播放时不重发 playback_resume 与 playing（#207 的其余用例见 samehashstopped_test.go）。
+// 第 16 条（反例）：A 播放中同一 hash 读到 stopped、不在结尾（推算位置为 0，#207 的情形）：不清空，也不告警；按 #231
+// 设计 11.9 当作换歌过渡，再读到播放时不重发 playback_resume 与 playing（#207 的其余用例见 samehashstopped_test.go；
+// 在结尾读到的按播完清空，见 stopzero_test.go，#287）。
 func TestMidSessionSameHashStoppedNotCleared(t *testing.T) {
 	got, logs := runStopped(t, 0, false,
 		song("A", "playing"), song("A", "playing"),

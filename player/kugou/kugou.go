@@ -737,6 +737,9 @@ type onlineWaitOutcome struct {
 // awaitOnlineOrLocal 在换歌拍本地等待未命中时发起在线取词：无本地读取者时同步调用（保持基线事件序列逐字节一致）；
 // 有本地读取者时在单飞 cdpProbe 与 local.results() 并发监听下执行，支持换歌即时取消、取消关联或本地歌词零等待抢占，
 // 以及在飞 cdpProbe 尚未落地时暂存旧歌在线结果、发现已换歌后直接丢弃（设计 §6.4.4 第 1 节）。
+//
+// clock 是这一轮的等待期时钟（#287，设计 doc/design/kugou-new-stop-287-design.md 2.4）：轮询读到本首（hash）的播放或
+// 暂停即更新；读到本首（hash，或 origin）的停止归零读数而按它在结尾，即播完，同明确无歌当拍交回。
 func (p *KuGouPlayer) awaitOnlineOrLocal(
 	localCtx context.Context,
 	client playInfoSource,
@@ -748,6 +751,8 @@ func (p *KuGouPlayer) awaitOnlineOrLocal(
 	name, singer string,
 	initLocalNone bool,
 	initOffsetMs int,
+	origin string,
+	clock *waitClock,
 ) onlineWaitOutcome {
 	if local.r == nil {
 		lines, err := doFetchLyrics(localCtx, hash, durationMs, name, singer)
@@ -802,10 +807,11 @@ func (p *KuGouPlayer) awaitOnlineOrLocal(
 			if sample.err != nil {
 				return onlineWaitOutcome{connErr: sample.err}
 			}
-			// 酷狗已切到别的歌，或已清空（明确无歌，#258）：不等取词，读数交回外层，下一轮按它进入换歌分支或无歌分支。
-			// 无法判定的读数照旧忽略、继续等。
+			// 酷狗已切到别的歌，或已清空（明确无歌，#258），或本首已播完（#287）：不等取词，读数交回外层，下一轮按它进入
+			// 换歌分支或无歌分支。判播完在记最新样本之前，取词已完成、只等这一个读数时同样适用。无法判定的读数照旧忽略、继续等。
 			kind := classifyPlayInfo(sample.info)
-			if kind == playInfoNoSong || (kind == playInfoSong && sample.info.Hash != hash) {
+			ended := stopZeroOf(sample.info, hash, origin) && clock.ended(sample.at)
+			if kind == playInfoNoSong || (kind == playInfoSong && sample.info.Hash != hash) || ended {
 				return onlineWaitOutcome{
 					switched:       true,
 					nextInfo:       sample.info,
@@ -813,6 +819,7 @@ func (p *KuGouPlayer) awaitOnlineOrLocal(
 				}
 			}
 			if kind == playInfoSong {
+				clock.update(sample.info, sample.at)
 				s := sample
 				latestSameSong = &s
 			}
@@ -960,6 +967,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 	var pendingSampleTime time.Time
 
 	var lastHash string   // detect song change
+	var lastOrigin string // 当前歌曲换歌拍读数里的 origin_hash：在线歌曲播完停下时读数的 hash 回落为它（#287）
 	var lastStatus string // detect play/pause/stop change
 	var rawLines []klyric.Line
 	var currentLyrics []klyric.Line
@@ -1005,6 +1013,12 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 	// noSongClear：当前没有歌（连上之后尚未读到歌，或会话中途酷狗清空之后，#258）且尚未发出过无歌 clear_song_data。
 	// 断线清缓存后重连无歌、会话中途真停播时，服务端依赖 waiting_song 之后的 clear_song_data 派生清除专属画面（#231）。
 	noSongClear := true
+	// endHold、endHoldOrigin：播完保持（#287，设计 doc/design/kugou-new-stop-287-design.md 2.3）。会话中途按播完清空时记下
+	// 上一首的 hash 与 origin_hash：酷狗播完之后持续回上一首的停止归零读数，保持期间读到它按明确无歌处理、不按换歌宣告；
+	// 读到别的可判定读数即解除，无法判定的不动它。只在 lastHash 为空时非空。
+	var endHold, endHoldOrigin string
+	// stopZeroNoted：本首已为不在结尾的停止归零读数打过 Detail 日志（每首一次，换歌与清空时复位）。
+	var stopZeroNoted bool
 
 	liveNow := func() float32 {
 		return player.LivePosition(anchorProgressSec, anchorTime, time.Now(), isPlaying, currentDurationSec)
@@ -1255,14 +1269,49 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			return
 		}
 
-		if kind := classifyPlayInfo(info); kind != playInfoSong {
-			// 会话中途读到明确无歌（酷狗播完停止、清空列表，#258）：当拍清空。与当前歌曲有关的会话变量回到连上时的值
-			// （设计 doc/design/kugou-no-song-258-design.md 第 3 节），随后与连上时一样报 waiting_song 并跟一条
-			// clear_song_data；同一首再出现按换歌重新宣告，且算本会话的第一首。实测换歌时酷狗直接给出新 hash，不回
-			// {"status":"0"}，故不设等待。无法判定的读数（nil、null、{}、status 缺失或未知）会话中途照旧不发事件、
-			// 下一拍重读：读不到或读不懂不等于没有歌，一次超时或一条异常回复不应清屏。
+		// 播完（#287，设计 doc/design/kugou-new-stop-287-design.md 2.1～2.3）：20.1.61 起酷狗播完停下后不回
+		// {"status":"0"}，而是持续回上一首的停止归零读数（在线歌曲的 hash 回落为 origin_hash）。会话中途读到本首的、且以
+		// 本读数的时刻推算的位置在结尾的，与播完保持期间读到的，都改按明确无歌走下面的分支；判在换歌检测之前，hash 回落的
+		// 读数不当作换歌。不在结尾的（起播瞬态、暂停中等）照 #207 往下走。classifyPlayInfo 仍只看读数本身。
+		kind := classifyPlayInfo(info)
+		ended := false
+		switch {
+		case kind == playInfoNoSong:
+			endHold, endHoldOrigin = "", "" // {"status":"0"} 解除播完保持
+		case kind != playInfoSong:
+			// 无法判定的读数不动播完保持
+		case lastHash != "" && stopZeroOf(info, lastHash, lastOrigin):
+			pos := player.LivePosition(anchorProgressSec, anchorTime, sampleTime, isPlaying, currentDurationSec)
+			if endedAt(pos, currentDurationSec, isPlaying) {
+				kind, ended = playInfoNoSong, true
+			} else if !stopZeroNoted {
+				stopZeroNoted = true
+				playing := i18n.T("no")
+				if isPlaying {
+					playing = i18n.T("yes")
+				}
+				log.Detail("Read stopped at progress 0 away from the end; treated as a transition (estimated position %.2fs, duration %.2fs, playing: %s)", pos, currentDurationSec, playing)
+			}
+		case endHold != "":
+			if stopZeroOf(info, endHold, endHoldOrigin) {
+				kind = playInfoNoSong
+			} else {
+				endHold, endHoldOrigin = "", ""
+			}
+		}
+		if kind != playInfoSong {
+			// 会话中途读到明确无歌（酷狗播完停止、清空列表，#258；或上面判出的播完，#287）：当拍清空。与当前歌曲有关的会话
+			// 变量回到连上时的值（设计 doc/design/kugou-no-song-258-design.md 第 3 节），随后与连上时一样报 waiting_song 并跟
+			// 一条 clear_song_data；同一首再出现按换歌重新宣告，且算本会话的第一首（播完保持期间的停止归零读数除外）。实测
+			// 换歌时酷狗直接给出新 hash，不回 {"status":"0"}，故不设等待。无法判定的读数（nil、null、{}、status 缺失或未知）
+			// 会话中途照旧不发事件、下一拍重读：读不到或读不懂不等于没有歌，一次超时或一条异常回复不应清屏。
 			if kind == playInfoNoSong && lastHash != "" {
-				log.Info("KuGou has no current song; cleared the previous song")
+				if ended {
+					log.Info("KuGou stopped after finishing the song; cleared the previous song")
+					endHold, endHoldOrigin = lastHash, lastOrigin
+				} else {
+					log.Info("KuGou has no current song; cleared the previous song")
+				}
 				// 取消照样直接调用，理由见 coverCancel 的注释。封面协程在发出前检查取消；通过检查之后、入队之前的窄窗口
 				// 里仍可能在清空之后发出一条上一首的 song_info_update，与换歌时相同（设计第 3 节，agent-doc §14）。
 				if coverCancel != nil {
@@ -1271,7 +1320,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				onlineJobs.stop()
 				onlineJobs.attempted = false
 				rumSess.endTrack()
-				lastHash, lastStatus, lastLineIdx = "", "", -1
+				lastHash, lastOrigin, lastStatus, lastLineIdx, stopZeroNoted = "", "", "", -1, false
 				rawLines, currentLyrics, currentFP, currentLyricOffsetMs, unassociated = nil, nil, lyricFingerprint(nil), 0, false
 				currentDurationSec, currentTitle, currentName, currentSinger, currentCover = 0, "", "", "", ""
 				anchorProgressSec, anchorTime, isPlaying = 0, time.Time{}, false
@@ -1314,7 +1363,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			firstSong := lastHash == "" // 本会话（本次 CDP 连接）读到的第一首
 			// 必须在下面重置锚点、时长与 isPlaying 之前：基准取的是上一首此刻的时钟。
 			prev.rebase(confirmed, anchorProgressSec, anchorTime, isPlaying, currentDurationSec)
-			lastHash = info.Hash
+			lastHash, lastOrigin, stopZeroNoted = info.Hash, string(info.OriginHash), false
 			lastLineIdx = -1
 			currentDurationSec = durationSec
 			// 与 statusStr、下方播放状态变化检测同一个判据（都认 "play"）：只认 "playing" 的话，状态为
@@ -1336,6 +1385,9 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				anchorProgressSec = 0
 			}
 			anchorTime = sampleTime
+			// 这一轮的等待期时钟（#287 设计 2.4）：取换歌拍的锚点、锚点时刻与 isPlaying，在线取词等待期间随本首的播放、暂停
+			// 读数更新。只在交回本首的停止归零读数、取词后的重读读不到时写入会话，其余情形随本轮丢弃。
+			wc := waitClock{pos: anchorProgressSec, at: anchorTime, playing: isPlaying, dur: currentDurationSec}
 
 			name, singer := splitFilename(info.Filename)
 			// 捕获上一首歌的标识，用于判断是否是"同名同歌手但 hash 变了"的场景
@@ -1425,6 +1477,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					localCtx, client, &probe, &local, pollInterval,
 					info.Hash, int(durationMs), name, singer,
 					aw.none, aw.lyricOffsetMs,
+					lastOrigin, &wc,
 				)
 				if waitRes.stopped {
 					rumSess.discardTrack(trackGen)
@@ -1453,6 +1506,11 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 						unassociated = false
 					}
 					lastStatus = info.PlayStatus
+					if stopZeroOf(waitRes.nextInfo, lastHash, lastOrigin) {
+						// 交回的是本首的停止归零读数（#287 设计 2.4）：以等待期时钟落锚，下一轮以同一时钟、同一读数时刻重判。
+						// 否则仍按换歌拍的时钟判，取词期间拖到结尾后播完的认不出。
+						anchorProgressSec, anchorTime, isPlaying = wc.pos, wc.at, wc.playing
+					}
 					pendingInfo, pendingSampleTime = waitRes.nextInfo, waitRes.nextSampleTime
 					continue
 				}
@@ -1657,9 +1715,37 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				pendingInfo, pendingSampleTime = fresh, freshTime
 				continue
 			}
+			if haveFresh && rerr == nil && stopZeroOf(fresh, lastHash, lastOrigin) && wc.ended(freshTime) {
+				// 重读（含复用等待期的样本）读到本首的停止归零读数、按等待期时钟在结尾（#287 设计 2.4 第 2 条）：已播完。同上
+				// 不发本首歌词，以等待期时钟落锚后把读数挂起，下一轮以同一时钟、同一读数时刻重判、当拍清空。不拦的话下面
+				// 采纳它、锚点落到 0，之后的停止归零读数都判为不在结尾。没有读取者时取词期间不读，播完只能在这里认出。
+				rumSess.discardTrack(trackGen)
+				anchorProgressSec, anchorTime, isPlaying = wc.pos, wc.at, wc.playing
+				pendingInfo, pendingSampleTime = fresh, freshTime
+				continue
+			}
+			if !(haveFresh && rerr == nil && classifyPlayInfo(fresh) != playInfoUnknown) && wc.src != nil {
+				// 重读没有读到可判定的读数（出错、无法判定、被本地结果打断），而等待期读到过本首的播放或暂停（#287 设计 2.4
+				// 第 3 条）：以等待期时钟作为本轮的读数，照采纳重读读数处理。播放态取它最近一次更新所依读数的，进度取它推算到
+				// 此刻的位置、读数时刻取此刻：所依读数的进度不合法时锚点也不会留在换歌拍，跳转检测也不会把等待期较早的读数当成
+				// 一次跳转。不这样做的话，锚点与播放态停在换歌拍，取词期间拖到结尾后播完的认不出，暂停了的仍按在播推算。
+				now := time.Now()
+				syn := *wc.src
+				syn.Progress = strconv.FormatFloat(float64(wc.posAt(now))*1e7, 'f', 0, 64)
+				fresh, rerr, freshTime, haveFresh = &syn, nil, now, true
+			}
 			if haveFresh && rereadSameSong(fresh, rerr, lastHash) {
 				sampleTime = freshTime
 				freshRaw, _ := strconv.ParseFloat(fresh.Progress, 64)
+				if wc.src != nil && statusStr(fresh.PlayStatus) != "standby" && !isProgressValid(float32(freshRaw/1e7), currentDurationSec) {
+					// 读到本首的播放或暂停而进度不合法，等待期时钟更新过（#287 设计 2.4 第 3 条）：播放态取该读数的，进度取等待期
+					// 时钟推算到读数时刻的位置，同 waitClock.update 的分法。不这样做的话下面不落锚、等待期时钟随本轮丢弃，锚点停在
+					// 换歌拍：取词期间拖到结尾后播完的，下一拍判为不在结尾、在跳转检测处落锚到 0，此后永久漏判。
+					freshRaw = float64(wc.posAt(freshTime)) * 1e7
+					syn := *fresh
+					syn.Progress = strconv.FormatFloat(freshRaw, 'f', 0, 64)
+					fresh = &syn
+				}
 				info = fresh
 				progressSec = float32(freshRaw / 1e7)
 				switch statusStr(fresh.PlayStatus) {
@@ -1769,11 +1855,11 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			// 与读数比较的是读数时刻的推算位置，落锚也配读数时刻（见 sampleTime）。
 			interpSec := anchorProgressSec + float32(sampleTime.Sub(anchorTime).Seconds())
 			drift := progressSec - interpSec
-			if drift < -3.0 {
+			if drift < -seekThresholdSec {
 				log.Info("Seek-back detected: %.2fs → %.2fs", anchorProgressSec, progressSec)
 				lastLineIdx = -1
 				p.Emit(player.EventPlaybackResume, &player.PlaybackTimeInfo{Position: progressSec, Progress: player.ClampProgress(progressSec, currentDurationSec)})
-			} else if drift > 3.0 {
+			} else if drift > seekThresholdSec {
 				log.Info("forward seek detected: %.2fs → %.2fs", anchorProgressSec, progressSec)
 				lastLineIdx = -1
 				p.Emit(player.EventPlaybackResume, &player.PlaybackTimeInfo{Position: progressSec, Progress: player.ClampProgress(progressSec, currentDurationSec)})
@@ -1896,6 +1982,60 @@ func classifyPlayInfo(info *cdp.PlayInfo) playInfoKind {
 		return playInfoNoSong
 	}
 	return playInfoUnknown
+}
+
+// seekThresholdSec 是推算位置与读数算作同一位置的门槛（秒）：跳转检测里相差超过它才算跳转；播完判定里推算位置离结尾
+// 不超过它即已到结尾、离开头不超过它即仍在开头（#287，设计 doc/design/kugou-new-stop-287-design.md 2.1）。
+const seekThresholdSec = 3.0
+
+// stopZeroOf 判 info 是不是本首的停止归零读数（#287，设计 2.1）：status 为 "1"、play_status 为 "stopped"、progress
+// 逐字为 "0"（空串或别的写法解析得 0 也不算），hash 等于本首的 hash，或等于本首读数里的 origin_hash（非空时）。
+// 20.1.61 起酷狗播完停下后持续给出这样的读数；起播瞬态与启动恢复给出的与之逐字段相同，由会话按推算位置区分。
+func stopZeroOf(info *cdp.PlayInfo, hash, origin string) bool {
+	return info != nil && info.Status == "1" && info.PlayStatus == "stopped" && info.Progress == "0" &&
+		info.Hash != "" && (info.Hash == hash || (origin != "" && info.Hash == origin))
+}
+
+// endedAt 判推算位置为 pos 时读到的本首停止归零读数是不是播完（设计 2.1「在结尾」）：在播、时长已知、离结尾不超过
+// seekThresholdSec、离开头超过 seekThresholdSec。最后一条挡住首尾两段重叠的短音频（时长不超过 6 s）：重叠处播完与
+// 起播瞬态分不出，不按播完处理。实测 16 次播完都在结尾 0.13 s 以内（LivePosition 按时长封顶）。
+func endedAt(pos, durSec float32, playing bool) bool {
+	return playing && durSec > 0 && pos >= durSec-seekThresholdSec && pos > seekThresholdSec
+}
+
+// waitClock 是换歌一轮内的等待期时钟（#287，设计 2.4）：换歌拍落锚之后取会话的锚点、锚点时刻与 isPlaying，在线取词
+// 等待期间随本首的播放、暂停读数更新，代替停在换歌拍的会话锚点判播完。dur 是本首时长；src 是最近一次更新所依的读数，
+// nil 即等待期内没有更新过。
+type waitClock struct {
+	pos     float32
+	at      time.Time
+	playing bool
+	dur     float32
+	src     *cdp.PlayInfo
+}
+
+// posAt 返回按本时钟推算的 t 时刻的位置。
+func (c *waitClock) posAt(t time.Time) float32 {
+	return player.LivePosition(c.pos, c.at, t, c.playing, c.dur)
+}
+
+// ended 判 t 时刻读到的本首停止归零读数按本时钟是不是播完。
+func (c *waitClock) ended(t time.Time) bool { return endedAt(c.posAt(t), c.dur, c.playing) }
+
+// update 以本首 at 时刻的读数更新时钟，只认播放与暂停，过渡态与 stopped 不改它。播放态取读数的；进度合法时位置取读数
+// 的，不合法时取推算到 at 的位置：读到暂停就地冻结、读到播放从推算位置起走，同 runSession 状态变化检测的分法。
+func (c *waitClock) update(info *cdp.PlayInfo, at time.Time) {
+	s := statusStr(info.PlayStatus)
+	if s == "standby" {
+		return
+	}
+	raw, _ := strconv.ParseFloat(info.Progress, 64)
+	if sec := float32(raw / 1e7); isProgressValid(sec, c.dur) {
+		c.pos = sec
+	} else {
+		c.pos = c.posAt(at)
+	}
+	c.at, c.playing, c.src = at, s == "playing", info
 }
 
 // 认出上一首进度的两个容差（秒），理由见 prevProgressGuard。

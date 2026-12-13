@@ -1,7 +1,7 @@
 name: Quality Gates
 
-# 四道门禁（agent-doc §8）加 go test -race，在 push main 与目标为 main 的 PR 上跑。
-# 发版流水线（release.yml）经 workflow_call 调用本 workflow，门禁不通过即不建 draft（#164）。
+# 四道门禁（agent-doc §8）加 go test -race，在 push main 与目标为 main 的 PR 上跑；另核对发版工具能以
+# GOOS=linux 构建（#286）。发版流水线（release.yml）经 workflow_call 调用本 workflow，门禁不通过即不建 draft（#164）。
 
 on:
   push:
@@ -56,6 +56,17 @@ jobs:
       - name: go build
         run: |
           go build ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: go build (linux, release tools)
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          # 发版作业在 Linux 运行器上原生运行这两个工具（#286，agent-doc §3.7 R3-110）。
+          # 多个 main 包时 go build 只编译、不留产物。
+          go build ./tools/genconfig ./tools/winicon
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: go vet

@@ -630,6 +630,10 @@ var p4LogMessages = map[string]string{
 	// —— player/kugou：会话中途酷狗清空（issue #258）——
 	"KuGou has no current song; cleared the previous song": "酷狗音乐当前没有歌曲，已清空上一首",
 
+	// —— player/kugou：新版酷狗播完停下（issue #287）——
+	"KuGou stopped after finishing the song; cleared the previous song":                                                             "酷狗音乐已播完停止，已清空上一首",
+	"Read stopped at progress 0 away from the end; treated as a transition (estimated position %.2fs, duration %.2fs, playing: %s)": "读到已停止、进度为 0，不在结尾，按过渡处理（推算位置 %.2fs，时长 %.2fs，在播：%s）",
+
 	// —— player/applemusic/mem：精确模式静态布局解析与只读采样器（issue #272、#235、#186、#231）——
 	"invalid %s PE image: %v":                                   "无效的 %s PE 映像: %v",
 	"%s is not a 64-bit PE image":                               "%s 不是 64 位 PE 映像",

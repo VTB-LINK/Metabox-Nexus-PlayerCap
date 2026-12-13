@@ -41,9 +41,11 @@ func (s *scriptedSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 
 func (s *scriptedSource) IsClosed() bool { return false }
 
-// song 是 hash 这首歌某一刻的读数，标题为 sessionTitle(hash)。封面 URL 为空，理由见文件头。
+// song 是 hash 这首歌某一刻的读数，标题为 sessionTitle(hash)。封面 URL 为空，理由见文件头。status 为 "1"，同有当前歌曲时的
+// 实测回复（#258、#287）。
 func song(hash, playStatus string) *cdp.PlayInfo {
 	return &cdp.PlayInfo{
+		Status:   "1",
 		Filename: "歌手 - 歌" + hash, PlayStatus: playStatus,
 		Progress: "0", Duration: "200000", Hash: hash,
 	}

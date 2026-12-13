@@ -13,23 +13,24 @@ package kugou
 // 上报一例不在泡里跑，经 rum_test.go 的本地收集端。
 //
 // 变异自证（经 go test -overlay 换入改过的 kugou.go，工作区不动；跑的是本包全部用例，括号里即全部变红的用例，本文件的
-// 用例名略去 TestSameHashStopped 前缀，实测）：
-//   - 整条规则去掉（条件改回 info.PlayStatus != lastStatus）：LoopToStart、EndOrInvalidProgress 两子例、WhilePaused、
+// 用例名略去 TestSameHashStopped 前缀，#207 实施时实测）。当时的 LoopToStart（用例 1）已于 #287 移作 stopzero_test.go 的
+// 第 15 条、期望改为按播完清空，下列各条随之删去它，其余变红的用例未重跑：
+//   - 整条规则去掉（条件改回 info.PlayStatus != lastStatus）：EndOrInvalidProgress 两子例、WhilePaused、
 //     ThenPaused、HeldFollowsReading、OnReread、ReconfirmedSeekKept、NotReported，另有 TestMidSessionSameHashStoppedNotCleared；
-//   - stopped 仍记进 lastStatus（只去掉告警与上报）：LoopToStart、HeldFollowsReading、OnReread（回到 playing 时多出一条
+//   - stopped 仍记进 lastStatus（只去掉告警与上报）：HeldFollowsReading、OnReread（回到 playing 时多出一条
 //     playback_resume 与 playing）、EndOrInvalidProgress 两子例（多出 playing）、ReconfirmedSeekKept，另有
 //     TestMidSessionSameHashStoppedNotCleared；
-//   - stopped 仍告警：LoopToStart、EndOrInvalidProgress 两子例、WhilePaused、ThenPaused、HeldFollowsReading、OnReread
+//   - stopped 仍告警：EndOrInvalidProgress 两子例、WhilePaused、ThenPaused、HeldFollowsReading、OnReread
 //     （告警条数），另有 TestMidSessionSameHashStoppedNotCleared；
 //   - stopped 仍上报 unknown_play_status：NotReported（多出 len_1_8）；
-//   - stopped 按暂停处理（并入 paused 一支）：LoopToStart、EndOrInvalidProgress 两子例、WhilePaused、ThenPaused、
+//   - stopped 按暂停处理（并入 paused 一支）：EndOrInvalidProgress 两子例、WhilePaused、ThenPaused、
 //     HeldFollowsReading、OnReread（多出 playback_pause 与 paused）、RereadThenReconfirmed、ReconfirmedSeekKept，另有
 //     TestMidSessionSameHashStoppedNotCleared、prevprogress_test.go 的 TestTransientPrevProgressSkipsSeek 四子例与
 //     TestTransientFilterEndsOnConfirmation；
-//   - stopped 置 isPlaying 为假（按暂停记、不发事件）：LoopToStart、EndOrInvalidProgress 两子例（缺 playback_resume）、
+//   - stopped 置 isPlaying 为假（按暂停记、不发事件）：EndOrInvalidProgress 两子例（缺 playback_resume）、
 //     HeldFollowsReading（缺第 5 s 的位置采样）、RereadThenReconfirmed、ReconfirmedSeekKept，另有
 //     TestTransientPrevProgressSkipsSeek 后两子例与 TestTransientFilterEndsOnConfirmation；
-//   - stopped 的读数不进进度更新与跳转检测：LoopToStart（恢复晚一拍、位置为 1）、HeldFollowsReading（第 5 s 的位置采样
+//   - stopped 的读数不进进度更新与跳转检测：HeldFollowsReading（第 5 s 的位置采样
 //     为 105）、ReconfirmedSeekKept，另有 TestTransientPrevProgressSkipsSeek 后两子例与 TestTransientFilterEndsOnConfirmation；
 //   - 换歌分支不把 stopped 记进 lastStatus（把本规则用到换歌拍）：RuleSkipsSwitchTick/会话中途（缺 playback_resume 与
 //     B 的 playing），另有 TestMidSessionNoSongTransitionNotCleared、TestSessionNilStarterUnchanged 两子例、
@@ -101,21 +102,11 @@ func checkWarns(t *testing.T, logs, raw string, want int) {
 	}
 }
 
-// 用例 1：本地文件单曲循环回到开头。A 在播、进度走到 197 s，读到一次同一 hash 的 stopped（进度 0），随后 playing、进度
-// 从 1 s 走：不发 status_update 与 playback_pause；回跳检测在 stopped 那一拍按读数发恰好一条 playback_resume（位置 0），
-// 读到 playing 时不再发恢复与 playing；不告警。
-func TestSameHashStoppedLoopToStart(t *testing.T) {
-	got, logs := runStopped(t, 1000, false,
-		read("A", "playing", 196, 200), read("A", "playing", 196, 200),
-		read("A", "playing", 197, 200),
-		read("A", "stopped", 0, 200),
-		read("A", "playing", 1, 200),
-		read("A", "playing", 2, 200),
-	)
-	checkSeq(t, "状态类事件", got, []string{playingOf("A"), posOf(player.EventPlaybackResume, 0)})
-	checkWarns(t, logs, "stopped", 0)
-}
-
+// 用例 1 原为 TestSameHashStoppedLoopToStart：stopped 读数取进度 0、推算位置 198 s（时长 200），是 #207 实施时的推测；
+// #287 的设计 1.3 表明 20.1.22 上该读数的进度不是 0，这一输入现按播完清空，移作 stopzero_test.go 的第 15 条
+// （TestStopZeroLoopShapeClears）。循环回到开头只发一条 playback_resume 由下面的「进度为结尾」子例与 stopzero_test.go 的
+// 第 19、20 条守。
+//
 // 用例 2：stopped 那一拍的进度是结尾（合法，与推算位置相差不到 3 s，不判跳转）或不合法（超出时长，不落锚），随后
 // playing、进度 0.5 s：回跳检测在读到 playing 那一拍发恰好一条 playback_resume（位置为读数），不再发 playing；不告警。
 func TestSameHashStoppedEndOrInvalidProgress(t *testing.T) {

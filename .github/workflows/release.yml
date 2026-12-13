@@ -12,16 +12,18 @@ permissions:
   contents: write
 
 jobs:
-  # 五道门禁（gates.yml）。不通过则发版作业不启动，任何 draft 都不建。
+  # 五道门禁（gates.yml），在 Windows 运行器上跑。不通过则发版作业不启动，任何 draft 都不建。
   gates:
     uses: ./.github/workflows/gates.yml
     permissions:
       contents: read
 
+  # 发版构建在 Linux 运行器上交叉编译：Gitee 上传须走 BBR（#286，设计见 doc/design/ci-release-linux-286-design.md）。
+  # 不加作业级 if：条件隐含为 success()，门禁失败、取消或被跳过时本作业一律跳过（releaseworkflow_test.go R7）。
   release:
     needs: gates
-    runs-on: [windows, X64]
-    timeout-minutes: 45
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 60
     # 发布用 build-production，演练用 build-dev。environment 取不到 env 上下文，判据只能在这里
     # 再写一遍，须与下面的 PUBLISH 一致（releaseworkflow_test.go 核对两处）。
     environment:
@@ -35,10 +37,9 @@ jobs:
       # 发布用的三个凭据也只在它为真时引用；releaseworkflow_test.go 核对这些写法。
       # 设计见 doc/design/ci-windows-release-design.md §3.2。
       PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-      GOOS: windows
-      GOARCH: amd64
-      # 固定为交叉编译时的隐含值：原生 Windows 上找得到 gcc 时 CGO_ENABLED 默认为 1。
-      # 迁移到 Windows runner 之前，发版在 Linux 上交叉编译，exe 一直不含 cgo。
+      # GOOS、GOARCH 只在 Build Windows executable 的步骤级定义：写在这里，图标与 genconfig 两步的 go run
+      # 会产出 Windows 可执行文件而无法在 Linux 上运行（releaseworkflow_test.go R7）。
+      # 交叉编译时 CGO_ENABLED 默认即为 0，显式写出，不依赖默认值。
       CGO_ENABLED: '0'
       OUTPUT_NAME: Metabox-Nexus-PlayerCap
       DOTCOM_ARCHIVE_NAME: Metabox-Nexus-PlayerCap.zip
@@ -51,17 +52,21 @@ jobs:
       GITEE_KEEP_RELEASES: 7
       HTML_FILE_NAME: lyric_display.html
 
-      # gh 与 sentry-cli 钉死版本，每次下载后按 SHA-256 校验，不依赖 runner 镜像预装。SHA-256 的出处：
+      # pwsh、gh 与 sentry-cli 钉死版本，每次下载后按 SHA-256 校验，不依赖 runner 镜像预装。SHA-256 的出处：
+      #   pwsh：https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/hashes.sha256
+      #       中 powershell-7.6.11-linux-x64.tar.gz 一行，与 GitHub release 该资产的 digest 相同
       #   gh：https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_checksums.txt
-      #       中 gh_2.103.3_windows_amd64.zip 一行
+      #       中 gh_2.103.3_linux_amd64.tar.gz 一行
       #   sentry-cli：Sentry 发布注册表 https://release-registry.services.sentry.io/apps/sentry-cli/3.8.2
       #       （源文件 getsentry/sentry-release-registry 的 apps/sentry-cli/3.8.2.json）中
-      #       sentry-cli-Windows-x86_64.exe 的 sha256-hex，与 GitHub release 该资产的 digest 相同
-      # 升级时版本与 SHA-256 一起改，按同一出处重取。
+      #       sentry-cli-Linux-x86_64 的 sha256-hex，与 GitHub release 该资产的 digest 相同
+      # 升级时版本与 SHA-256 一起改，按同一出处重取。三步的下载地址与校验写法由 releaseworkflow_test.go 的 R8 核对。
+      PWSH_VERSION: 7.6.11
+      PWSH_SHA256: 8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798
       GH_CLI_VERSION: 2.103.3
-      GH_CLI_SHA256: 98d0cfa794721665d7973dd728c78aff7bd836d58f10f6d7a03568eccb0a22e0
+      GH_CLI_SHA256: 4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
       SENTRY_CLI_VERSION: 3.8.2
-      SENTRY_CLI_SHA256: 50009f23c49d6e9ff7624204c7035855303b49c5e326708ee783c1fdf783ac83
+      SENTRY_CLI_SHA256: c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3
 
       # Sentry（遥测上报，issue #33）。org/project 是字面量，放这里方便改；
       # token 与 DSN 都走 secret，不进仓库。
@@ -72,6 +77,43 @@ jobs:
     # pwsh 的退出码：Actions 只检查脚本最后一条原生命令的 $LASTEXITCODE，中间的失败会被吞掉，
     # 故每条原生命令之后都显式检查。
     steps:
+      # 其余步骤的默认 shell 为 pwsh：不依赖镜像预装，下载钉死版本的官方包、按官方 SHA-256 校验
+      # （出处见作业级 env），经 GITHUB_PATH 交给后续步骤。
+      - name: Set up PowerShell
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/powershell-${PWSH_VERSION}-linux-x64.tar.gz"
+          curl -fsSL --max-time 300 -o "$archive" \
+            "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz"
+          echo "${PWSH_SHA256}  ${archive}" | sha256sum -c -
+          dir="$RUNNER_TEMP/pwsh"
+          mkdir -p "$dir"
+          tar -xzf "$archive" -C "$dir"
+          chmod +x "$dir/pwsh"
+
+          # GITHUB_PATH 只对后续步骤生效：本步以绝对路径执行刚校验的这一份，核对为钉死版本。
+          version="$("$dir/pwsh" --version)"
+          echo "$version"
+          if [ "$version" != "PowerShell ${PWSH_VERSION}" ]; then
+            echo "::error::$dir/pwsh is not PowerShell ${PWSH_VERSION}"
+            exit 1
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      # Gitee 上传须走 BBR：同一运行器上 CUBIC 约 22 KiB/s，exe 必然超过单附件超时，重试耗尽后回滚失败
+      # （Infra-automation#80 实测）。BBR 由运行器 Pod 的 tcp-bbr init 容器在 Pod 网络命名空间设置，
+      # 它失败时运行器照常启动，故在这里核对，不是 bbr 即失败。先于全部发布步骤，失败无副作用，
+      # 重跑通常落到另一个 Pod。
+      - name: Check TCP congestion control
+        run: |
+          $cc = (Get-Content -Raw -LiteralPath '/proc/sys/net/ipv4/tcp_congestion_control').Trim()
+          Write-Output "tcp_congestion_control=${cc}"
+          if ($cc -cne 'bbr') {
+            Write-Output "::error::TCP congestion control is '${cc}', want 'bbr' (see VTB-LIVE/Infra-automation#80)."
+            exit 1
+          }
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -110,20 +152,21 @@ jobs:
             exit 1
           }
 
-          # 不依赖镜像预装：每次下载钉死版本的官方 zip，按官方 checksums 校验（出处见作业级 env）。
+          # 不依赖镜像预装：每次下载钉死版本的官方包，按官方 checksums 校验（出处见作业级 env）。
           $ProgressPreference = 'SilentlyContinue'
-          $zip = Join-Path $env:RUNNER_TEMP "gh_${env:GH_CLI_VERSION}_windows_amd64.zip"
-          Invoke-WebRequest -Uri "https://github.com/cli/cli/releases/download/v${env:GH_CLI_VERSION}/gh_${env:GH_CLI_VERSION}_windows_amd64.zip" -OutFile $zip -TimeoutSec 120
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+          $archive = Join-Path $env:RUNNER_TEMP "gh_${env:GH_CLI_VERSION}_linux_amd64.tar.gz"
+          Invoke-WebRequest -Uri "https://github.com/cli/cli/releases/download/v${env:GH_CLI_VERSION}/gh_${env:GH_CLI_VERSION}_linux_amd64.tar.gz" -OutFile $archive -TimeoutSec 120
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash
           if ($hash -ne $env:GH_CLI_SHA256) {
-            Write-Output "::error::gh zip SHA-256 mismatch: got ${hash}, want ${env:GH_CLI_SHA256}"
+            Write-Output "::error::gh archive SHA-256 mismatch: got ${hash}, want ${env:GH_CLI_SHA256}"
             exit 1
           }
-          $dir = Join-Path $env:RUNNER_TEMP 'gh'
-          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = Join-Path $env:RUNNER_TEMP "gh_${env:GH_CLI_VERSION}_linux_amd64"
 
           # GITHUB_PATH 只对后续步骤生效：本步以绝对路径执行刚校验的这一份，核对为钉死版本。
-          $exe = Join-Path $dir 'bin\gh.exe'
+          $exe = Join-Path $dir 'bin/gh'
           $version = @(& $exe --version)
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version | ForEach-Object { Write-Output $_ }
@@ -160,8 +203,8 @@ jobs:
         run: |
           # 从高分母版生成多尺寸图标 .syso（16..256 共 10 档，每档 Lanczos3 降采样 + unsharp 锐化）
           # 并写入版本信息（发布时为 tag 版本）。取代旧的「拷贝单尺寸静态 .syso」——单尺寸会让 Windows 在
-          # 小尺寸场景现缩大图产生锯齿。runner 是 Windows，生成器原生运行，产物即 windows/amd64 资源，
-          # 随后被 go build 自动链接。
+          # 小尺寸场景现缩大图产生锯齿。生成器为纯 Go，在 Linux 运行器上原生运行（作业级不设 GOOS），
+          # 产物为 windows/amd64 资源，随后被交叉编译的 go build 自动链接。
           go run ./tools/winicon `
             -master build-assets/winicon/masters/metabox5-sqr.png `
             -version $env:VERSION `
@@ -170,6 +213,9 @@ jobs:
 
       - name: Build Windows executable
         env:
+          # 交叉编译的目标平台只在本步定义（R7）；Show build info 一步核对产物。
+          GOOS: windows
+          GOARCH: amd64
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           POSTHOG_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
           POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
@@ -203,6 +249,15 @@ jobs:
           $info = go version -m $env:EXE_NAME
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $info -replace "telemetry\.dsn=[^'\s]+", 'telemetry.dsn=<redacted>' -replace "rum\.apiKey=[^'\s]+", 'rum.apiKey=<redacted>' | ForEach-Object { Write-Output $_ }
+
+          # 构建步骤丢了 GOOS 时，Linux 上产出名为 .exe 的 Linux 可执行文件，后续步骤与客户端按 digest 的
+          # 校验都照常通过。故核对三项构建设置，缺一即失败，先于全部发布步骤。
+          foreach ($setting in 'GOOS=windows', 'GOARCH=amd64', 'CGO_ENABLED=0') {
+            if (-not (@($info) -cmatch "^\s+build\s+$([regex]::Escape($setting))$")) {
+              Write-Output "::error::${env:EXE_NAME} was not built with ${setting}."
+              exit 1
+            }
+          }
 
       - name: Prepare files for packaging
         run: |
@@ -425,8 +480,8 @@ jobs:
             }
             Write-Output "Gitee release ${env:TAG_NAME}: id $($release.id)"
 
-            # 作业上限 45m：前置 ≤10m + 建版 2m + 预算 18m + 尾次 POST ≤5m + 最坏回滚 8m = 43m < 45m。
-            $uploadDeadline = [datetimeoffset]::UtcNow.AddMinutes(18)
+            # 作业上限 60m（R5 上限）：前置 ≤10m + 建版 2m + 预算 28m + 尾次 POST ≤10m + 最坏回滚 8m = 58m < 60m。
+            $uploadDeadline = [datetimeoffset]::UtcNow.AddMinutes(28)
 
             # 与 dotcom draft 的附件相同。
             foreach ($f in $env:DOTCOM_ARCHIVE_NAME, $env:EXE_NAME, $env:HTML_FILE_NAME, 'lyric_page.html', 'effect_display.html', 'README.html') {
@@ -451,7 +506,9 @@ jobs:
                       throw "Gitee attachment upload time budget exhausted before uploading ${f} (attempt ${attempt}/3)."
                     }
                   }
-                  $asset = Invoke-RestMethod -Method Post -Uri "${api}/$($release.id)/attach_files" -Headers $auth -TimeoutSec 300 -Form @{ file = Get-Item -LiteralPath $f }
+                  # 单附件 600s：发版在 Windows 运行器上时到 Gitee 实测约 40–100 KiB/s，exe 约 18MB 需 3–8 分钟，300s 在慢时段超时后整件重传（v4.0.2、v4.0.4）。
+                  # 改到 Linux 运行器（BBR）后同一路径测得 213–1305 KiB/s（Infra-automation#80），取值未收紧。
+                  $asset = Invoke-RestMethod -Method Post -Uri "${api}/$($release.id)/attach_files" -Headers $auth -TimeoutSec 600 -Form @{ file = Get-Item -LiteralPath $f }
                   break
                 } catch {
                   if ($attempt -lt 3 -and [datetimeoffset]::UtcNow -lt $uploadDeadline) {
@@ -612,18 +669,20 @@ jobs:
         continue-on-error: true
         run: |
           # 下载钉死版本的官方可执行文件（Sentry 文档「Manual Download」：GitHub release 提供
-          # Windows 可执行文件，单文件），按发布注册表的 SHA-256 校验（出处见作业级 env）。
+          # Linux 可执行文件，单文件），按发布注册表的 SHA-256 校验（出处见作业级 env）。
           # 装到 runner 的临时目录，不碰系统目录。本步两种模式都跑，演练中就能验证下载与校验。
           $ProgressPreference = 'SilentlyContinue'
           $dir = Join-Path $env:RUNNER_TEMP 'sentry-cli'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $exe = Join-Path $dir 'sentry-cli.exe'
-          Invoke-WebRequest -Uri "https://github.com/getsentry/sentry-cli/releases/download/${env:SENTRY_CLI_VERSION}/sentry-cli-Windows-x86_64.exe" -OutFile $exe -TimeoutSec 120
+          $exe = Join-Path $dir 'sentry-cli'
+          Invoke-WebRequest -Uri "https://github.com/getsentry/sentry-cli/releases/download/${env:SENTRY_CLI_VERSION}/sentry-cli-Linux-x86_64" -OutFile $exe -TimeoutSec 120
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
           if ($hash -ne $env:SENTRY_CLI_SHA256) {
             Write-Output "::error::sentry-cli SHA-256 mismatch: got ${hash}, want ${env:SENTRY_CLI_SHA256}"
             exit 1
           }
+          chmod +x $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
           # GITHUB_PATH 只对后续步骤生效：本步以绝对路径执行刚校验的这一份，核对为钉死版本。
           $version = @(& $exe --version)

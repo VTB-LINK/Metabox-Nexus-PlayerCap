@@ -1,9 +1,12 @@
 package main
 
-// 本文件守三件事：发版流水线 release.yml 在演练时不发布（R1–R4，#164，设计见
-// doc/design/ci-windows-release-design.md §3.2）、作业与全部 PowerShell HTTP 请求显式设超时、
-// 避免网络慢链或卡死占满 runner（R5，#256），以及 Sentry commit 关联（Associate commits to
-// Sentry release）容忍前序发行版 SHA 缺失并在失败时先写入作业摘要再以原退出码退出（R6，#166）。
+// 本文件守五件事：发版流水线 release.yml 在演练时不发布（R1–R4，#164，设计见
+// doc/design/ci-windows-release-design.md §3.2）、作业与全部 HTTP 请求显式设超时、
+// 避免网络慢链或卡死占满 runner（R5，#256；curl 部分 #286），Sentry commit 关联（Associate commits to
+// Sentry release）容忍前序发行版 SHA 缺失并在失败时先写入作业摘要再以原退出码退出（R6，#166），
+// 发版作业以门禁成功为前提、交叉编译的目标平台固定（R7，#286，设计见
+// doc/design/ci-release-linux-286-design.md §5.2），以及下载的外部工具钉版本并在使用前校验 SHA-256
+// （R8，#286，同一设计 §5.5）。
 //
 // 发布与否只看发版作业 env 里的 PUBLISH：tag 推送为真，分支推送与手动派发为假。演练若误建了
 // draft，dotcom 那份一旦被人发布就是一次真实发版；Gitee 没有草稿，误建即公开；Sentry 里也会多出
@@ -18,19 +21,36 @@ package main
 //	   $env:SENTRY_CLI（Install sentry-cli 校验通过才写入的绝对路径）调用，不按名字取 PATH 里的（代码审第 1 轮）。
 //	R4 三个发布凭据只出现在步骤级 env，每处都写成只在判据为真时取值的形式。
 //	R5 发版作业的 timeout-minutes 在 1..60 之间；所有作业的步骤脚本中每处 Invoke-WebRequest /
-//	   Invoke-RestMethod 调用都显式指定正整数 -TimeoutSec。
+//	   Invoke-RestMethod 调用都显式指定正整数 -TimeoutSec，每条 curl 命令都带 --max-time <正整数>。
 //	R6 Associate commits to Sentry release 步骤保持 continue-on-error: true；经 $env:SENTRY_CLI
 //	   调用 releases set-commits 时同时携带 --auto 与 --ignore-missing；其后存在 $LASTEXITCODE
 //	   非零检查分支，在首次顶层 exit 之前向 $env:GITHUB_STEP_SUMMARY 追加告警并以原退出码 $LASTEXITCODE exit。
+//	R7 发版作业的 needs 含 gates，gates 作业调用 ./.github/workflows/gates.yml，发版作业没有作业级 if
+//	   （隐含 success()：门禁失败、取消或被跳过时发版作业跳过）；GOOS、GOARCH 只在 Build Windows executable
+//	   的步骤级 env 定义且恰为 windows、amd64，该步生效的 CGO_ENABLED 恰为 0。
+//	R8 Set up PowerShell、Set up GitHub CLI、Install sentry-cli 三步各下载一个外部工具：发版作业 env 的版本变量
+//	   （PWSH_VERSION、GH_CLI_VERSION、SENTRY_CLI_VERSION）恰为 X.Y.Z，对应的 *_SHA256 为 64 位十六进制字面量，
+//	   这六个变量不得在任何步骤级 env 重定义；
+//	   该步脚本里的地址只有 toolDownloads 中的一个，版本只经版本变量拼入；该步在首次解压（tar）或执行
+//	   （& $exe）下载物之前按 *_SHA256 校验：bash 为引用该变量的 sha256sum -c（同一管道），pwsh 为
+//	   Get-FileHash 的结果与 $env:*_SHA256 以 -ne 比较、块内首个顶层 exit 为非零整数。
 //
 // 只按字面核对。用别的方式发布（如直接调 GitHub API）、用 GITHUB_TOKEN 发布，这里查不到（设计 §3.2.6）。
 // R3 按子串匹配脚本，注释也算：不发布的步骤里不要写这几个命令与 Gitee API 的地址。
+// R7 不看 gates.yml 的内容，也不看脚本里改写 GOOS 的写法；后者由 Show build info 一步在运行时核对产物。
+// R8 不看 bash 一步的 set -e 及吞掉 sha256sum 失败的 || 写法，不核对 Get-FileHash 算的是不是下载的那个文件；
+// 地址只认脚本里的 http(s) 字面量，其他步骤新增的下载不在其内；不看经 GITHUB_ENV 改写这六个变量的写法。
 //
 // 变异自证：TestReleaseWorkflowCatchesMutations 对 release.yml 原文逐条施加变异，每条须被对应规则
-// 报出。另在工作区直接改 release.yml 实测过（TestReleaseWorkflowPublishGuards 均红，改回即绿）：
+// 报出；R7、R8 的变异与放行写法分别见 TestReleaseWorkflowGateAndTargetEdgeCases、
+// TestReleaseWorkflowToolDownloadEdgeCases。另在工作区直接改 release.yml
+// 实测过（TestReleaseWorkflowPublishGuards 均红，改回即绿）：
 // 删掉 Create Release Draft (本仓库) 的 if（R3）、判据去掉 event_name（R1）、Create Sentry release
 // 的凭据去掉门控（R4）、environment 写死为 build-production（R2）、删掉 Create Release (Gitee mirror)
-// 的 if（R3，#208）、删掉 Prune old releases (Gitee mirror) 的 if（R3，#209）。
+// 的 if（R3，#208）、删掉 Prune old releases (Gitee mirror) 的 if（R3，#209）、发版作业加 if: always()
+// （R7）、发版作业删掉 needs: gates（R7）、构建步骤删掉 GOOS（R7）、Set up PowerShell 的 curl 去掉
+// --max-time（R5）、删掉 Set up PowerShell 的 sha256sum -c 一行（R8）、Set up GitHub CLI 的下载地址改为
+// latest（R8）、Install sentry-cli 的比对改用 GH_CLI_SHA256（R8）（后七条 #286）。
 
 import (
 	"fmt"
@@ -52,6 +72,38 @@ const (
 	publishCondition         = "env.PUBLISH == 'true'"
 	publishActionUses        = "softprops/action-gh-release"
 	sentrySetCommitsStepName = "Associate commits to Sentry release"
+	gatesJobID               = "gates"
+	gatesWorkflowUses        = "./.github/workflows/gates.yml"
+	buildStepName            = "Build Windows executable"
+)
+
+// buildTarget 是交叉编译的目标平台，只在 buildStepName 一步的步骤级 env 定义（R7）。
+var buildTarget = []struct{ key, value string }{{"GOOS", "windows"}, {"GOARCH", "amd64"}}
+
+// toolDownloads 是发版作业下载外部工具的三步（R8）。url 是该步脚本里唯一允许出现的地址，版本只经 versionVar
+// 拼入；use 匹配首次解压或执行下载物的命令，SHA-256 校验须在它之前。
+var toolDownloads = []struct {
+	step, versionVar, shaVar, url string
+	use                           *regexp.Regexp
+}{
+	{"Set up PowerShell", "PWSH_VERSION", "PWSH_SHA256",
+		"https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz", toolTar},
+	{"Set up GitHub CLI", "GH_CLI_VERSION", "GH_CLI_SHA256",
+		"https://github.com/cli/cli/releases/download/v${env:GH_CLI_VERSION}/gh_${env:GH_CLI_VERSION}_linux_amd64.tar.gz", toolTar},
+	{"Install sentry-cli", "SENTRY_CLI_VERSION", "SENTRY_CLI_SHA256",
+		"https://github.com/getsentry/sentry-cli/releases/download/${env:SENTRY_CLI_VERSION}/sentry-cli-Linux-x86_64", psRunExe},
+}
+
+// R8：工具下载核对用正则（toolTar、psRunExe、shSHA256Check 用于去掉引号内容之后的语句）。
+var (
+	toolURL       = regexp.MustCompile("https?://[^\\s\"'`]+")
+	toolVersion   = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	toolSHA256    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	toolTar       = regexp.MustCompile(`(?:^|[\s(/])tar\s`)
+	psRunExe      = regexp.MustCompile(`&\s*\$exe\b`)
+	shSHA256Check = regexp.MustCompile(`(?:^|[\s(/])sha256sum\s(?:.*\s)?(?:-c|--check)(?:\s|$)`)
+	psGetFileHash = regexp.MustCompile(`(?i)^\$(\w+)\s*=\s*\(?\s*Get-FileHash\b`)
+	psNonZeroInt  = regexp.MustCompile(`^[1-9]\d*$`)
 )
 
 // publishSecrets 是只在发布时才可引用的凭据。
@@ -69,6 +121,13 @@ var psHTTPCommand = regexp.MustCompile(`(?i)\bInvoke-(?:RestMethod|WebRequest)\b
 
 // psTimeoutSec 匹配合法正整数 -TimeoutSec 参数（支持空格或冒号分隔，拒绝 0、负数与非正整数）。
 var psTimeoutSec = regexp.MustCompile(`(?i)(?:^|\s)-TimeoutSec(?:\s+|:)[1-9]\d*(?:\s|$|[;|\)\}])`)
+
+// curlCommand 匹配作为命令词出现的 curl（第 1 组），前面是行首、空白、分隔符、括号或路径分隔符。
+// 引号内的 curl 也算：宁可误报，不漏掉 "$(curl ...)" 这类写法。
+var curlCommand = regexp.MustCompile(`(?:^|[\s;&|(/])(curl)(?:\s|$)`)
+
+// curlMaxTime 匹配正整数 --max-time 参数（curl 不认 --max-time=60 的写法，拒绝 0、负数与小数）。
+var curlMaxTime = regexp.MustCompile(`(?:^|\s)--max-time\s+[1-9]\d*(?:\s|$)`)
 
 // R6：Sentry set-commits 命令行与失败分支核对用正则。
 var (
@@ -122,10 +181,19 @@ type workflowFile struct {
 }
 
 type workflowJob struct {
-	TimeoutMinutes int            `yaml:"timeout-minutes"`
-	Env            map[string]any `yaml:"env"`
-	Environment    any            `yaml:"environment"`
-	Steps          []workflowStep `yaml:"steps"`
+	TimeoutMinutes int    `yaml:"timeout-minutes"`
+	Needs          any    `yaml:"needs"`
+	Uses           string `yaml:"uses"`
+	// If 按节点读：if: !cancelled() 在 YAML 里是带标签的空值，读成字符串即与没写无法区分。
+	If          yaml.Node      `yaml:"if"`
+	Env         map[string]any `yaml:"env"`
+	Environment any            `yaml:"environment"`
+	Defaults    struct {
+		Run struct {
+			Shell string `yaml:"shell"`
+		} `yaml:"run"`
+	} `yaml:"defaults"`
+	Steps []workflowStep `yaml:"steps"`
 }
 
 type workflowStep struct {
@@ -133,6 +201,7 @@ type workflowStep struct {
 	If              string         `yaml:"if"`
 	ContinueOnError bool           `yaml:"continue-on-error"`
 	Uses            string         `yaml:"uses"`
+	Shell           string         `yaml:"shell"`
 	Run             string         `yaml:"run"`
 	Env             map[string]any `yaml:"env"`
 }
@@ -805,7 +874,172 @@ func checkSentrySetCommitsRun(stepName, run string, report func(rule, format str
 	}
 }
 
-// checkReleaseWorkflow 返回 data（release.yml 的内容）违反 R1–R6 的各处，每条以规则名开头。
+// shCommands 把 bash 脚本切成单条命令：去掉引号外以 # 起头的注释，合并行尾反斜杠续行，在引号外的
+// seps 字符处切开（R5 用 "\n;|&" 按命令切，R8 不含 | 即按管道切）。每条命令给出原文与把引号内字符
+// 换成空格的版本（偏移相同）。
+func shCommands(script, seps string) (raw, masked []string) {
+	var r, m strings.Builder
+	var quote byte
+	flush := func() {
+		if strings.TrimSpace(r.String()) != "" {
+			raw, masked = append(raw, r.String()), append(masked, m.String())
+		}
+		r.Reset()
+		m.Reset()
+	}
+	s := strings.ReplaceAll(script, "\r\n", "\n")
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(s) {
+				r.WriteByte(c)
+				m.WriteByte(' ')
+				i++
+				c = s[i]
+			} else if c == '"' {
+				quote = 0
+			}
+		case c == '\\' && i+1 < len(s) && s[i+1] == '\n':
+			i++
+			r.WriteByte(' ')
+			m.WriteByte(' ')
+			continue
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '#' && (i == 0 || strings.IndexByte(" \t\n;|&(", s[i-1]) >= 0):
+			for i+1 < len(s) && s[i+1] != '\n' {
+				i++
+			}
+			continue
+		case strings.IndexByte(seps, c) >= 0:
+			flush()
+			continue
+		default:
+			r.WriteByte(c)
+			m.WriteByte(c)
+			continue
+		}
+		// 引号与引号内的字符：原文照写，masked 里换成空格。
+		r.WriteByte(c)
+		m.WriteByte(' ')
+	}
+	flush()
+	return raw, masked
+}
+
+// curlWithoutMaxTime 返回 run 中未带正整数 --max-time 的 curl 命令个数。shell 为该步生效的 shell：
+// pwsh 按 PowerShell 规范化（反引号续行、<# #> 块注释），其余按 bash。--max-time 只认引号外的。
+func curlWithoutMaxTime(shell, run string) int {
+	n := 0
+	if isPwshShell(shell) {
+		for _, stmt := range psLogicalStatements(run) {
+			for _, loc := range curlCommand.FindAllStringSubmatchIndex(stmt, -1) {
+				if !curlMaxTime.MatchString(psCallArgs(stmt, loc[2])) {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	raw, masked := shCommands(run, "\n;|&")
+	for i := range raw {
+		if curlCommand.MatchString(raw[i]) && !curlMaxTime.MatchString(masked[i]) {
+			n++
+		}
+	}
+	return n
+}
+
+func isPwshShell(shell string) bool {
+	return strings.HasPrefix(shell, "pwsh") || strings.HasPrefix(shell, "powershell")
+}
+
+// psHashCheckIndex 返回 masked（已去引号的 PowerShell 语句）中第一处 SHA-256 比对所在的下标，没有为 -1：
+// 先有 $h = (Get-FileHash ...)，其后 if ($h -ne $env:<shaVar>) {，块内首个顶层 exit 为非零整数。
+func psHashCheckIndex(masked []string, shaVar string) int {
+	env := `\$\{?env:` + shaVar + `\}?`
+	cmp := regexp.MustCompile(`(?i)^if\s*\(\s*(?:\$\{?(\w+)\}?\s+-ne\s+` + env + `|` + env + `\s+-ne\s+\$\{?(\w+)\}?)\s*\)\s*\{`)
+	hashVars := map[string]bool{}
+	for i, stmt := range masked {
+		if m := psGetFileHash.FindStringSubmatch(stmt); m != nil {
+			hashVars[strings.ToLower(m[1])] = true
+			continue
+		}
+		m := cmp.FindStringSubmatch(stmt)
+		if m == nil || !hashVars[strings.ToLower(m[1]+m[2])] {
+			continue
+		}
+		rest := strings.Join(masked[i:], "\n")
+		open := len(m[0]) - 1
+		end := psFindMatchingBrace(rest, open)
+		if end < 0 {
+			continue
+		}
+		for _, cmd := range psTopLevelCommands(rest[open+1 : end]) {
+			if e := psExitCmd.FindStringSubmatch(cmd.text); e != nil {
+				if psNonZeroInt.MatchString(strings.TrimSpace(e[1])) {
+					return i
+				}
+				break
+			}
+		}
+	}
+	return -1
+}
+
+// toolScript 按 shell 把 run 切成语句（bash 一条管道算一条，注释不算），返回其中的全部地址、按 shaVar
+// 校验 SHA-256 的语句下标与首条匹配 use 的语句下标（没有为 -1）。
+func toolScript(shell, run, shaVar string, use *regexp.Regexp) (urls []string, verify, first int) {
+	var raw, masked []string
+	verify = -1
+	if isPwshShell(shell) {
+		raw = psLogicalStatements(run)
+		for _, s := range raw {
+			masked = append(masked, psMaskQuoted(s))
+		}
+		verify = psHashCheckIndex(masked, shaVar)
+	} else {
+		raw, masked = shCommands(run, "\n;&")
+		ref := regexp.MustCompile(`\$\{?` + shaVar + `\b`)
+		for i := range raw {
+			if shSHA256Check.MatchString(masked[i]) && ref.MatchString(raw[i]) {
+				verify = i
+				break
+			}
+		}
+	}
+	for _, s := range raw {
+		urls = append(urls, toolURL.FindAllString(s, -1)...)
+	}
+	return urls, verify, slices.IndexFunc(masked, use.MatchString)
+}
+
+// needsJob 判定作业的 needs（字符串或列表）是否含 id。
+func needsJob(needs any, id string) bool {
+	switch v := needs.(type) {
+	case string:
+		return v == id
+	case []any:
+		return slices.Contains(v, any(id))
+	}
+	return false
+}
+
+// envValue 返回 env 里 key 的取值（数字等按 YAML 原文的字面转成字符串）与是否定义。
+func envValue(env map[string]any, key string) (string, bool) {
+	v, ok := env[key]
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprint(v), true
+}
+
+// checkReleaseWorkflow 返回 data（release.yml 的内容）违反 R1–R8 的各处，每条以规则名开头。
 func checkReleaseWorkflow(data []byte) []string {
 	var found []string
 	report := func(rule, format string, args ...any) {
@@ -911,6 +1145,13 @@ func checkReleaseWorkflow(data []byte) []string {
 					}
 				}
 			}
+			shell := s.Shell
+			if shell == "" {
+				shell = j.Defaults.Run.Shell
+			}
+			if n := curlWithoutMaxTime(shell, s.Run); n > 0 {
+				report("R5", "步骤 %q 有 %d 处 curl 未显式指定正整数 --max-time", s.Name, n)
+			}
 		}
 	}
 
@@ -929,6 +1170,105 @@ func checkReleaseWorkflow(data []byte) []string {
 	if !foundSetCommits {
 		report("R6", "作业 %s 缺少步骤 %q", releaseJobID, sentrySetCommitsStepName)
 	}
+
+	// R7
+	if !needsJob(job.Needs, gatesJobID) {
+		report("R7", "jobs.%s.needs 为 %v，应含 %s", releaseJobID, job.Needs, gatesJobID)
+	}
+	if got := wf.Jobs[gatesJobID].Uses; got != gatesWorkflowUses {
+		report("R7", "jobs.%s.uses 为 %q，应为 %q", gatesJobID, got, gatesWorkflowUses)
+	}
+	if job.If.Kind != 0 {
+		report("R7", "jobs.%s 有作业级 if（%q %q），门禁失败或被跳过后仍可能运行", releaseJobID, job.If.Tag, job.If.Value)
+	}
+	var build *workflowStep
+	builds := 0
+	for i, s := range job.Steps {
+		if s.Name == buildStepName {
+			build = &job.Steps[i]
+			builds++
+		}
+	}
+	if builds != 1 {
+		report("R7", "作业 %s 里名为 %q 的步骤有 %d 个，应恰为 1 个", releaseJobID, buildStepName, builds)
+		build = nil
+	}
+	for _, t := range buildTarget {
+		if _, ok := wf.Env[t.key]; ok {
+			report("R7", "workflow 级 env 定义了 %s", t.key)
+		}
+		for id, j := range wf.Jobs {
+			if _, ok := j.Env[t.key]; ok {
+				report("R7", "作业 %s 的 env 定义了 %s", id, t.key)
+			}
+			for _, s := range j.Steps {
+				if _, ok := s.Env[t.key]; ok && (id != releaseJobID || s.Name != buildStepName) {
+					report("R7", "步骤 %q 的 env 定义了 %s，只应在 %q 定义", s.Name, t.key, buildStepName)
+				}
+			}
+		}
+		if build != nil {
+			if got, _ := envValue(build.Env, t.key); got != t.value {
+				report("R7", "步骤 %q 的 env.%s 为 %q，应为 %q", buildStepName, t.key, got, t.value)
+			}
+		}
+	}
+	if build != nil {
+		cgo, ok := envValue(build.Env, "CGO_ENABLED")
+		if !ok {
+			cgo, ok = envValue(job.Env, "CGO_ENABLED")
+		}
+		if !ok {
+			cgo, ok = envValue(wf.Env, "CGO_ENABLED")
+		}
+		if !ok || cgo != "0" {
+			report("R7", "步骤 %q 生效的 CGO_ENABLED 为 %q（定义：%v），应为 0", buildStepName, cgo, ok)
+		}
+	}
+
+	// R8
+	for _, tool := range toolDownloads {
+		if v, _ := envValue(job.Env, tool.versionVar); !toolVersion.MatchString(v) {
+			report("R8", "jobs.%s.env.%s 为 %q，应为钉死的 X.Y.Z", releaseJobID, tool.versionVar, v)
+		}
+		if v, _ := envValue(job.Env, tool.shaVar); !toolSHA256.MatchString(v) {
+			report("R8", "jobs.%s.env.%s 为 %q，应为 64 位十六进制字面量", releaseJobID, tool.shaVar, v)
+		}
+		// 步骤级 env 优先于作业级：在步骤里重定义会绕过上面两项核对。
+		for _, s := range job.Steps {
+			for _, key := range []string{tool.versionVar, tool.shaVar} {
+				if _, ok := envValue(s.Env, key); ok {
+					report("R8", "步骤 %q 在步骤级 env 定义了 %s，应只在 jobs.%s.env 定义", s.Name, key, releaseJobID)
+				}
+			}
+		}
+		var steps []workflowStep
+		for _, s := range job.Steps {
+			if s.Name == tool.step {
+				steps = append(steps, s)
+			}
+		}
+		if len(steps) != 1 {
+			report("R8", "作业 %s 里名为 %q 的步骤有 %d 个，应恰为 1 个", releaseJobID, tool.step, len(steps))
+			continue
+		}
+		shell := steps[0].Shell
+		if shell == "" {
+			shell = job.Defaults.Run.Shell
+		}
+		urls, verify, use := toolScript(shell, steps[0].Run, tool.shaVar, tool.use)
+		if len(urls) == 0 || slices.ContainsFunc(urls, func(u string) bool { return u != tool.url }) {
+			report("R8", "步骤 %q 的地址为 %q，应只有 %q", tool.step, urls, tool.url)
+		}
+		switch {
+		case verify < 0:
+			report("R8", "步骤 %q 没有按 %s 校验 SHA-256", tool.step, tool.shaVar)
+		case use < 0:
+			report("R8", "步骤 %q 认不出首次解压或执行下载物的命令（%s）", tool.step, tool.use)
+		case verify > use:
+			report("R8", "步骤 %q 按 %s 校验 SHA-256 在首次解压或执行之后", tool.step, tool.shaVar)
+		}
+	}
 	return found
 }
 
@@ -941,7 +1281,7 @@ func readReleaseWorkflow(t *testing.T) string {
 	return string(data)
 }
 
-// TestReleaseWorkflowPublishGuards 核对现行 release.yml 满足 R1–R6。
+// TestReleaseWorkflowPublishGuards 核对现行 release.yml 满足 R1–R8。
 func TestReleaseWorkflowPublishGuards(t *testing.T) {
 	for _, v := range checkReleaseWorkflow([]byte(readReleaseWorkflow(t))) {
 		t.Error(v)
@@ -1020,16 +1360,22 @@ func TestReleaseWorkflowCatchesMutations(t *testing.T) {
 			"          generate_release_notes: true\n",
 			"          generate_release_notes: true\n          token: ${{ secrets.GH_DOTCOM_TOKEN }}\n"},
 		{"删掉 release 作业的 timeout-minutes", "R5",
-			"    timeout-minutes: 45\n",
+			"    timeout-minutes: 60\n",
 			""},
 		{"release 作业的 timeout-minutes 超过上限", "R5",
-			"    timeout-minutes: 45\n",
+			"    timeout-minutes: 60\n",
 			"    timeout-minutes: 61\n"},
 		{"Set up GitHub CLI 的 Invoke-WebRequest 去掉 -TimeoutSec", "R5",
-			" -OutFile $zip -TimeoutSec 120\n",
-			" -OutFile $zip\n"},
+			" -OutFile $archive -TimeoutSec 120\n",
+			" -OutFile $archive\n"},
+		{"Set up PowerShell 的 curl 去掉 --max-time", "R5",
+			"curl -fsSL --max-time 300 -o \"$archive\" \\\n",
+			"curl -fsSL -o \"$archive\" \\\n"},
+		{"Set up PowerShell 的 curl 将 --max-time 改为 0", "R5",
+			"curl -fsSL --max-time 300 -o \"$archive\" \\\n",
+			"curl -fsSL --max-time 0 -o \"$archive\" \\\n"},
 		{"Create Release (Gitee mirror) 上传附件的 Invoke-RestMethod 去掉 -TimeoutSec", "R5",
-			" -Headers $auth -TimeoutSec 300 -Form ",
+			" -Headers $auth -TimeoutSec 600 -Form ",
 			" -Headers $auth -Form "},
 		{"Install sentry-cli 的 Invoke-WebRequest 将 -TimeoutSec 改为 0", "R5",
 			" -OutFile $exe -TimeoutSec 120\n",
@@ -1121,6 +1467,276 @@ func TestReleaseWorkflowHTTPTimeoutEdgeCases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := hasR5(tc.run); got != tc.wantErr {
 				t.Errorf("hasR5(%q) = %v，应为 %v", tc.run, got, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestReleaseWorkflowCurlTimeoutEdgeCases 核对 R5 对 curl 的判定边界：每条 curl 命令须带正整数 --max-time。
+func TestReleaseWorkflowCurlTimeoutEdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		name, shell, run string
+		want             int
+	}{
+		{"bash 缺 --max-time 须拦截", "bash", "curl -fsSL -o f URL\n", 1},
+		{"bash 带 --max-time 通过", "bash", "curl -fsSL --max-time 120 -o f URL\n", 0},
+		{"bash --max-time 为 0 须拦截", "bash", "curl --max-time 0 -o f URL\n", 1},
+		{"bash --max-time 为负数须拦截", "bash", "curl --max-time -5 -o f URL\n", 1},
+		{"bash --max-time 为小数须拦截", "bash", "curl --max-time 2.5 -o f URL\n", 1},
+		{"bash --max-time=60 写法 curl 不认须拦截", "bash", "curl --max-time=60 -o f URL\n", 1},
+		{"bash 粘连选项 --max-timeout 须拦截", "bash", "curl --max-timeout 60 -o f URL\n", 1},
+		{"bash --max-time 写在反斜杠续行的下一行通过", "bash", "curl -fsSL -o f \\\n  --max-time 60 \\\n  URL\n", 0},
+		{"bash 整行注释里的 curl 忽略", "bash", "# curl -o f URL\necho ok\n", 0},
+		{"bash 行尾注释伪造 --max-time 须拦截", "bash", "curl -o f URL # --max-time 60\n", 1},
+		{"bash 续行之后的注释伪造 --max-time 须拦截", "bash", "curl -o f \\\n  URL # --max-time 60\n", 1},
+		{"bash 单引号内伪造 --max-time 须拦截", "bash", "curl -o f 'URL --max-time 60'\n", 1},
+		{"bash 双引号内伪造 --max-time 须拦截", "bash", "curl -o f \"URL --max-time 60\"\n", 1},
+		{"bash 引号内的 # 不当注释通过", "bash", "curl --max-time 60 -o 'a#b' URL\n", 0},
+		{"bash URL 片段里的 # 不当注释通过", "bash", "curl --max-time 60 -o f https://example.com/#frag\n", 0},
+		{"bash 两条 curl 一条缺 --max-time 须拦截", "bash", "curl --max-time 60 -o a URL\ncurl -o b URL\n", 1},
+		{"bash && 连接的第二条缺 --max-time 须拦截", "bash", "curl --max-time 60 -o a URL && curl -o b URL\n", 1},
+		{"bash 分号后的另一条命令伪造 --max-time 须拦截", "bash", "curl -o f URL; echo --max-time 60\n", 1},
+		{"bash 管道后接校验通过", "bash", "curl --max-time 60 -fsSL URL | sha256sum -c -\n", 0},
+		{"bash 绝对路径调用缺 --max-time 须拦截", "bash", "/usr/bin/curl -o f URL\n", 1},
+		{"bash 命令替换里缺 --max-time 须拦截", "bash", "v=$(curl -fsSL URL)\n", 1},
+		{"bash 双引号内的命令替换按误报处理（--max-time 在引号内不计）", "bash", "v=\"$(curl --max-time 60 -fsSL URL)\"\n", 1},
+		{"bash 不含 curl 的脚本通过", "bash", "sha256sum -c sums\ntar -xzf a.tar.gz\n", 0},
+		{"未写 shell 按 bash 判定", "", "curl -o f URL\n", 1},
+		{"pwsh 缺 --max-time 须拦截", "pwsh", "curl -o f URL\n", 1},
+		{"pwsh 带 --max-time 通过", "pwsh", "curl --max-time 60 -o f URL\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\n", 0},
+		{"pwsh --max-time 写在反引号续行的下一行通过", "pwsh", "curl -o f URL `\n  --max-time 60\n", 0},
+		{"pwsh 块注释伪造 --max-time 须拦截", "pwsh", "curl -o f URL <# --max-time 60 #>\n", 1},
+		{"pwsh 行尾注释伪造 --max-time 须拦截", "pwsh", "curl -o f URL # --max-time 60\n", 1},
+		{"pwsh 调用运算符 & 带 --max-time 通过", "pwsh", "& curl --max-time 60 -o f URL\n", 0},
+		{"pwsh 分号后第二条缺 --max-time 须拦截", "pwsh", "curl --max-time 60 -o a URL; curl -o b URL\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := curlWithoutMaxTime(tc.shell, tc.run); got != tc.want {
+				t.Errorf("curlWithoutMaxTime(%q, %q) = %d，应为 %d", tc.shell, tc.run, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestReleaseWorkflowGateAndTargetEdgeCases 对 release.yml 原文施加改写，核对 R7 报与不报。
+// 改写的原文在文件里须恰好出现一次：release.yml 改动后对不上时本用例先报出来，而不是悄悄失效。
+func TestReleaseWorkflowGateAndTargetEdgeCases(t *testing.T) {
+	text := readReleaseWorkflow(t)
+	const (
+		needsLine  = "    needs: gates\n"
+		gatesUses  = "    uses: ./.github/workflows/gates.yml\n"
+		gatesJob   = "  gates:\n" + gatesUses + "    permissions:\n      contents: read\n"
+		jobCGO     = "      CGO_ENABLED: '0'\n"
+		stepGOOS   = "          GOOS: windows\n"
+		stepGOARCH = "          GOARCH: amd64\n"
+		buildStep  = "      - name: " + buildStepName + "\n"
+		prepare    = "      - name: Prepare files for packaging\n        run: |\n"
+		jobsLine   = "\njobs:\n"
+	)
+	type edit = workflowEdit
+	withIf := func(cond string) []edit { return []edit{{needsLine, needsLine + "    if: " + cond + "\n"}} }
+	for _, tc := range []struct {
+		name   string
+		edits  []edit
+		wantR7 bool
+	}{
+		{"现行写法通过", nil, false},
+		{"needs 写成列表通过", []edit{{needsLine, "    needs: [gates]\n"}}, false},
+		{"needs 写成块列表通过", []edit{{needsLine, "    needs:\n      - gates\n"}}, false},
+		{"needs 含 gates 与其他作业通过", []edit{{needsLine, "    needs: [build, gates]\n"}}, false},
+		{"删掉 needs 须拦截", []edit{{needsLine, ""}}, true},
+		{"needs 不含 gates 须拦截", []edit{{needsLine, "    needs: [build]\n"}}, true},
+		{"needs 写错作业名须拦截", []edit{{needsLine, "    needs: gate\n"}}, true},
+		{"gates 改调别的 workflow 须拦截", []edit{{gatesUses, "    uses: ./.github/workflows/build-windows.yml\n"}}, true},
+		{"gates 改调别的仓库里的同名 workflow 须拦截", []edit{{gatesUses, "    uses: VTB-LIVE/other/.github/workflows/gates.yml@main\n"}}, true},
+		{"删掉 gates 作业须拦截", []edit{{gatesJob, ""}}, true},
+		{"gates 作业加 if: false 时发版作业随之跳过，通过", []edit{{gatesUses, "    if: false\n" + gatesUses}}, false},
+		{"if: always() 须拦截", withIf("always()"), true},
+		{"if: ${{ always() }} 须拦截", withIf("${{ always() }}"), true},
+		{"if: failure() 须拦截", withIf("failure()"), true},
+		{"if: !cancelled()（YAML 带标签的空值）须拦截", withIf("!cancelled()"), true},
+		{"if: ${{ !cancelled() }} 须拦截", withIf("${{ !cancelled() }}"), true},
+		{"if: success() || failure() 须拦截", withIf("success() || failure()"), true},
+		{"if: needs.gates.result != 'failure'（门禁被跳过时照常运行）须拦截", withIf("needs.gates.result != 'failure'"), true},
+		{"if: 门禁成功或被跳过须拦截", withIf("needs.gates.result == 'success' || needs.gates.result == 'skipped'"), true},
+		{"if: needs.gates.result == 'success'（语义正确，同样不放行）须拦截", withIf("needs.gates.result == 'success'"), true},
+		{"if: true 须拦截", withIf("true"), true},
+		{"if: '' 须拦截", withIf("''"), true},
+		{"构建步骤删 GOOS 须拦截", []edit{{stepGOOS, ""}}, true},
+		{"构建步骤删 GOARCH 须拦截", []edit{{stepGOARCH, ""}}, true},
+		{"构建步骤 GOOS: linux 须拦截", []edit{{stepGOOS, "          GOOS: linux\n"}}, true},
+		{"构建步骤 GOOS 大小写不符须拦截", []edit{{stepGOOS, "          GOOS: Windows\n"}}, true},
+		{"构建步骤 GOOS 为空串须拦截", []edit{{stepGOOS, "          GOOS: ''\n"}}, true},
+		{"构建步骤 GOARCH: arm64 须拦截", []edit{{stepGOARCH, "          GOARCH: arm64\n"}}, true},
+		{"GOOS 挪回作业级须拦截", []edit{{stepGOOS, ""}, {jobCGO, "      GOOS: windows\n" + jobCGO}}, true},
+		{"作业级与构建步骤都写 GOOS 须拦截", []edit{{jobCGO, "      GOOS: windows\n" + jobCGO}}, true},
+		{"作业级写 GOARCH 须拦截", []edit{{jobCGO, "      GOARCH: amd64\n" + jobCGO}}, true},
+		{"workflow 级 env 写 GOOS 须拦截", []edit{{jobsLine, "\nenv:\n  GOOS: windows\n" + jobsLine}}, true},
+		{"Prepare files for packaging 加 GOOS 须拦截", []edit{{prepare, "      - name: Prepare files for packaging\n        env:\n          GOOS: windows\n        run: |\n"}}, true},
+		{"Prepare files for packaging 加 GOARCH 须拦截", []edit{{prepare, "      - name: Prepare files for packaging\n        env:\n          GOARCH: amd64\n        run: |\n"}}, true},
+		{"构建步骤改名须拦截", []edit{{buildStep, "      - name: Build executable\n"}}, true},
+		{"构建步骤以 CGO_ENABLED: '1' 覆盖作业级须拦截", []edit{{stepGOARCH, stepGOARCH + "          CGO_ENABLED: '1'\n"}}, true},
+		{"作业级与步骤级都不写 CGO_ENABLED 须拦截", []edit{{jobCGO, ""}}, true},
+		{"作业级 CGO_ENABLED: '1' 须拦截", []edit{{jobCGO, "      CGO_ENABLED: '1'\n"}}, true},
+		{"workflow 级 '0' 但作业级 '1' 须拦截", []edit{{jobsLine, "\nenv:\n  CGO_ENABLED: '0'\n" + jobsLine}, {jobCGO, "      CGO_ENABLED: '1'\n"}}, true},
+		{"作业级删掉、构建步骤写 CGO_ENABLED: '0' 通过", []edit{{jobCGO, ""}, {stepGOARCH, stepGOARCH + "          CGO_ENABLED: '0'\n"}}, false},
+		{"作业级 '1'、构建步骤 '0' 通过", []edit{{jobCGO, "      CGO_ENABLED: '1'\n"}, {stepGOARCH, stepGOARCH + "          CGO_ENABLED: '0'\n"}}, false},
+		{"作业级 CGO_ENABLED: 0 不加引号通过", []edit{{jobCGO, "      CGO_ENABLED: 0\n"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r7 := findingsAfterEdits(t, text, tc.edits, "R7")
+			if got := len(r7) > 0; got != tc.wantR7 {
+				t.Errorf("R7 报出 %q，应为 %v", r7, tc.wantR7)
+			}
+		})
+	}
+}
+
+type workflowEdit struct{ old, new string }
+
+// findingsAfterEdits 对 text 依次施加 edits，返回 rule 报出的各处。每处改写的原文须在 text 里恰好出现一次，
+// 改写后须仍能解析，否则用例不成立。
+func findingsAfterEdits(t *testing.T, text string, edits []workflowEdit, rule string) []string {
+	t.Helper()
+	mutated := text
+	for _, e := range edits {
+		if n := strings.Count(text, e.old); n != 1 {
+			t.Fatalf("改写的原文在 %s 里出现 %d 次，应恰好 1 次：%q", releaseWorkflowPath, n, e.old)
+		}
+		mutated = strings.Replace(mutated, e.old, e.new, 1)
+	}
+	var found []string
+	for _, v := range checkReleaseWorkflow([]byte(mutated)) {
+		if strings.HasPrefix(v, "parse: ") {
+			t.Fatalf("改写后的 YAML 解析失败，用例不成立：%s", v)
+		}
+		if strings.HasPrefix(v, rule+": ") {
+			found = append(found, v)
+		}
+	}
+	return found
+}
+
+// TestReleaseWorkflowToolDownloadEdgeCases 对 release.yml 原文施加改写，核对 R8 报与不报。
+// 改写的原文在文件里须恰好出现一次：release.yml 改动后对不上时本用例先报出来，而不是悄悄失效。
+// 作业级 env 的版本与 SHA-256 按键名取行，升级版本不必改这里。
+func TestReleaseWorkflowToolDownloadEdgeCases(t *testing.T) {
+	text := readReleaseWorkflow(t)
+	envLine := func(key string) string { return regexp.MustCompile(`(?m)^      ` + key + `: .*\n`).FindString(text) }
+	setEnv := func(key, value string) []workflowEdit {
+		return []workflowEdit{{envLine(key), "      " + key + ": " + value + "\n"}}
+	}
+	envVal := func(key string) string {
+		return strings.TrimSuffix(strings.TrimPrefix(envLine(key), "      "+key+": "), "\n")
+	}
+	pwshURL, ghURL, sentryURL := toolDownloads[0].url, toolDownloads[1].url, toolDownloads[2].url
+	const (
+		pwshCheck = "          echo \"${PWSH_SHA256}  ${archive}\" | sha256sum -c -\n"
+		pwshTar   = "          tar -xzf \"$archive\" -C \"$dir\"\n"
+		ghHash    = "          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash\n"
+		ghIf      = "          if ($hash -ne $env:GH_CLI_SHA256) {\n"
+		ghError   = "            Write-Output \"::error::gh archive SHA-256 mismatch: got ${hash}, want ${env:GH_CLI_SHA256}\"\n"
+		ghCheck   = ghHash + ghIf + ghError + "            exit 1\n          }\n"
+		ghTar     = "          tar -xzf $archive -C $env:RUNNER_TEMP\n"
+		ghIWR     = "          Invoke-WebRequest -Uri \"" + "https://github.com/cli/cli/releases/download/v${env:GH_CLI_VERSION}/gh_${env:GH_CLI_VERSION}_linux_amd64.tar.gz" + "\" -OutFile $archive -TimeoutSec 120\n"
+		sentryIf  = "          if ($hash -ne $env:SENTRY_CLI_SHA256) {\n"
+		sentryErr = "            Write-Output \"::error::sentry-cli SHA-256 mismatch: got ${hash}, want ${env:SENTRY_CLI_SHA256}\"\n"
+		sentryChk = "          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash\n" + sentryIf + sentryErr + "            exit 1\n          }\n"
+		sentryChm = "          chmod +x $exe\n"
+		// 执行之后的下一行：sentry-cli 的版本核对（gh 一步的写法不同，故可唯一定位）。
+		sentryVer = "          if ($version[0] -ne \"sentry-cli ${env:SENTRY_CLI_VERSION}\") {\n"
+	)
+	for _, tc := range []struct {
+		name   string
+		edits  []workflowEdit
+		wantR8 bool
+	}{
+		{"现行写法通过", nil, false},
+
+		// 作业级 env：版本须为 X.Y.Z，SHA-256 须为 64 位十六进制字面量。
+		{"删掉 PWSH_VERSION 须拦截", []workflowEdit{{envLine("PWSH_VERSION"), ""}}, true},
+		{"删掉 SENTRY_CLI_VERSION 须拦截", []workflowEdit{{envLine("SENTRY_CLI_VERSION"), ""}}, true},
+		{"GH_CLI_VERSION: latest 须拦截", setEnv("GH_CLI_VERSION", "latest"), true},
+		{"PWSH_VERSION 只写到次版本（7.6，YAML 读成小数）须拦截", setEnv("PWSH_VERSION", "7.6"), true},
+		{"SENTRY_CLI_VERSION 写成 3.x 须拦截", setEnv("SENTRY_CLI_VERSION", "3.x"), true},
+		{"GH_CLI_VERSION 带 v 前缀须拦截", setEnv("GH_CLI_VERSION", "v"+envVal("GH_CLI_VERSION")), true},
+		{"GH_CLI_VERSION 为空串须拦截", setEnv("GH_CLI_VERSION", "''"), true},
+		{"PWSH_VERSION 取自变量表达式须拦截", setEnv("PWSH_VERSION", "${{ vars.PWSH_VERSION }}"), true},
+		{"删掉 PWSH_SHA256 须拦截", []workflowEdit{{envLine("PWSH_SHA256"), ""}}, true},
+		{"GH_CLI_SHA256 为空串须拦截", setEnv("GH_CLI_SHA256", "''"), true},
+		{"SENTRY_CLI_SHA256 少一位须拦截", setEnv("SENTRY_CLI_SHA256", envVal("SENTRY_CLI_SHA256")[1:]), true},
+		{"PWSH_SHA256 多一位须拦截", setEnv("PWSH_SHA256", envVal("PWSH_SHA256")+"0"), true},
+		{"GH_CLI_SHA256 含非十六进制字符须拦截", setEnv("GH_CLI_SHA256", "g"+envVal("GH_CLI_SHA256")[1:]), true},
+		{"SENTRY_CLI_SHA256 取自 secret 须拦截", setEnv("SENTRY_CLI_SHA256", "${{ secrets.SENTRY_CLI_SHA256 }}"), true},
+		{"PWSH_SHA256 写成大写十六进制通过", setEnv("PWSH_SHA256", strings.ToUpper(envVal("PWSH_SHA256"))), false},
+
+		// 步骤级 env 优先于作业级，六个变量只能在作业级定义。变异自证：去掉 R8 的步骤级 env 核对，下面五条红。
+		{"Set up PowerShell 在步骤级覆盖 PWSH_SHA256 须拦截", []workflowEdit{{"      - name: Set up PowerShell\n",
+			"      - name: Set up PowerShell\n        env:\n          PWSH_SHA256: ${{ vars.PWSH_SHA256 }}\n"}}, true},
+		{"Set up PowerShell 在步骤级覆盖 PWSH_VERSION 须拦截", []workflowEdit{{"      - name: Set up PowerShell\n",
+			"      - name: Set up PowerShell\n        env:\n          PWSH_VERSION: ${{ vars.PWSH_VERSION }}\n"}}, true},
+		{"Set up GitHub CLI 在步骤级以相同字面量重定义 GH_CLI_VERSION 须拦截", []workflowEdit{{"      - name: Set up GitHub CLI\n",
+			"      - name: Set up GitHub CLI\n        env:\n          GH_CLI_VERSION: " + envVal("GH_CLI_VERSION") + "\n"}}, true},
+		{"Install sentry-cli 在步骤级覆盖 SENTRY_CLI_SHA256 须拦截", []workflowEdit{{"      - name: Install sentry-cli\n",
+			"      - name: Install sentry-cli\n        env:\n          SENTRY_CLI_SHA256: " + strings.Repeat("0", 64) + "\n"}}, true},
+		{"无关步骤在步骤级定义 GH_CLI_SHA256 须拦截", []workflowEdit{{"      - name: Check TCP congestion control\n",
+			"      - name: Check TCP congestion control\n        env:\n          GH_CLI_SHA256: x\n"}}, true},
+
+		// 下载地址：只能是版本变量拼成的固定写法。
+		{"gh 的地址改为 latest 须拦截", []workflowEdit{{ghURL, "https://github.com/cli/cli/releases/latest/download/gh_linux_amd64.tar.gz"}}, true},
+		{"sentry-cli 的地址改为 latest 须拦截", []workflowEdit{{sentryURL, "https://github.com/getsentry/sentry-cli/releases/latest/download/sentry-cli-Linux-x86_64"}}, true},
+		{"pwsh 的地址改为 latest 须拦截", []workflowEdit{{pwshURL, "https://github.com/PowerShell/PowerShell/releases/latest/download/powershell-linux-x64.tar.gz"}}, true},
+		{"pwsh 的地址去掉版本变量、写死版本须拦截", []workflowEdit{{pwshURL, strings.ReplaceAll(pwshURL, "${PWSH_VERSION}", envVal("PWSH_VERSION"))}}, true},
+		{"gh 的地址把版本变量换成另一个变量须拦截", []workflowEdit{{ghURL, strings.ReplaceAll(ghURL, "GH_CLI_VERSION", "GH_VERSION")}}, true},
+		{"sentry-cli 的地址改取 Windows 资产须拦截", []workflowEdit{{sentryURL, sentryURL + ".exe"}}, true},
+		{"gh 一步另下载一个 latest 资产须拦截", []workflowEdit{{ghIWR, ghIWR +
+			"          Invoke-WebRequest -Uri 'https://github.com/cli/cli/releases/latest/download/gh.tar.gz' -OutFile x -TimeoutSec 120\n"}}, true},
+		{"注释里的 latest 地址忽略", []workflowEdit{{ghIWR, "          # 不用 https://github.com/cli/cli/releases/latest\n" + ghIWR}}, false},
+
+		// Set up PowerShell（bash）：sha256sum -c 引用 PWSH_SHA256，在 tar 之前。
+		{"删掉 pwsh 的 sha256sum 校验行须拦截", []workflowEdit{{pwshCheck, ""}}, true},
+		{"pwsh 的校验行改为注释须拦截", []workflowEdit{{pwshCheck, "          # echo \"${PWSH_SHA256}  ${archive}\" | sha256sum -c -\n"}}, true},
+		{"pwsh 的校验引用 GH_CLI_SHA256 须拦截", []workflowEdit{{pwshCheck, strings.Replace(pwshCheck, "PWSH_SHA256", "GH_CLI_SHA256", 1)}}, true},
+		{"pwsh 的校验引用 PWSH_SHA256X 须拦截", []workflowEdit{{pwshCheck, strings.Replace(pwshCheck, "${PWSH_SHA256}", "$PWSH_SHA256X", 1)}}, true},
+		{"pwsh 的 sha256sum 去掉 -c（只打印不校验）须拦截", []workflowEdit{{pwshCheck, strings.Replace(pwshCheck, "sha256sum -c -", "sha256sum", 1)}}, true},
+		{"pwsh 的变量与 sha256sum -c 分在两条语句须拦截", []workflowEdit{{pwshCheck, "          echo \"${PWSH_SHA256}\"; sha256sum -c sums.txt\n"}}, true},
+		{"pwsh 的校验挪到解压之后须拦截", []workflowEdit{{pwshCheck, ""}, {pwshTar, pwshTar + pwshCheck}}, true},
+		{"pwsh 的校验写成 sha256sum --check 通过", []workflowEdit{{pwshCheck, strings.Replace(pwshCheck, "-c -", "--check -", 1)}}, false},
+		{"pwsh 的校验写成 $PWSH_SHA256 不带花括号通过", []workflowEdit{{pwshCheck, strings.Replace(pwshCheck, "${PWSH_SHA256}", "$PWSH_SHA256", 1)}}, false},
+		{"pwsh 的校验与解压之间插一行日志通过", []workflowEdit{{pwshCheck, pwshCheck + "          echo verified\n"}}, false},
+
+		// Set up GitHub CLI（pwsh）：Get-FileHash 的结果与 GH_CLI_SHA256 比较、不等即非零 exit，在 tar 之前。
+		{"删掉 gh 的哈希比对须拦截", []workflowEdit{{ghCheck, ""}}, true},
+		{"gh 只算哈希不比对须拦截", []workflowEdit{{ghCheck, ghHash}}, true},
+		{"gh 的比对改为注释须拦截", []workflowEdit{{ghIf, "          # if ($hash -ne $env:GH_CLI_SHA256) {\n          if ($false) {\n"}}, true},
+		{"gh 的比对引用 SENTRY_CLI_SHA256 须拦截", []workflowEdit{{ghIf, strings.Replace(ghIf, "GH_CLI_SHA256", "SENTRY_CLI_SHA256", 1)}}, true},
+		{"gh 的比对对象不是 Get-FileHash 的结果须拦截", []workflowEdit{{ghIf, strings.Replace(ghIf, "$hash", "$archive", 1)}}, true},
+		{"gh 的比对写成 -eq 须拦截", []workflowEdit{{ghIf, strings.Replace(ghIf, "-ne", "-eq", 1)}}, true},
+		{"gh 的比对不等时 exit 0 须拦截", []workflowEdit{{ghError + "            exit 1\n", ghError + "            exit 0\n"}}, true},
+		{"gh 的比对不等时只打印不退出须拦截", []workflowEdit{{ghError + "            exit 1\n", ghError}}, true},
+		{"gh 的比对不等时先 exit 0 再 exit 1 须拦截", []workflowEdit{{ghError + "            exit 1\n", ghError + "            exit 0\n            exit 1\n"}}, true},
+		{"gh 的比对挪到解压之后须拦截", []workflowEdit{{ghCheck, ""}, {ghTar, ghTar + ghCheck}}, true},
+		{"gh 的哈希仍在解压之前、比对挪到解压之后须拦截", []workflowEdit{{ghIf + ghError + "            exit 1\n          }\n", ""},
+			{ghTar, ghTar + ghIf + ghError + "            exit 1\n          }\n"}}, true},
+		{"gh 的比对操作数对调通过", []workflowEdit{{ghIf, "          if ($env:GH_CLI_SHA256 -ne $hash) {\n"}}, false},
+		{"gh 的比对写成单行通过", []workflowEdit{{ghIf + ghError + "            exit 1\n          }\n",
+			"          if (${hash} -ne ${env:GH_CLI_SHA256}) { Write-Output 'mismatch'; exit 1 }\n"}}, false},
+
+		// Install sentry-cli（pwsh）：比对在首次执行下载物（& $exe）之前。
+		{"删掉 sentry-cli 的哈希比对须拦截", []workflowEdit{{sentryChk, ""}}, true},
+		{"sentry-cli 的比对引用 GH_CLI_SHA256 须拦截", []workflowEdit{{sentryIf, strings.Replace(sentryIf, "SENTRY_CLI_SHA256", "GH_CLI_SHA256", 1)}}, true},
+		{"sentry-cli 的比对不等时 exit 0 须拦截", []workflowEdit{{sentryErr + "            exit 1\n", sentryErr + "            exit 0\n"}}, true},
+		{"sentry-cli 的比对挪到执行之后须拦截", []workflowEdit{{sentryChk, ""}, {sentryVer, sentryChk + sentryVer}}, true},
+		{"sentry-cli 的比对挪到 chmod 之后、执行之前通过", []workflowEdit{{sentryChk, ""}, {sentryChm, sentryChm + sentryChk}}, false},
+
+		// 步骤认不出时报出，而不是跳过。
+		{"Set up GitHub CLI 改名须拦截", []workflowEdit{{"      - name: Set up GitHub CLI\n", "      - name: Install gh\n"}}, true},
+		{"删掉 Set up PowerShell 一步的 name 须拦截", []workflowEdit{{"      - name: Set up PowerShell\n        shell: bash\n", "      - shell: bash\n"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r8 := findingsAfterEdits(t, text, tc.edits, "R8")
+			if got := len(r8) > 0; got != tc.wantR8 {
+				t.Errorf("R8 报出 %q，应为 %v", r8, tc.wantR8)
 			}
 		})
 	}

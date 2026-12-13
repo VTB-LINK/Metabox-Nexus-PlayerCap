@@ -37,3 +37,46 @@ func TestPlayInfoStatusTolerant(t *testing.T) {
 		}
 	}
 }
+
+// TestPlayInfoOriginHash 钉死 origin_hash 的解析（#287）：在线歌曲播完停下后读数的 hash 回落为播放时读数里的这一项，
+// kugou 包据它认出回落读数是本首。会话用例直接构造读数、不经解析，守不住 json 标签。读数取 20.1.71 在线歌曲播放时的形状。
+//
+// 变异自证（实测）：把 OriginHash 的 json 标签改为 "originHash"，本例红。
+func TestPlayInfoOriginHash(t *testing.T) {
+	raw := `{"status":"1","hash":"30cca93c","origin_hash":"c4904d4e","play_status":"playing","progress":"3379250000","duration":"338181"}`
+	var info PlayInfo
+	if err := json.Unmarshal([]byte(raw), &info); err != nil {
+		t.Fatalf("解析报错 %v", err)
+	}
+	if info.Hash != "30cca93c" || info.OriginHash != "c4904d4e" || info.Progress != "3379250000" {
+		t.Fatalf("hash=%q origin_hash=%q progress=%q，期望 30cca93c、c4904d4e、3379250000", info.Hash, info.OriginHash, info.Progress)
+	}
+}
+
+// TestPlayInfoOriginHashTolerant 钉死 origin_hash 的类型异常不让整条回复解析失败（#287）：解析失败即断开会话并清屏，
+// 而 origin_hash 只用于认出播完后回落的读数。非字符串取值记为空串，其余字段照常解析。
+//
+// 变异自证（实测）：把 OriginHash 的类型改回 string，数字、布尔、对象、数组各例即红（解析报错）。
+func TestPlayInfoOriginHashTolerant(t *testing.T) {
+	for _, c := range []struct{ originJSON, want string }{
+		{`"c4904d4e"`, "c4904d4e"},
+		{`""`, ""},
+		{`0`, ""},
+		{`12345`, ""},
+		{`true`, ""},
+		{`null`, ""},
+		{`{}`, ""},
+		{`["c4904d4e"]`, ""},
+	} {
+		raw := `{"status":"1","hash":"A","origin_hash":` + c.originJSON + `,"filename":"歌手 - 歌曲","play_status":"playing","progress":"100000000","duration":"278000"}`
+		var info PlayInfo
+		if err := json.Unmarshal([]byte(raw), &info); err != nil {
+			t.Errorf("origin_hash=%s：解析报错 %v；它的类型异常不应让整条回复失败", c.originJSON, err)
+			continue
+		}
+		if string(info.OriginHash) != c.want || info.Hash != "A" || info.PlayStatus != "playing" || info.Progress != "100000000" {
+			t.Errorf("origin_hash=%s：origin_hash=%q hash=%q play_status=%q progress=%q，期望 origin_hash=%q 且其余字段照常",
+				c.originJSON, info.OriginHash, info.Hash, info.PlayStatus, info.Progress, c.want)
+		}
+	}
+}

@@ -32,21 +32,26 @@ type DevToolsPage struct {
 
 // PlayInfo holds the result of KgSuperCall.getPlayInfo (SuperCall 864)
 type PlayInfo struct {
-	// Status 是回复的 status：有当前歌曲时为 "1"；酷狗清空（播完停止、清空列表）时回复只有 {"status":"0"}
-	// （2026-12-01 真机实测，#258）。判读见 kugou 包的 classifyPlayInfo。类型异常不报错，见 looseString。
+	// Status 是回复的 status：有当前歌曲时为 "1"；酷狗 20.1.22 清空（播完停止、清空列表）时回复只有 {"status":"0"}
+	// （2026-12-01 真机实测，#258）；20.1.61 起播完停下时仍为 "1"，带上一首的 hash、play_status 为 "stopped"、
+	// progress 为 "0"（2026-12-13 真机实测，#287）。判读见 kugou 包的 classifyPlayInfo 与 stopZeroOf。类型异常不报错，
+	// 见 looseString。
 	Status     looseString `json:"status"`
 	Filename   string      `json:"filename"`    // "Artist - Title"
 	PlayStatus string      `json:"play_status"` // "playing" | "paused" | "stopped"
-	Progress   string      `json:"progress"`    // ms as string
+	Progress   string      `json:"progress"`    // 100 ns as string
 	Duration   string      `json:"duration"`    // ms as string
 	Cover      string      `json:"cover"`       // cover image URL
 	Hash       string      `json:"hash"`        // song hash for lyrics API
+	// OriginHash 是在线歌曲的原始 hash：20.1.61 起在线歌曲播完停下时，读数的 hash 回落为播放时读数里的这一项（#287）。
+	// 类型异常不报错，见 looseString。
+	OriginHash looseString `json:"origin_hash"`
 	AlbumID    string      `json:"album_id"`
 	MixSongID  string      `json:"mix_song_id"`
 }
 
-// looseString 解析时只接受 JSON 字符串，数字、null、对象等其他类型记为空串而不报错。status 只是判读的旁证：
-// 它的类型异常若让整条回复解析失败，GetPlayInfo 返回错误，会话随之断开并清空缓存（#258）。
+// looseString 解析时只接受 JSON 字符串，数字、null、对象等其他类型记为空串而不报错。status 与 origin_hash 只是判读的
+// 旁证：它们的类型异常若让整条回复解析失败，GetPlayInfo 返回错误，会话随之断开并清空缓存（#258、#287）。
 type looseString string
 
 // UnmarshalJSON 实现 json.Unmarshaler。

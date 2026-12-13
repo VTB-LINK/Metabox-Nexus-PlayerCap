@@ -68,9 +68,11 @@ import (
 	klyric "Metabox-Nexus-PlayerCap/player/kugou/lyric"
 )
 
-// read 是 hash 这首歌某一刻的读数：播放态 status、进度 sec 秒、时长 durSec 秒。标题同 sessionTitle(hash)。
+// read 是 hash 这首歌某一刻的读数：播放态 status、进度 sec 秒（写成 100 ns 为单位的整数）、时长 durSec 秒（写成毫秒）。
+// 标题同 sessionTitle(hash)；回复的 status 为 "1"，同有当前歌曲时的实测回复（#258、#287）。
 func read(hash, status string, sec, durSec float64) *cdp.PlayInfo {
 	return &cdp.PlayInfo{
+		Status:   "1",
 		Filename: "歌手 - 歌" + hash, PlayStatus: status, Hash: hash,
 		Progress: strconv.FormatFloat(sec*1e7, 'f', 0, 64),
 		Duration: strconv.FormatFloat(durSec*1000, 'f', 0, 64),

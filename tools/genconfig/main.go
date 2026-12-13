@@ -7,7 +7,8 @@
 // 或传的不是发布版本号（CI 开发构建的非 semver 版本号）时，得到开发构建的盖章值。规则见
 // config.StampVersion。
 //
-// 两条打包流水线（release.yml、build-windows.yml）都在 Windows runner 上直接 go run。
+// 两条打包流水线都直接 go run：release.yml 在 Linux runner 上，build-windows.yml 在 Windows runner 上。
+// 本包及其依赖须能以 GOOS=linux 构建（agent-doc §3.7 R3-110，gates.yml 守）。
 package main
 
 import (
