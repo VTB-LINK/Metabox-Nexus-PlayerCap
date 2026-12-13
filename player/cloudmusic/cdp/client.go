@@ -293,8 +293,40 @@ func connect(ctx context.Context, base string, timeout time.Duration) (*Client, 
 		log.Detail("- type: %s, URL: %s", p.Type, p.URL)
 	}
 
-	var wsUrl string
-	var matchUrl string
+	if len(pages) == 0 {
+		return nil, i18n.Errorf("no DevTools page found")
+	}
+	wsUrl, matchUrl := pickPage(pages)
+
+	conn, err := wsdial.Dial(ctx, wsUrl)
+	if err != nil {
+		return nil, err
+	}
+
+	log.Info("target page: %s", matchUrl)
+
+	return &Client{
+		wsUrl: wsUrl,
+		conn:  conn,
+		msgID: 1,
+	}, nil
+}
+
+// mainPageURL 是网易云主窗口的页面，取数所读的 Redux store（含 playing）在这个页面里。effect 的 targetPageURL 同此。
+const mainPageURL = "orpheus://orpheus/pub/app.html"
+
+// pickPage 从 /json 的页面列表（非空）中选出取数的目标页面，返回其 WebSocket 地址与 URL。
+//
+// 主窗口按 URL 精确匹配优先，没有主窗口时才用其后的子串规则。子串规则会选错：桌面宠物窗口的 URL
+// （subApp.html?route=pet-desktop&…&main=…）查询参数含 "main"，选中后其 store 里没有 playing，取数一直报
+// store not found，且该页面存续期间连接不断、不会重新选页（#285）。
+func pickPage(pages []DevToolsPage) (wsUrl, matchUrl string) {
+	for _, p := range pages {
+		if p.Type == "page" && p.URL == mainPageURL {
+			return p.WebSocketDebuggerUrl, p.URL
+		}
+	}
+
 	// Try to find the core UI. "orpheus://orpheus/pub/core.html" or similar.
 	// For now, we will prefer pages that are likely the main shell.
 	for _, p := range pages {
@@ -320,26 +352,10 @@ func connect(ctx context.Context, base string, timeout time.Duration) (*Client, 
 		}
 	}
 	if wsUrl == "" {
-		if len(pages) > 0 {
-			wsUrl = pages[0].WebSocketDebuggerUrl
-			matchUrl = pages[0].URL
-		} else {
-			return nil, i18n.Errorf("no DevTools page found")
-		}
+		wsUrl = pages[0].WebSocketDebuggerUrl
+		matchUrl = pages[0].URL
 	}
-
-	conn, err := wsdial.Dial(ctx, wsUrl)
-	if err != nil {
-		return nil, err
-	}
-
-	log.Info("target page: %s", matchUrl)
-
-	return &Client{
-		wsUrl: wsUrl,
-		conn:  conn,
-		msgID: 1,
-	}, nil
+	return wsUrl, matchUrl
 }
 
 // Evaluate runs JS and parses our custom JSON payload
