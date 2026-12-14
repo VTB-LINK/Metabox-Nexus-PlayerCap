@@ -976,6 +976,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 	var unassociated bool
 	var lastLineIdx int = -1
 	var currentDurationSec float32
+	var currentDurationTier durTier // currentDurationSec 的档位（#288，设计 doc/design/kugou-duration-late-288-design.md 4.1）
 	var currentTitle string
 	var currentName string
 	var currentSinger string
@@ -1019,6 +1020,10 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 	var endHold, endHoldOrigin string
 	// stopZeroNoted：本首已为不在结尾的停止归零读数打过 Detail 日志（每首一次，换歌与清空时复位）。
 	var stopZeroNoted bool
+	// durUnsent：本首时长在宣告之后升了档、尚未随 all_lyrics 补发；repausePending：补发之后那条暂停中的 playback_pause 尚未入队；
+	// shownHint：本首最近一次发出的无歌词提示原文，没有为空串，补发照它重发 index:-1（#288 设计 4.3）。换歌与清空时复位。
+	var durUnsent, repausePending bool
+	var shownHint string
 
 	liveNow := func() float32 {
 		return player.LivePosition(anchorProgressSec, anchorTime, time.Now(), isPlaying, currentDurationSec)
@@ -1035,15 +1040,26 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				}
 			}
 			if trueIdx >= 0 && trueIdx != lastLineIdx {
-				lastLineIdx = trueIdx
 				line := currentLyrics[trueIdx]
 				// interpSec 是插值出的实时位置，进 Position、并据它算 Progress；play_time 由 BuildLyricUpdate
 				// 按歌词时间轴算。KRC 源有逐字（line.Detailed）、翻译（line.SubText）与音译
 				// （line.RomaText 及其逐字 line.RomaDetailed，type=0 轨），LRC 回落四者皆空。音译与翻译
 				// 各自透传、互不覆盖。words 的 play_time 已在 applyDetailedOffset 里套过 offset，这里透传。
-				p.Emit(player.EventLyricUpdate, lineUpdate(trueIdx, line, offsetSec, interpSec, currentDurationSec))
+				// 入队之后才记行号（#288 设计 4.4）：服务端收到 all_lyrics 即清掉缓存的当前行，事件通道满时丢了这一行而照记的话，
+				// 停在这一行时服务端一直没有当前行；没入队的由下一次行匹配按那时的位置再发。
+				if p.TryEmit(player.EventLyricUpdate, lineUpdate(trueIdx, line, offsetSec, interpSec, currentDurationSec)) {
+					lastLineIdx = trueIdx
+				}
 			}
 		}
+	}
+
+	// emitMidSong 是播放中取消关联、换词与在线恢复发出本首歌词的出口：记下提示原文；所带的已是本首当前的时长，时长的补发随之作罢
+	// （#288 设计 4.3 第 4 条）。经 Emit，事件通道满时丢弃，同现行。
+	emitMidSong := func(lines []klyric.Line, position float32) []klyric.Line {
+		out, hint := p.emitLyricsWithHint(currentTitle, currentDurationSec, position, lines, offsetSec)
+		shownHint, durUnsent = hint, false
+		return out
 	}
 
 	applyLocalResult := func(res assoc.Result, interpSec float32) {
@@ -1059,7 +1075,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				currentLyricOffsetMs = 0
 				lastLineIdx = -1
 				log.Info("KuGou lyrics unassociated by user; lyrics cleared")
-				currentLyrics = p.emitLyrics(currentTitle, currentDurationSec, interpSec, nil, offsetSec)
+				currentLyrics = emitMidSong(nil, interpSec)
 				rumSess.onLyricUpdated("user_unassociated", 0, false)
 			}
 		case pollFound:
@@ -1078,7 +1094,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				} else {
 					log.Info("KuGou lyric offset changed: %+dms", currentLyricOffsetMs)
 				}
-				currentLyrics = p.emitLyrics(currentTitle, currentDurationSec, interpSec, display, offsetSec)
+				currentLyrics = emitMidSong(display, interpSec)
 				if contentChanged {
 					rumSess.onLyricUpdated("assoc_changed", currentLyricOffsetMs, true)
 				} else {
@@ -1099,7 +1115,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			currentLyricOffsetMs = 0
 			lastLineIdx = -1
 			log.Info("KuGou has no lyrics for this local file; lyrics cleared")
-			currentLyrics = p.emitLyrics(currentTitle, currentDurationSec, interpSec, nil, offsetSec)
+			currentLyrics = emitMidSong(nil, interpSec)
 			rumSess.onLyricUpdated("assoc_changed", 0, false)
 		case pollRevokeMemNone:
 			onlineJobs.stop()
@@ -1112,7 +1128,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			if !pl.recoverOnline {
 				log.Info("KuGou has no lyrics for this local file; lyrics cleared")
 			}
-			currentLyrics = p.emitLyrics(currentTitle, currentDurationSec, interpSec, nil, offsetSec)
+			currentLyrics = emitMidSong(nil, interpSec)
 			rumSess.onLyricUpdated("assoc_changed", currentLyricOffsetMs, true)
 			if pl.recoverOnline {
 				onlineJobs.start(localCtx, lastHash, int(currentDurationSec*1000), currentName, currentSinger)
@@ -1134,7 +1150,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					lastLineIdx = -1
 					display := buildDisplayLyrics(rawLines, currentLyricOffsetMs, offsetSec)
 					log.Info("KuGou lyric offset changed: %+dms", currentLyricOffsetMs)
-					currentLyrics = p.emitLyrics(currentTitle, currentDurationSec, interpSec, display, offsetSec)
+					currentLyrics = emitMidSong(display, interpSec)
 					rumSess.onLyricUpdated("offset_changed", currentLyricOffsetMs, true)
 					if len(currentLyrics) == 0 {
 						rawLines = nil
@@ -1173,7 +1189,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				lastLineIdx = -1
 				display := buildDisplayLyrics(rawLines, currentLyricOffsetMs, offsetSec)
 				log.Info("Lyrics recovered online in KuGou: %d lines; per-character: %s", len(display), detailedFlag(display))
-				currentLyrics = p.emitLyrics(currentTitle, currentDurationSec, interpSec, display, offsetSec)
+				currentLyrics = emitMidSong(display, interpSec)
 				rumSess.onLyricUpdated("assoc_changed", currentLyricOffsetMs, true)
 				if len(currentLyrics) == 0 {
 					rawLines = nil
@@ -1323,6 +1339,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				lastHash, lastOrigin, lastStatus, lastLineIdx, stopZeroNoted = "", "", "", -1, false
 				rawLines, currentLyrics, currentFP, currentLyricOffsetMs, unassociated = nil, nil, lyricFingerprint(nil), 0, false
 				currentDurationSec, currentTitle, currentName, currentSinger, currentCover = 0, "", "", "", ""
+				currentDurationTier, durUnsent, repausePending, shownHint = durUnknown, false, false, ""
 				anchorProgressSec, anchorTime, isPlaying = 0, time.Time{}, false
 				confirmed, prev = false, prevProgressGuard{}
 				noSongClear = true
@@ -1342,11 +1359,10 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 		}
 
 		progressRaw, _ := strconv.ParseFloat(info.Progress, 64)
-		durationMs, _ := strconv.ParseFloat(info.Duration, 64)
 		// KuGou 的 progress 字段使用 100 纳秒单位（≠ 毫秒），除以 1e7 得到秒。
-		// duration 字段为毫秒，除以 1000 得到秒。
+		// duration 字段为毫秒，由 parseDuration 换算成秒并定档（#288）。
 		progressSec := float32(progressRaw / 1e7)
-		durationSec := float32(durationMs) / 1000.0
+		durationSec, durationTier := parseDuration(info.Duration)
 
 		// prevReading：本轮采用的读数（换歌那一轮重读成功时为重读的）是过渡态、且进度判为上一首的（#195）。
 		// 这样的读数不参与下方的进度更新与跳转检测：换歌拍读到播放、取词期间转为过渡态时 isPlaying 仍为真，
@@ -1365,7 +1381,8 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			prev.rebase(confirmed, anchorProgressSec, anchorTime, isPlaying, currentDurationSec)
 			lastHash, lastOrigin, stopZeroNoted = info.Hash, string(info.OriginHash), false
 			lastLineIdx = -1
-			currentDurationSec = durationSec
+			currentDurationSec, currentDurationTier = durationSec, durationTier
+			durUnsent, repausePending, shownHint = false, false, ""
 			// 与 statusStr、下方播放状态变化检测同一个判据（都认 "play"）：只认 "playing" 的话，状态为
 			// "play" 时这里记成未在播，而 lastStatus 也是 "play"、状态变化检测不触发，本地时钟到下一次
 			// 状态变化之前都不走。
@@ -1386,8 +1403,9 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			}
 			anchorTime = sampleTime
 			// 这一轮的等待期时钟（#287 设计 2.4）：取换歌拍的锚点、锚点时刻与 isPlaying，在线取词等待期间随本首的播放、暂停
-			// 读数更新。只在交回本首的停止归零读数、取词后的重读读不到时写入会话，其余情形随本轮丢弃。
-			wc := waitClock{pos: anchorProgressSec, at: anchorTime, playing: isPlaying, dur: currentDurationSec}
+			// 读数更新。锚点与播放态只在交回本首的停止归零读数、取词后的重读读不到时写入会话，其余情形随本轮丢弃。时长与档位
+			// 起点取换歌拍的，换歌拍为过渡态时只作兜底、记为未确认（#288 设计 4.2 第 1 条）；这一轮的时长随它走，宣告之前写入会话。
+			wc := waitClock{pos: anchorProgressSec, at: anchorTime, playing: isPlaying, dur: currentDurationSec, tier: currentDurationTier, guess: transient}
 
 			name, singer := splitFilename(info.Filename)
 			// 捕获上一首歌的标识，用于判断是否是"同名同歌手但 hash 变了"的场景
@@ -1475,7 +1493,7 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			default:
 				waitRes = p.awaitOnlineOrLocal(
 					localCtx, client, &probe, &local, pollInterval,
-					info.Hash, int(durationMs), name, singer,
+					info.Hash, int(currentDurationSec*1000), name, singer,
 					aw.none, aw.lyricOffsetMs,
 					lastOrigin, &wc,
 				)
@@ -1507,9 +1525,10 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 					}
 					lastStatus = info.PlayStatus
 					if stopZeroOf(waitRes.nextInfo, lastHash, lastOrigin) {
-						// 交回的是本首的停止归零读数（#287 设计 2.4）：以等待期时钟落锚，下一轮以同一时钟、同一读数时刻重判。
-						// 否则仍按换歌拍的时钟判，取词期间拖到结尾后播完的认不出。
+						// 交回的是本首的停止归零读数（#287 设计 2.4）：以等待期时钟落锚，时长同取它的（#288 设计 4.2 第 4 条），下一轮以
+						// 同一时钟、同一读数时刻重判。否则仍按换歌拍的时钟判，取词期间拖到结尾后播完的认不出。
 						anchorProgressSec, anchorTime, isPlaying = wc.pos, wc.at, wc.playing
+						currentDurationSec, currentDurationTier = wc.dur, wc.tier
 					}
 					pendingInfo, pendingSampleTime = waitRes.nextInfo, waitRes.nextSampleTime
 					continue
@@ -1717,10 +1736,11 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			}
 			if haveFresh && rerr == nil && stopZeroOf(fresh, lastHash, lastOrigin) && wc.ended(freshTime) {
 				// 重读（含复用等待期的样本）读到本首的停止归零读数、按等待期时钟在结尾（#287 设计 2.4 第 2 条）：已播完。同上
-				// 不发本首歌词，以等待期时钟落锚后把读数挂起，下一轮以同一时钟、同一读数时刻重判、当拍清空。不拦的话下面
-				// 采纳它、锚点落到 0，之后的停止归零读数都判为不在结尾。没有读取者时取词期间不读，播完只能在这里认出。
+				// 不发本首歌词，以等待期时钟落锚（时长同取它的，#288）后把读数挂起，下一轮以同一时钟、同一读数时刻重判、当拍清空。
+				// 不拦的话下面采纳它、锚点落到 0，之后的停止归零读数都判为不在结尾。没有读取者时取词期间不读，播完只能在这里认出。
 				rumSess.discardTrack(trackGen)
 				anchorProgressSec, anchorTime, isPlaying = wc.pos, wc.at, wc.playing
+				currentDurationSec, currentDurationTier = wc.dur, wc.tier
 				pendingInfo, pendingSampleTime = fresh, freshTime
 				continue
 			}
@@ -1734,7 +1754,14 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				syn.Progress = strconv.FormatFloat(float64(wc.posAt(now))*1e7, 'f', 0, 64)
 				fresh, rerr, freshTime, haveFresh = &syn, nil, now, true
 			}
-			if haveFresh && rereadSameSong(fresh, rerr, lastHash) {
+			// 本首时长取这一轮档位最高的（#288 设计 4.2）：被采纳的重读与等待期的读数同一规则（合成的读数取自 wc.src，再取一次
+			// 不改变结果），宣告带这一轮的结果；在下面的进度合法性判断之前定下，它即按这一轮的时长判。
+			adopted := haveFresh && rereadSameSong(fresh, rerr, lastHash)
+			if adopted {
+				wc.offerDur(fresh)
+			}
+			currentDurationSec, currentDurationTier = wc.dur, wc.tier
+			if adopted {
 				sampleTime = freshTime
 				freshRaw, _ := strconv.ParseFloat(fresh.Progress, 64)
 				if wc.src != nil && statusStr(fresh.PlayStatus) != "standby" && !isProgressValid(float32(freshRaw/1e7), currentDurationSec) {
@@ -1777,13 +1804,12 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 			// 进度，并按 fresh 的播放态（emitPlaying）决定是否外推，避免等待期已暂停的样本继续按旧 playing
 			// 往前外推；没有重读到则由取词前的锚点按经过的时间推算。
 			initPlay := player.LivePosition(anchorProgressSec, anchorTime, time.Now(), emitPlaying, currentDurationSec)
-			var pureHint string
-			currentLyrics, pureHint = p.emitLyricsWithHint(currentTitle, currentDurationSec, initPlay, currentLyrics, offsetSec)
+			currentLyrics, shownHint = p.emitLyricsWithHint(currentTitle, currentDurationSec, initPlay, currentLyrics, offsetSec)
 			if len(currentLyrics) == 0 {
 				rawLines = nil
 				currentFP = lyricFingerprint(nil)
 			}
-			rumSess.onTrackLyricSettled(trackGen, lyricSource, currentLyrics, pureHint, time.Since(trackStart).Milliseconds(), true)
+			rumSess.onTrackLyricSettled(trackGen, lyricSource, currentLyrics, shownHint, time.Since(trackStart).Milliseconds(), true)
 
 			lastStatus = statusAtChange // 取词前的状态，理由见 statusAtChange
 		} else if !confirmed && statusStr(info.PlayStatus) == "standby" && isProgressValid(progressSec, currentDurationSec) {
@@ -1804,6 +1830,14 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 		// 一首为基准。放在换歌分支之后：换歌拍的确认规则与重读撤销由换歌分支定，撤销后本轮的读数是过渡态，这里不会改回。
 		if statusStr(info.PlayStatus) != "standby" {
 			confirmed = true
+		}
+
+		// ── 本首时长宣告之后只升档（#288 设计 4.3 第 1 条）──
+		// 本首的播放或暂停读数，时长档位高于当前的即取它，记为待发，在下方补发。同档改值与降档不取：同一首重新起播时闪出的整秒值
+		// 不把精确值换回去，每首至多补发两次（未知 → 整秒 → 精确）。过渡态与 stopped 不取：过渡态的进度可能是上一首的（#195），
+		// 它不是这首歌在放或停着的读数。放在状态变化检测之前，本拍的暂停冻结、进度合法性与跳转检测即按新时长判。
+		if !songChanged && statusStr(info.PlayStatus) != "standby" && durationTier > currentDurationTier {
+			currentDurationSec, currentDurationTier, durUnsent = durationSec, durationTier, true
 		}
 
 		// ── 播放状态变化检测 ──
@@ -1886,6 +1920,18 @@ func (p *KuGouPlayer) runSession(client playInfoSource, startLocal localLyricsSt
 				applyOnlineJobResult(r, interpSec)
 			default:
 			}
+		}
+
+		// ── 本首时长升档之后的补发（#288 设计 4.3 第 2、3 条）──
+		// 照最近一次发出的形状重发：标题为宣告时的（R3-19），行与 count 为 currentLyrics 的，无歌词结论紧跟同一提示原文的 index:-1；
+		// 全部入队才算发出，否则下一拍整组再发。服务端收到 all_lyrics 即清掉缓存的当前行，行号随之置为未定，下面的行匹配重发当前行。
+		// 本地时钟不在走时随后在同一位置补一条 playback_pause（前端收到 all_lyrics 即开始插值），不发状态；没入队的在仍不在走的
+		// 各拍再试，开始走即作罢。
+		if durUnsent && p.sendLyrics(currentTitle, currentDurationSec, interpSec, toLyricLines(currentLyrics, offsetSec), shownHint) {
+			durUnsent, lastLineIdx, repausePending = false, -1, !isPlaying
+		}
+		if repausePending {
+			repausePending = !isPlaying && !p.TryEmit(player.EventPlaybackPause, &player.PlaybackTimeInfo{Position: interpSec, Progress: player.ClampProgress(interpSec, currentDurationSec)})
 		}
 
 		// ── 歌词行匹配 ──
@@ -2003,15 +2049,52 @@ func endedAt(pos, durSec float32, playing bool) bool {
 	return playing && durSec > 0 && pos >= durSec-seekThresholdSec && pos > seekThresholdSec
 }
 
+// durTier 是时长读数的档位（#288，设计 doc/design/kugou-duration-late-288-design.md 4.1），后一档高于前一档。实测起播的首个读数
+// 常给整秒的时长，约 0.1～0.4 s 后给出精确值；伴唱的首个读数给 0。
+type durTier uint8
+
+const (
+	durUnknown durTier = iota // 解析失败、0、负数、NaN、无穷，或毫秒值超出 float32 范围：按 0
+	durWhole                  // 有限正数，且是 1000 ms 的整数倍
+	durExact                  // 有限正数，且不是 1000 ms 的整数倍
+)
+
+// parseDuration 把读数的 duration（毫秒）换算成秒并定档。判定写成接受式（R3-99）：NaN 的比较都为假，写成拒绝式会放它过去。
+// 档位按毫秒值判，不由 float32 的秒数反推（338.18 s 的 float32 乘回 1000 不是整数）。
+func parseDuration(s string) (float32, durTier) {
+	ms, _ := strconv.ParseFloat(s, 64)
+	sec := float32(ms) / 1000
+	switch {
+	case !(sec > 0 && sec <= math.MaxFloat32):
+		return 0, durUnknown
+	case math.Mod(ms, 1000) == 0:
+		return sec, durWhole
+	}
+	return sec, durExact
+}
+
 // waitClock 是换歌一轮内的等待期时钟（#287，设计 2.4）：换歌拍落锚之后取会话的锚点、锚点时刻与 isPlaying，在线取词
-// 等待期间随本首的播放、暂停读数更新，代替停在换歌拍的会话锚点判播完。dur 是本首时长；src 是最近一次更新所依的读数，
-// nil 即等待期内没有更新过。
+// 等待期间随本首的播放、暂停读数更新，代替停在换歌拍的会话锚点判播完。dur 是本首时长，tier 是它的档位，guess 为真即它取自
+// 过渡态的换歌拍、未经确认（#288 设计 4.2）；src 是最近一次更新所依的读数，nil 即等待期内没有更新过。
 type waitClock struct {
 	pos     float32
 	at      time.Time
 	playing bool
 	dur     float32
+	tier    durTier
+	guess   bool
 	src     *cdp.PlayInfo
+}
+
+// offerDur 以本首的读数按 #288 设计 4.2 第 2 条更新时长：只认播放与暂停读数的有效时长，dur 未经确认、或档位高于 dur 的即取代，
+// 并记为已确认；同档改值与降档不取代。
+func (c *waitClock) offerDur(info *cdp.PlayInfo) {
+	if statusStr(info.PlayStatus) == "standby" {
+		return
+	}
+	if sec, tier := parseDuration(info.Duration); tier != durUnknown && (c.guess || tier > c.tier) {
+		c.dur, c.tier, c.guess = sec, tier, false
+	}
 }
 
 // posAt 返回按本时钟推算的 t 时刻的位置。
@@ -2022,13 +2105,15 @@ func (c *waitClock) posAt(t time.Time) float32 {
 // ended 判 t 时刻读到的本首停止归零读数按本时钟是不是播完。
 func (c *waitClock) ended(t time.Time) bool { return endedAt(c.posAt(t), c.dur, c.playing) }
 
-// update 以本首 at 时刻的读数更新时钟，只认播放与暂停，过渡态与 stopped 不改它。播放态取读数的；进度合法时位置取读数
-// 的，不合法时取推算到 at 的位置：读到暂停就地冻结、读到播放从推算位置起走，同 runSession 状态变化检测的分法。
+// update 以本首 at 时刻的读数更新时钟，只认播放与暂停，过渡态与 stopped 不改它。时长先按 offerDur 更新（#288），进度的合法性
+// 按更新后的时长判。播放态取读数的；进度合法时位置取读数的，不合法时取推算到 at 的位置：读到暂停就地冻结、读到播放从推算位置
+// 起走，同 runSession 状态变化检测的分法。
 func (c *waitClock) update(info *cdp.PlayInfo, at time.Time) {
 	s := statusStr(info.PlayStatus)
 	if s == "standby" {
 		return
 	}
+	c.offerDur(info)
 	raw, _ := strconv.ParseFloat(info.Progress, 64)
 	if sec := float32(raw / 1e7); isProgressValid(sec, c.dur) {
 		c.pos = sec
@@ -2136,16 +2221,11 @@ func isProgressValid(progressSec, durationSec float32) bool {
 	return true
 }
 
-// emitLyrics 发出一首歌的全部歌词：all_lyrics，没有歌词时紧随一条 index:-1 的 lyric_update。position 是此刻的整曲
-// 位置，lines 须已套 offset。返回处理后的 currentLyrics（只有纯音乐提示语时为 nil）。换歌拍与播放中换词共用。
-func (p *KuGouPlayer) emitLyrics(title string, duration, position float32, lines []klyric.Line, offsetSec float32) []klyric.Line {
-	out, _ := p.emitLyricsWithHint(title, duration, position, lines, offsetSec)
-	return out
-}
-
+// emitLyricsWithHint 发出一首歌的全部歌词：all_lyrics，没有歌词时紧随一条 index:-1 的 lyric_update。position 是此刻的整曲
+// 位置，lines 须已套 offset。返回处理后的 currentLyrics（只有纯音乐提示语时为 nil）与提示原文（没有为空串）。换歌拍与播放中
+// 换词共用。
 func (p *KuGouPlayer) emitLyricsWithHint(title string, duration, position float32, lines []klyric.Line, offsetSec float32) ([]klyric.Line, string) {
 	lyricItems := toLyricLines(lines, offsetSec)
-	progress := player.ClampProgress(position, duration)
 
 	// 酷狗对没有歌词的歌返回一行「纯音乐，请欣赏」，而非空歌词。归一成
 	// index:-1，让下游只认一个判据；提示语原样留在 text 里，用不用由它决定。
@@ -2160,22 +2240,30 @@ func (p *KuGouPlayer) emitLyricsWithHint(title string, duration, position float3
 		lyricItems = []player.LyricLine{} // 显式空 slice——nil 会序列化成 null，破坏「空数据一律 {} / []」
 	}
 
-	p.Emit(player.EventAllLyrics, &player.AllLyricsData{
+	p.sendLyrics(title, duration, position, lyricItems, pureHint)
+	return lines, pureHint
+}
+
+// sendLyrics 发 all_lyrics，items 为空时紧随一条带提示原文 hint 的 index:-1 的 lyric_update；两条各自尝试入队（同 Emit），
+// 返回是否都已入队。emitLyricsWithHint 与时长补发（#288）共用，补发的形状须与宣告的一致。
+func (p *KuGouPlayer) sendLyrics(title string, duration, position float32, items []player.LyricLine, hint string) bool {
+	progress := player.ClampProgress(position, duration)
+	ok := p.TryEmit(player.EventAllLyrics, &player.AllLyricsData{
 		Title:    title,
 		Duration: duration,
 		Position: position,
 		Progress: progress,
-		Lyrics:   lyricItems,
-		Count:    len(lyricItems),
+		Lyrics:   items,
+		Count:    len(items),
 	})
-	if len(lines) == 0 {
+	if len(items) == 0 {
 		// Progress 必须带上：它的契约是「整首播到哪」，纯音乐时歌照样在走。
 		// 漏掉它会让 Go 零值兜出一个 0，与同一事件里的 all_lyrics.progress 自相矛盾。
-		p.Emit(player.EventLyricUpdate, &player.LyricUpdate{
-			Index: -1, Text: pureHint, Timestamp: 0, Position: position, Progress: progress,
-		})
+		ok = p.TryEmit(player.EventLyricUpdate, &player.LyricUpdate{
+			Index: -1, Text: hint, Timestamp: 0, Position: position, Progress: progress,
+		}) && ok
 	}
-	return lines, pureHint
+	return ok
 }
 
 func toLyricLines(lines []klyric.Line, offsetSec float32) []player.LyricLine {

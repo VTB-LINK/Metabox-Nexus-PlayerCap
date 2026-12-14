@@ -205,10 +205,9 @@ func (s *switchSource) swap(reads []*cdp.PlayInfo) {
 	s.reads = reads
 }
 
-// runSwapped 跑第 31 条的一例：first 是换歌拍与等待期的读数，取词桩阻塞 3.05 s，打取词完成标记、把读数源换成 second
-// 之后返回。
-func runSwapped(t *testing.T, first, second []*cdp.PlayInfo) []string {
-	t.Helper()
+// swappedOpts 是第 31 条写法的夹具选项：first 是换歌拍与等待期的读数，取词桩阻塞 3.05 s，打取词完成标记、把读数源换成
+// second 之后返回。
+func swappedOpts(first, second []*cdp.PlayInfo) clearOpts {
 	src := &switchSource{reads: first}
 	o := awaitOpts()
 	o.src = src
@@ -218,7 +217,13 @@ func runSwapped(t *testing.T, first, second []*cdp.PlayInfo) []string {
 		src.swap(second)
 		return twoLines(5), nil
 	}
-	return clearSummary(runClear(t, o))
+	return o
+}
+
+// runSwapped 以 swappedOpts 跑第 31 条的一例。
+func runSwapped(t *testing.T, first, second []*cdp.PlayInfo) []string {
+	t.Helper()
+	return clearSummary(runClear(t, swappedOpts(first, second)))
 }
 
 // 第 31 条：取词后的重读读不到（取词完成时没有在飞读取，走不交回等待期读数的出口；重读读到 nil），以等待期时钟作为本轮的

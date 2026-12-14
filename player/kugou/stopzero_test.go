@@ -421,8 +421,8 @@ func TestStopZeroWhilePaused(t *testing.T) {
 	checkSeq(t, "状态与清空", statusAndClear(sum), []string{pausedOf("A"), player.EventPlaybackResume, playingOf("A")})
 }
 
-// 第 24 条（反例）：时长为 0（#288 的形状）：playing 10.0、10.1，时长 0 → 停止归零读数 ×2。没有 waiting_song 与清空（#288
-// 修好之前认不出）；照 #207 现行，回跳检测发一条 playback_resume。
+// 第 24 条（反例）：时长为 0（#288 的形状）：playing 10.0、10.1，时长 0 → 停止归零读数 ×2。没有 waiting_song 与清空（整首时长
+// 为 0 时认不出，#288 只按读到的有效时长升档）；照 #207 现行，回跳检测发一条 playback_resume。
 func TestStopZeroZeroDuration(t *testing.T) {
 	sum := clearSummary(runClear(t, clearOpts{pollMs: 100}, seq(
 		repeat(2, read("A", "playing", 10.0, 0)), []*cdp.PlayInfo{read("A", "playing", 10.1, 0)},

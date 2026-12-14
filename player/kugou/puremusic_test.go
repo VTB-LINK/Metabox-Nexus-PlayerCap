@@ -1,10 +1,10 @@
 package kugou
 
-// 本文件只测 emitLyrics 对无歌词提示语的识别与发出（#231，设计 doc/design/converge-player-behavior-231-design.md §7.4、§7.5）：
+// 本文件只测 emitLyricsWithHint 对无歌词提示语的识别与发出（#231，设计 doc/design/converge-player-behavior-231-design.md §7.4、§7.5）：
 // 经 player.PureMusicHint 认出单行提示（含 kuwo 形状）与「歌名行 + 提示句」两行，返回 nil 以清空 currentLyrics，
 // 发空 all_lyrics（非 nil 切片）与 index:-1 的 lyric_update，且 text 填提示句原文而非歌名行，带上实时位置与进度。
 //
-// 变异自证（均实测变红）：emitLyrics 仍读 lyricItems[0].Text 而非 PureMusicHint 返回的 hint →
+// 变异自证（均实测变红）：emitLyricsWithHint 仍读 lyricItems[0].Text 而非 PureMusicHint 返回的 hint →
 // 「歌名行加 kuwo 提示取第 1 行原文」「歌名行加共用提示取第 1 行原文」红；
 // 改回只认「纯音乐，请欣赏」的旧判断 → 「kuwo 形状一行」与两条「歌名行…」红。
 
@@ -87,7 +87,7 @@ func TestEmitLyricsPureMusicHint(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := New(0, 50)
-			gotLines := p.emitLyrics(c.title, 200, 12.5, c.lines, 0)
+			gotLines, _ := p.emitLyricsWithHint(c.title, 200, 12.5, c.lines, 0)
 			evs := drainAll(p)
 
 			if c.wantNoLyrics {
