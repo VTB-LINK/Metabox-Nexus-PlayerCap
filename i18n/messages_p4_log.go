@@ -634,6 +634,9 @@ var p4LogMessages = map[string]string{
 	"KuGou stopped after finishing the song; cleared the previous song":                                                             "酷狗音乐已播完停止，已清空上一首",
 	"Read stopped at progress 0 away from the end; treated as a transition (estimated position %.2fs, duration %.2fs, playing: %s)": "读到已停止、进度为 0，不在结尾，按过渡处理（推算位置 %.2fs，时长 %.2fs，在播：%s）",
 
+	// —— player/kugou：暂停中跳转（issue #296）——
+	"Seek detected while paused: %.2fs → %.2fs": "暂停中检测到跳转: %.2fs → %.2fs",
+
 	// —— player/kugou：伴唱音轨读不到时长时借播放队列里这首的时长（issue #291）——
 	"Duration not available for this track; borrowed %.3fs from the play queue (%s)": "本首读不到时长，借用播放队列里这首的时长 %.3fs（%s）",
 	"KuGou database":  "酷狗数据库",

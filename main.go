@@ -76,8 +76,8 @@ func main() {
 
 	// 提权 helper 模式：由 watchdog.launchElevatedHelper 通过 ShellExecuteExW("runas")
 	// 拉起，命令行形如 --kugou-patch-helper <libcefPath> <主进程 PID> <令牌>。libcefPath 走命令行参数
-	// 而非 %TEMP% 文件（防 UAC 窗口内被篡改重定向）；主进程退出时 helper 随之退出；令牌区分每次拉起的
-	// 信号文件。参数个数与取值由 RunPatchHelper 校验。除上面的界面语言外，在任何初始化之前处理并退出。
+	// 而非 %TEMP% 文件（防 UAC 窗口内被篡改重定向）；等待指令期间主进程退出则 helper 随之退出，收到 GO
+	// 进入写入阶段后不再看主进程，写完或回滚再退出；令牌区分每次拉起的信号文件。参数个数与取值由 RunPatchHelper 校验。除上面的界面语言外，在任何初始化之前处理并退出。
 	if len(os.Args) >= 2 && os.Args[1] == "--kugou-patch-helper" {
 		watchdog.RunPatchHelper(os.Args[2:])
 		return // RunPatchHelper 内部调用 os.Exit，此 return 仅作为安全保障

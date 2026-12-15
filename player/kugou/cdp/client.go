@@ -44,11 +44,13 @@ type PlayInfo struct {
 	Duration   string      `json:"duration"`    // ms as string
 	Cover      string      `json:"cover"`       // cover image URL
 	Hash       string      `json:"hash"`        // song hash for lyrics API
-	// OriginHash 是在线歌曲的原始 hash：20.1.61 起在线歌曲播完停下时，读数的 hash 回落为播放时读数里的这一项（#287）。
-	// 类型异常不报错，见 looseString。
+	// OriginHash 是在线歌曲的原始 hash：20.1.61 起在线歌曲播完停下时，读数的 hash 回落为播放时读数里的这一项（#287），
+	// 或换为同一 mix_song_id 的另一份（#296）。类型异常不报错，见 looseString。
 	OriginHash looseString `json:"origin_hash"`
 	AlbumID    string      `json:"album_id"`
-	MixSongID  string      `json:"mix_song_id"`
+	// MixSongID 是同一首歌各份（原唱、伴唱、各码率）共用的编号，参与核对队列条目（#291）与判播完（#296）。类型异常不报错，
+	// 见 looseString。
+	MixSongID looseString `json:"mix_song_id"`
 	// QueueEntry 与 QueueLen 只在带播放队列的读（GetPlayInfoQueue，#291）里有：页面内从回复的 playlist 摘出 index 那一项与
 	// 项数，整个队列不经 CDP。回复没有队列（不认 need_playlist 的版本，如酷狗 20.1.22）或 index 不在界内时 QueueEntry 为 nil。
 	QueueEntry *QueueEntry `json:"pcap_queue_entry"`
@@ -63,8 +65,8 @@ type QueueEntry struct {
 	Duration   string `json:"duration"` // ms as string
 }
 
-// looseString 解析时只接受 JSON 字符串，数字、null、对象等其他类型记为空串而不报错。status 与 origin_hash 只是判读的
-// 旁证：它们的类型异常若让整条回复解析失败，GetPlayInfo 返回错误，会话随之断开并清空缓存（#258、#287）。
+// looseString 解析时只接受 JSON 字符串，数字、null、对象等其他类型记为空串而不报错。status、origin_hash 与 mix_song_id 只是
+// 判读的旁证：它们的类型异常若让整条回复解析失败，GetPlayInfo 返回错误，会话随之断开并清空缓存（#258、#287、#296）。
 type looseString string
 
 // UnmarshalJSON 实现 json.Unmarshaler。

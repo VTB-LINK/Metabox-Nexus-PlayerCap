@@ -3,7 +3,8 @@ package kugou
 // 本文件只测会话中途本首的停止归零读数（#287，设计 doc/design/kugou-new-stop-287-design.md 2.1～2.3、2.5）：20.1.61 起
 // 酷狗播完停下后不回 {"status":"0"}，而是持续回上一首的读数，status 为 "1"、play_status 为 "stopped"、progress 为 "0"
 // （在线歌曲的 hash 回落为 origin_hash）。推算位置在结尾的当拍报 waiting_song 并清空，其后保持无歌；不在结尾的（起播
-// 瞬态、暂停中、时长为 0、离结尾 3 s 以上、短音频离开头不超过 3 s）照 #207。换歌一轮里的见 stopzeroswitch_test.go。
+// 瞬态、暂停在中途、时长为 0、离结尾 3 s 以上、短音频离开头不超过 3 s）照 #207。换歌一轮里的见 stopzeroswitch_test.go；hash
+// 换为同一 mix_song_id 的另一份与暂停中跳转（#296）见 dragend_test.go。
 // 用例注释里的「第 N 条」即设计第 5 节的编号；第 26、27 条由现有用例守（TestMidSessionNoSongTransitionNotCleared，
 // #258 第 10、11、14 条与 TestNoSongMidSessionStaysSilent），不另写。
 //
@@ -68,6 +69,9 @@ package kugou
 //     首次发出不带封面的歌曲信息同在 0.2 s，先后不定）；
 //   - 去掉回跳检测：19、20、21、24，另有 TestSameHashStoppedEndOrInvalidProgress 两子例、TestTransientFilterEndsOnConfirmation；
 //   - 不在结尾的 Detail 日志每次都打（不记每首一次）：21。
+// 以上为 #287 实施时所测。#296（设计 doc/design/kugou-drag-end-296-design.md 6.4）删去「在结尾」的「在播」一条，改订了第 23 条与
+// stopzeroswitch_test.go 第 29～32 条的输入，第 25 条加了 mix_song_id 各行：「去掉在播条件」一条随之不再是变异，其余各条在改订
+// 之后未逐条复测；#296 的变异记在 dragend_test.go 的文件头。
 
 import (
 	"fmt"
@@ -385,7 +389,8 @@ func TestStopZeroLoopLocal(t *testing.T) {
 // stopZeroDetail 是不在结尾的停止归零读数的 Detail 日志（每首一次）。
 const stopZeroDetail = "Read stopped at progress 0 away from the end; treated as a transition (estimated position %.2fs, duration %.2fs, playing: %s)"
 
-// 第 21 条（反例）：离结尾 3 s 以上读到停止归零读数（构造，代表拖到 100%、中途重新双击同一首等未录的情形）：playing 100.0、
+// 第 21 条（反例）：离结尾 3 s 以上读到停止归零读数（构造，代表中途重新双击同一首（未录）；拖到结尾已录，见 #296 设计 1.2，hash
+// 换为另一份的见 dragend_test.go 的第 12 条）：playing 100.0、
 // 100.1（时长 278）→ 停止归零读数 ×3 → playing 0。没有 waiting_song 与清空；同 #207 现行，恰好一条位置 0 的
 // playback_resume；Detail 日志恰好一条，记推算位置 100.2、时长 278 与在播。
 func TestStopZeroFarFromEnd(t *testing.T) {
@@ -411,12 +416,13 @@ func TestStopZeroNearEndBeyondMargin(t *testing.T) {
 	checkFinished(t, sum, playingOf("A"))
 }
 
-// 第 23 条（反例）：暂停中读到停止归零读数（构造）：pasued 277.8（时长 277.968）×3 → 停止归零读数 ×2 → pasued 0 → playing。
-// 没有 waiting_song 与清空，状态照 #207 现行。
+// 第 23 条（反例，#296 改订）：暂停在中途读到停止归零读数（构造）：pasued 100.0（时长 277.968）×3 → 停止归零读数 ×2 → pasued
+// 100.0 ×2 → playing 100.1。暂停读数的位置离结尾 3 s 以上，不算播完：没有 waiting_song 与清空，停止归零读数之后没有
+// playback_pause，状态照 #207 现行。原输入的暂停位置在结尾（277.8），#296 设计 3.2 起按播完清空，移作 dragend_test.go 的第 22 条乙。
 func TestStopZeroWhilePaused(t *testing.T) {
 	sum := clearSummary(runClear(t, clearOpts{pollMs: 100}, seq(
-		repeat(3, read("A", "pasued", 277.8, 277.968)), repeat(2, stopZero("A", 277.968)),
-		[]*cdp.PlayInfo{read("A", "pasued", 0, 277.968), read("A", "playing", 0, 277.968)},
+		repeat(3, read("A", "pasued", 100.0, 277.968)), repeat(2, stopZero("A", 277.968)),
+		repeat(2, read("A", "pasued", 100.0, 277.968)), []*cdp.PlayInfo{read("A", "playing", 100.1, 277.968)},
 	)...))
 	checkSeq(t, "状态与清空", statusAndClear(sum), []string{pausedOf("A"), player.EventPlaybackResume, playingOf("A")})
 }
@@ -431,38 +437,51 @@ func TestStopZeroZeroDuration(t *testing.T) {
 	checkSeq(t, "状态与清空", statusAndClear(sum), []string{playingOf("A"), player.EventPlaybackResume})
 }
 
-// 第 25 条：形状判据（纯函数，本首为 A、origin_hash 为 A0）。读数由回复原文按 GetPlayInfo 的写法解析，连带守住各字段的
-// json 标签。
+// 第 25 条：形状判据（纯函数，本首为 A、origin_hash 为 A0、mix_song_id 为 M）。读数由回复原文按 GetPlayInfo 的写法解析，连带
+// 守住各字段的 json 标签。「#296」各行即 #296 设计第 6 节第 26 条：hash 换为同一 mix_song_id 的另一份算本首，为零的 mix_song_id
+// 与 origin_hash 不比。
 func TestStopZeroShape(t *testing.T) {
 	const tail = `,"duration":"277968","filename":"歌手 - 歌A"}`
+	const sz = `,"play_status":"stopped","progress":"0"` + tail // 停止归零读数的其余字段
+	a := songKey{"A", "A0", "M"}
 	cases := []struct {
-		name   string
-		raw    string
-		hash   string
-		origin string
-		want   bool
+		name string
+		raw  string
+		key  songKey
+		want bool
 	}{
-		{"本首：hash 为本首的", `{"status":"1","hash":"A","play_status":"stopped","progress":"0"` + tail, "A", "A0", true},
-		{"本首：hash 回落为本首的 origin_hash", `{"status":"1","hash":"A0","origin_hash":"A0","play_status":"stopped","progress":"0"` + tail, "A", "A0", true},
-		{"hash 为别的歌", `{"status":"1","hash":"B","play_status":"stopped","progress":"0"` + tail, "A", "A0", false},
-		{"本首的 origin_hash 为空而 hash 为 A0", `{"status":"1","hash":"A0","play_status":"stopped","progress":"0"` + tail, "A", "", false},
-		{"读数 hash 为空、本首 hash 也为空", `{"status":"1","hash":"","play_status":"stopped","progress":"0"` + tail, "", "", false},
-		{"play_status 为 pasued", `{"status":"1","hash":"A","play_status":"pasued","progress":"0"` + tail, "A", "A0", false},
-		{"play_status 为 playing", `{"status":"1","hash":"A","play_status":"playing","progress":"0"` + tail, "A", "A0", false},
-		{"play_status 为空串", `{"status":"1","hash":"A","play_status":"","progress":"0"` + tail, "A", "A0", false},
-		{"progress 为空串", `{"status":"1","hash":"A","play_status":"stopped","progress":""` + tail, "A", "A0", false},
-		{"progress 缺失", `{"status":"1","hash":"A","play_status":"stopped"` + tail, "A", "A0", false},
-		{"progress 为 0.0", `{"status":"1","hash":"A","play_status":"stopped","progress":"0.0"` + tail, "A", "A0", false},
-		{"progress 为结尾值", `{"status":"1","hash":"A","play_status":"stopped","progress":"3381406575"` + tail, "A", "A0", false},
-		{"status 为 0", `{"status":"0","hash":"A","play_status":"stopped","progress":"0"` + tail, "A", "A0", false},
-		{"status 为空串", `{"status":"","hash":"A","play_status":"stopped","progress":"0"` + tail, "A", "A0", false},
-		{"status 为 2", `{"status":"2","hash":"A","play_status":"stopped","progress":"0"` + tail, "A", "A0", false},
-		{"没有回复（nil）", "", "A", "A0", false},
+		{"本首：hash 为本首的", `{"status":"1","hash":"A","play_status":"stopped","progress":"0"` + tail, a, true},
+		{"本首：hash 回落为本首的 origin_hash", `{"status":"1","hash":"A0","origin_hash":"A0","play_status":"stopped","progress":"0"` + tail, a, true},
+		{"hash 为别的歌", `{"status":"1","hash":"B","play_status":"stopped","progress":"0"` + tail, a, false},
+		{"本首的 origin_hash 为空而 hash 为 A0", `{"status":"1","hash":"A0","play_status":"stopped","progress":"0"` + tail, songKey{"A", "", "M"}, false},
+		{"读数 hash 为空、本首 hash 也为空", `{"status":"1","hash":"","play_status":"stopped","progress":"0"` + tail, songKey{}, false},
+		{"play_status 为 pasued", `{"status":"1","hash":"A","play_status":"pasued","progress":"0"` + tail, a, false},
+		{"play_status 为 playing", `{"status":"1","hash":"A","play_status":"playing","progress":"0"` + tail, a, false},
+		{"play_status 为空串", `{"status":"1","hash":"A","play_status":"","progress":"0"` + tail, a, false},
+		{"progress 为空串", `{"status":"1","hash":"A","play_status":"stopped","progress":""` + tail, a, false},
+		{"progress 缺失", `{"status":"1","hash":"A","play_status":"stopped"` + tail, a, false},
+		{"progress 为 0.0", `{"status":"1","hash":"A","play_status":"stopped","progress":"0.0"` + tail, a, false},
+		{"progress 为结尾值", `{"status":"1","hash":"A","play_status":"stopped","progress":"3381406575"` + tail, a, false},
+		{"status 为 0", `{"status":"0","hash":"A","play_status":"stopped","progress":"0"` + tail, a, false},
+		{"status 为空串", `{"status":"","hash":"A","play_status":"stopped","progress":"0"` + tail, a, false},
+		{"status 为 2", `{"status":"2","hash":"A","play_status":"stopped","progress":"0"` + tail, a, false},
+		{"没有回复（nil）", "", a, false},
+		{"#296 本首：hash 换为同一 mix_song_id 的另一份、origin_hash 为 32 个 0", `{"status":"1","hash":"B","origin_hash":"` + zero32 + `","mix_song_id":"M"` + sz, a, true},
+		{"#296 本首：hash 换为另一份、读数没有 origin_hash", `{"status":"1","hash":"B","mix_song_id":"M"` + sz, a, true},
+		{"#296 另一份的读数形状不对（play_status 为 pasued）", `{"status":"1","hash":"B","mix_song_id":"M","play_status":"pasued","progress":"0"` + tail, a, false},
+		{"#296 另一份的读数形状不对（progress 不为 0）", `{"status":"1","hash":"B","mix_song_id":"M","play_status":"stopped","progress":"2835420680"` + tail, a, false},
+		{"#296 本首的 mix_song_id 为空串、读数同值", `{"status":"1","hash":"B","mix_song_id":""` + sz, songKey{"A", "A0", ""}, false},
+		{"#296 本首的 mix_song_id 为 0、读数同值", `{"status":"1","hash":"B","mix_song_id":"0"` + sz, songKey{"A", "A0", "0"}, false},
+		{"#296 本首的 mix_song_id 为 000、读数同值", `{"status":"1","hash":"B","mix_song_id":"000"` + sz, songKey{"A", "A0", "000"}, false},
+		{"#296 mix_song_id 不同", `{"status":"1","hash":"B","mix_song_id":"N"` + sz, a, false},
+		{"#296 mix_song_id 只差前导 0（逐字比较）", `{"status":"1","hash":"B","mix_song_id":"0M"` + sz, a, false},
+		{"#296 读数的 mix_song_id 为 JSON 数字（记为空串）", `{"status":"1","hash":"B","mix_song_id":28477133` + sz, songKey{"A", "A0", "28477133"}, false},
+		{"#296 本首的 origin_hash 为 32 个 0、读数 hash 也为 32 个 0", `{"status":"1","hash":"` + zero32 + `"` + sz, songKey{"A", zero32, ""}, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := stopZeroOf(playInfoOf(c.raw), c.hash, c.origin); got != c.want {
-				t.Fatalf("stopZeroOf(%s, %q, %q) = %v，期望 %v", c.raw, c.hash, c.origin, got, c.want)
+			if got := stopZeroOf(playInfoOf(c.raw), c.key); got != c.want {
+				t.Fatalf("stopZeroOf(%s, %+v) = %v，期望 %v", c.raw, c.key, got, c.want)
 			}
 		})
 	}

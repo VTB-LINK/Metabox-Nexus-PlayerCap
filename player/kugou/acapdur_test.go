@@ -162,10 +162,11 @@ func setOrigin(r *cdp.PlayInfo, origin string) *cdp.PlayInfo {
 	return r
 }
 
-// acap 是 hash 这首（origin_hash 为 origin、mix_song_id 为 mix）的读数，其余同 read。
+// acap 是 hash 这首（origin_hash 为 origin、mix_song_id 为 mix）的读数，其余同 read。MixSongID 的类型同样不导出，经它的
+// UnmarshalJSON 赋值。
 func acap(hash, origin, mix, status string, sec, durSec float64) *cdp.PlayInfo {
 	r := setOrigin(read(hash, status, sec, durSec), origin)
-	r.MixSongID = mix
+	_ = r.MixSongID.UnmarshalJSON([]byte(strconv.Quote(mix)))
 	return r
 }
 

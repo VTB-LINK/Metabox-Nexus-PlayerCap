@@ -53,6 +53,38 @@ func TestPlayInfoOriginHash(t *testing.T) {
 	}
 }
 
+// TestPlayInfoMixSongIDTolerant 钉死 mix_song_id 的解析与类型异常（#296 设计 3.1、第 6 节第 26 条）：kugou 包据它认出停下后
+// 换为另一份的读数是本首，它参与判播完；类型异常若让整条回复解析失败，会话随之断开并清屏。字符串照取，非字符串取值记为空串，
+// 其余字段照常解析。实测各版本的 mix_song_id 全为字符串（设计 1.4）。
+//
+// 变异自证（实测）：把 MixSongID 的类型改回 string，数字、布尔、null 以外的非字符串各例即红（解析报错）；json 标签改为
+// "mixSongId"，字符串一例即红。
+func TestPlayInfoMixSongIDTolerant(t *testing.T) {
+	for _, c := range []struct{ mixJSON, want string }{
+		{`"28477133"`, "28477133"},
+		{`"0"`, "0"},
+		{`""`, ""},
+		{`28477133`, ""},
+		{`0`, ""},
+		{`true`, ""},
+		{`null`, ""},
+		{`{}`, ""},
+		{`["28477133"]`, ""},
+	} {
+		raw := `{"status":"1","hash":"22215d9a","origin_hash":"00000000000000000000000000000000","mix_song_id":` + c.mixJSON +
+			`,"filename":"歌手 - 歌曲","play_status":"stopped","progress":"0","duration":"283585"}`
+		var info PlayInfo
+		if err := json.Unmarshal([]byte(raw), &info); err != nil {
+			t.Errorf("mix_song_id=%s：解析报错 %v；它的类型异常不应让整条回复失败", c.mixJSON, err)
+			continue
+		}
+		if string(info.MixSongID) != c.want || info.Hash != "22215d9a" || info.PlayStatus != "stopped" || info.Progress != "0" {
+			t.Errorf("mix_song_id=%s：mix_song_id=%q hash=%q play_status=%q progress=%q，期望 mix_song_id=%q 且其余字段照常",
+				c.mixJSON, info.MixSongID, info.Hash, info.PlayStatus, info.Progress, c.want)
+		}
+	}
+}
+
 // TestPlayInfoOriginHashTolerant 钉死 origin_hash 的类型异常不让整条回复解析失败（#287）：解析失败即断开会话并清屏，
 // 而 origin_hash 只用于认出播完后回落的读数。非字符串取值记为空串，其余字段照常解析。
 //

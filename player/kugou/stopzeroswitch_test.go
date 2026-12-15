@@ -130,8 +130,9 @@ func TestStopZeroSeekToEndDuringFetch(t *testing.T) {
 // 第 29 条（反例）：换歌一轮里的停止归零读数，按等待期时钟不在结尾：没有 waiting_song 与清空。
 //   - 取词期间拖回：换歌拍 playing 276.0 → 等待期 playing 10.0、10.1 → 停止归零读数 ×3 → playing 自 0.1 起 40 拍。按换歌拍的
 //     时钟，停止归零读数的推算位置已到结尾。
-//   - 取词期间暂停：换歌拍 playing 277.0 → 等待期 pasued 277.1 ×3 → 停止归零读数 ×3 → pasued 0 ×40。按换歌拍的播放态，推算
-//     位置已到结尾；暂停照常在取词完成那一轮发出。
+//   - 取词期间暂停：换歌拍 playing 274.6 → 等待期 pasued 274.7 ×3 → 停止归零读数 ×3 → pasued 0 ×40。冻结位置离结尾 3.268 s；
+//     按换歌拍的时钟，停止归零读数（0.7 s）时约 275.3 s，已到结尾；暂停照常在取词完成那一轮发出。#296 改订：原输入冻结在
+//     277.1（结尾 3 s 以内），#296 设计 3.2 起按播完清空。
 func TestStopZeroWaitClockNotAtEnd(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -143,7 +144,7 @@ func TestStopZeroWaitClockNotAtEnd(t *testing.T) {
 			repeat(3, stopZero("A", 277.968)), playingFrom("A", 0.1, 277.968, 40),
 		), []string{playingOf("A")}},
 		{"取词期间暂停", seq(
-			[]*cdp.PlayInfo{read("A", "playing", 277.0, 277.968)}, repeat(3, read("A", "pasued", 277.1, 277.968)),
+			[]*cdp.PlayInfo{read("A", "playing", 274.6, 277.968)}, repeat(3, read("A", "pasued", 274.7, 277.968)),
 			repeat(3, stopZero("A", 277.968)), repeat(40, read("A", "pasued", 0, 277.968)),
 		), []string{playingOf("A"), player.EventPlaybackPause, pausedOf("A")}},
 	} {
@@ -155,17 +156,20 @@ func TestStopZeroWaitClockNotAtEnd(t *testing.T) {
 }
 
 // 第 30 条（反例）：等待期里进度不合法的播放、暂停读数。
-//   - 暂停读数进度不合法：换歌拍 playing 0（时长 277.968）→ 等待期 playing 277.8 → pasued 999 → 停止归零读数 → pasued 277.8
-//     ×40。等待期时钟在 pasued 999 处冻结于 277.9，停止归零读数时不在播：没有 waiting_song 与清空；状态恰为 playing、
-//     paused，paused 在取词完成那一轮。整条忽略进度不合法的读数的话，时钟仍在播，提前结束等待并误清屏。
+//   - 暂停读数进度不合法：换歌拍 playing 0（时长 277.968）→ 等待期 playing 273.5（0.4 s）→ pasued 999 ×20 → 停止归零读数
+//     （2.5 s）→ pasued 273.6 ×40。等待期时钟在首个 pasued 999 处按推算冻结于 273.6（离结尾 4.37 s），停止归零读数时不在
+//     结尾：没有 waiting_song 与清空；状态恰为 playing、paused，paused 在取词完成那一轮。整条忽略进度不合法的读数的话，时钟
+//     仍在播，停止归零读数时约 275.6 s；位置取读数的进度（按时长封顶）的话为 277.968：两者都在结尾，提前结束等待并误清屏。
+//     #296 改订：原输入冻结于 277.9（结尾 3 s 以内），#296 设计 3.2 起按播完清空。
 //   - 播放读数进度不合法（取词期间暂停，以进度不合法的读数恢复，随后在中途重新双击同一首）：换歌拍 playing 100.0 → 等待期
 //     pasued 100.2 ×3 → playing 999 ×3 → 停止归零读数 ×3 → playing 自 0.1 起 40 拍。时钟从 100.2 起走，停止归零读数时约
 //     100.5：没有 waiting_song 与清空。位置取读数的进度（按时长封顶）的话，推算位置在结尾。
 func TestStopZeroWaitClockInvalidProgress(t *testing.T) {
 	t.Run("暂停读数进度不合法", func(t *testing.T) {
 		sum := clearSummary(runClear(t, awaitOpts(), seq(
-			[]*cdp.PlayInfo{read("A", "playing", 0, 277.968), read("A", "playing", 277.8, 277.968), read("A", "pasued", 999, 277.968), stopZero("A", 277.968)},
-			repeat(40, read("A", "pasued", 277.8, 277.968)),
+			[]*cdp.PlayInfo{read("A", "playing", 0, 277.968), read("A", "playing", 273.5, 277.968)},
+			repeat(20, read("A", "pasued", 999, 277.968)), []*cdp.PlayInfo{stopZero("A", 277.968)},
+			repeat(40, read("A", "pasued", 273.6, 277.968)),
 		)...))
 		checkSeq(t, "状态、清空、暂停与取词完成", pick(sum, kugouFetchDone, player.EventPlaybackPause, player.EventPlaybackResume),
 			[]string{playingOf("A"), kugouFetchDone, player.EventPlaybackPause, pausedOf("A")})
@@ -233,8 +237,10 @@ func runSwapped(t *testing.T, first, second []*cdp.PlayInfo) []string {
 //   - 拖到结尾后播完：换歌拍 playing 0（时长 277.968）→ 等待期 playing 275.0 → nil ‖ nil ×2 → 停止归零读数 40 拍：状态与
 //     清空恰为 playing、waiting_song、clear_song_data，清空在取词完成标记之后。
 //   - 同上，等待期最近的播放读数进度不合法：等待期 playing 275.0 → playing 999 → nil，第二段同上：期望同上。
-//   - 取词期间暂停：换歌拍 playing 276.0 → 等待期 pasued 276.2 → nil ‖ nil ×2 → 停止归零读数 ×3 → pasued 0 ×40：没有
-//     waiting_song 与清空；状态恰为 playing、paused，paused 在取词完成那一轮。按换歌拍的播放态推算，停止归零读数时已到结尾。
+//   - 取词期间暂停：换歌拍 playing 272.0 → 等待期 pasued 272.2 → nil ‖ nil ×2 → 停止归零读数 ×3 → pasued 0 ×40：冻结于 272.2
+//     （离结尾 5.768 s），没有 waiting_song 与清空；状态恰为 playing、paused，paused 在取词完成那一轮，随后的 pasued 0 与冻结
+//     位置相差超过 3 s，按暂停中跳转补发一条 playback_pause（#296 设计 3.3）。按换歌拍的播放态推算，停止归零读数（3.55 s）时约
+//     275.55 s，已到结尾。#296 改订：原输入冻结于 276.2（结尾 3 s 以内），#296 设计 3.2 起按播完清空。
 //   - 取词期间开始播放：会话第一首换歌拍 pasued 0 → 等待期 playing 275.0 → nil ‖ 同第一例：状态与清空恰为 paused、
 //     playing、waiting_song、clear_song_data。按换歌拍的播放态，停止归零读数时不在播。
 //
@@ -255,10 +261,10 @@ func TestStopZeroRereadMissedUsesWaitClock(t *testing.T) {
 			[]string{playingOf("A"), kugouFetchDone, waitingSong, player.EventClearSongData})
 	})
 	t.Run("取词期间暂停", func(t *testing.T) {
-		sum := runSwapped(t, seq([]*cdp.PlayInfo{read("A", "playing", 276.0, 277.968), read("A", "pasued", 276.2, 277.968)}, nils),
+		sum := runSwapped(t, seq([]*cdp.PlayInfo{read("A", "playing", 272.0, 277.968), read("A", "pasued", 272.2, 277.968)}, nils),
 			seq(repeat(2, nil), repeat(3, stopZero("A", 277.968)), repeat(40, read("A", "pasued", 0, 277.968))))
 		checkSeq(t, "状态、清空、暂停与取词完成", pick(sum, kugouFetchDone, player.EventPlaybackPause, player.EventPlaybackResume),
-			[]string{playingOf("A"), kugouFetchDone, player.EventPlaybackPause, pausedOf("A")})
+			[]string{playingOf("A"), kugouFetchDone, player.EventPlaybackPause, pausedOf("A"), player.EventPlaybackPause})
 	})
 	t.Run("取词期间开始播放", func(t *testing.T) {
 		sum := runSwapped(t, seq([]*cdp.PlayInfo{read("A", "pasued", 0, 277.968), read("A", "playing", 275.0, 277.968)}, nils), ended)
@@ -271,11 +277,15 @@ func TestStopZeroRereadMissedUsesWaitClock(t *testing.T) {
 //   - 播放：换歌拍 playing 0（时长 277.968）→ 等待期 playing 275.0 → nil ‖ playing 999 → 停止归零读数 40 拍：状态与清空恰为
 //     playing、waiting_song、clear_song_data，清空在取词完成标记之后。等待期时钟推算到重读（3.35 s）约 277.95，下一拍的
 //     停止归零读数在结尾。
-//   - 暂停（对照）：同上，重读读到 pasued 999：没有 waiting_song 与清空；状态恰为 playing、paused，paused 在取词完成那一轮。
-//     暂停之后不在播，停止归零读数不算播完。
+//   - 暂停在结尾：同上，重读读到 pasued 999：冻结于等待期时钟推算到重读的位置（约 277.95），即暂停在结尾之后放完，下一拍的
+//     停止归零读数按播完清空。状态与清空恰为 playing、paused、waiting_song、clear_song_data，paused 在取词完成那一轮。#296 改订：
+//     原为「暂停之后不在播，不算播完」的对照，#296 设计 3.2 起「在结尾」不看播放态。
+//   - 暂停在中途（对照）：等待期 playing 270.0，重读读到 pasued 999：冻结于约 272.95（离结尾约 5 s），没有 waiting_song 与清空；
+//     状态恰为 playing、paused，paused 在取词完成那一轮。
 //
 // 变异自证（实测，跑本包全部用例）：采纳重读读数时进度不合法不改取等待期时钟的推算位置，只有播放子例变红：锚点停在换歌拍，
-// 停止归零读数（3.45 s）时推算位置 3.45 s、判为不在结尾，随即在跳转检测处落锚到 0，此后持续漏判。
+// 停止归零读数（3.45 s）时推算位置 3.45 s、判为不在结尾，随即在跳转检测处落锚到 0，此后持续漏判（#296 改订之前实测，暂停在
+// 结尾与暂停在中途两例未对它复测）。
 func TestStopZeroRereadInvalidProgressUsesWaitClock(t *testing.T) {
 	first := seq([]*cdp.PlayInfo{read("A", "playing", 0, 277.968), read("A", "playing", 275.0, 277.968)}, repeat(40, nil))
 	t.Run("播放", func(t *testing.T) {
@@ -283,8 +293,14 @@ func TestStopZeroRereadInvalidProgressUsesWaitClock(t *testing.T) {
 		checkSeq(t, "状态、清空与取词完成", pick(sum, kugouFetchDone),
 			[]string{playingOf("A"), kugouFetchDone, waitingSong, player.EventClearSongData})
 	})
-	t.Run("暂停", func(t *testing.T) {
+	t.Run("暂停在结尾", func(t *testing.T) {
 		sum := runSwapped(t, first, seq([]*cdp.PlayInfo{read("A", "pasued", 999, 277.968)}, repeat(40, stopZero("A", 277.968))))
+		checkSeq(t, "状态、清空、暂停与取词完成", pick(sum, kugouFetchDone, player.EventPlaybackPause, player.EventPlaybackResume),
+			[]string{playingOf("A"), kugouFetchDone, player.EventPlaybackPause, pausedOf("A"), waitingSong, player.EventClearSongData})
+	})
+	t.Run("暂停在中途", func(t *testing.T) {
+		mid := seq([]*cdp.PlayInfo{read("A", "playing", 0, 277.968), read("A", "playing", 270.0, 277.968)}, repeat(40, nil))
+		sum := runSwapped(t, mid, seq([]*cdp.PlayInfo{read("A", "pasued", 999, 277.968)}, repeat(40, stopZero("A", 277.968))))
 		checkSeq(t, "状态、清空、暂停与取词完成", pick(sum, kugouFetchDone, player.EventPlaybackPause, player.EventPlaybackResume),
 			[]string{playingOf("A"), kugouFetchDone, player.EventPlaybackPause, pausedOf("A")})
 	})
