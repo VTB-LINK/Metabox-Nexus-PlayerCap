@@ -2,7 +2,7 @@ package assoc
 
 // 本文件是后台读取者（设计 §6.2～§6.7）：每个酷狗会话一个 goroutine，承担确认、内存只读快照、
 // 换歌归属核验（流式 hash、换歌屏障与双拍稳定窗口，§6.3 第 2 条）、单飞后台文件/队列表 I/O、以及降级后的数据库解析与监视。
-// 会话的轮询线程只写入 hash、非阻塞地取结果，不做文件或进程内存 I/O。
+// 会话的轮询线程只写入 hash、非阻塞地取结果与队列行时长（#291），不做文件或进程内存 I/O。
 
 import (
 	"context"
@@ -100,6 +100,10 @@ type Reader struct {
 	pending string        // 读取者尚未取走的 hash
 	wake    chan struct{} // 容量 1，有新 hash 时唤醒读取者
 	results chan Result   // 容量 1，只留最新一条
+	// queueHash、queueDurMs：读取者最近一次读到的队列行 P 所属的 hash 与 P 的 MusicFileDuration（#291 设计 5.1）。不经结果通道：
+	// 它只留最新一条、内存模式按签名去重，混进歌词结果会改动去重与重发的条件（设计 5.3）。
+	queueHash  string
+	queueDurMs int64
 }
 
 // SetHash 写入当前播放的 hash，覆盖读取者尚未取走的旧值；空串忽略。不阻塞，读取者退出之后调用也不阻塞。
@@ -118,6 +122,24 @@ func (r *Reader) SetHash(hash string) {
 
 // Results 返回结果通道：容量 1，读取者发送前先清空旧结果，只留最新一条；不关闭。
 func (r *Reader) Results() <-chan Result { return r.results }
+
+// QueueDuration 返回读取者最近一次读到的、hash 这首的队列行 P 的 MusicFileDuration（毫秒，#291 设计 4.3）：最近一次读到的
+// 不是 hash 的，或没有 P、没有该列、值不是整数时为 0。只加锁读一次，不做文件 IO。
+func (r *Reader) QueueDuration(hash string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if hash == "" || hash != r.queueHash {
+		return 0
+	}
+	return r.queueDurMs
+}
+
+// setQueueDuration 记下读取者为 hash 读到的队列行 P 的时长（没有 P 为 0），覆盖此前记下的。
+func (r *Reader) setQueueDuration(hash string, ms int64) {
+	r.mu.Lock()
+	r.queueHash, r.queueDurMs = hash, ms
+	r.mu.Unlock()
+}
 
 func (r *Reader) take() string {
 	r.mu.Lock()
@@ -1186,6 +1208,8 @@ func (w *worker) onDiskIO(ctx context.Context, ev diskIOEvent) {
 	if ev.hasPlaying {
 		w.memDBBackoff = 0
 		p := ev.playing
+		// 队列行时长不要求 P 属于这一次播放（#291 设计 4.3）：同一 hash 的队列行就是同一首。
+		w.r.setQueueDuration(w.hash, p.durMs)
 		if p.played > 0 &&
 			p.played > w.prevSongPlayedAt &&
 			p.played >= fileTime(w.songStart.Add(-playGrace)) &&
@@ -1282,6 +1306,7 @@ func (w *worker) parse(ctx context.Context) {
 	var res Result
 	switch {
 	case err == nil:
+		w.r.setQueueDuration(w.hash, col.durMs) // 暂时失败不走这里，保留上一次读到的
 		if col.playedAt > 0 {
 			g := &w.dialogGuard
 			if !strings.EqualFold(w.hash, g.hash) || col.playedAt != g.playedAt {

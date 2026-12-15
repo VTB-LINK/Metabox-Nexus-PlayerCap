@@ -199,6 +199,8 @@ func (s *switchSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 
 func (s *switchSource) IsClosed() bool { return false }
 
+func (s *switchSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return s.GetPlayInfo() }
+
 func (s *switchSource) swap(reads []*cdp.PlayInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

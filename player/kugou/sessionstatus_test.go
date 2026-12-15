@@ -41,6 +41,9 @@ func (s *scriptedSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 
 func (s *scriptedSource) IsClosed() bool { return false }
 
+// GetPlayInfoQueue 同 GetPlayInfo：脚本里的读数不带队列条目（#291）。
+func (s *scriptedSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return s.GetPlayInfo() }
+
 // song 是 hash 这首歌某一刻的读数，标题为 sessionTitle(hash)。封面 URL 为空，理由见文件头。status 为 "1"，同有当前歌曲时的
 // 实测回复（#258、#287）。
 func song(hash, playStatus string) *cdp.PlayInfo {

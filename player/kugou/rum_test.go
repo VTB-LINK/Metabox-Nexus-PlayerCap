@@ -111,6 +111,7 @@ type stubKugouLocal struct {
 
 func (s *stubKugouLocal) SetHash(string)               {}
 func (s *stubKugouLocal) Results() <-chan assoc.Result { return s.ch }
+func (s *stubKugouLocal) QueueDuration(string) int64   { return 0 }
 
 // TestKugouRUMBlockedNoPathAndLibcefMismatch 验证 store_install 零路径、libcef_mismatch 带 1..9 指纹位、
 // 以及 onNotRunning 静默清空阻断计时避免跨未运行间隔误去重。
@@ -462,3 +463,5 @@ type funcPlayInfoSource struct {
 
 func (f *funcPlayInfoSource) GetPlayInfo() (*cdp.PlayInfo, error) { return f.fn() }
 func (f *funcPlayInfoSource) IsClosed() bool                      { return false }
+
+func (f *funcPlayInfoSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return f.fn() }

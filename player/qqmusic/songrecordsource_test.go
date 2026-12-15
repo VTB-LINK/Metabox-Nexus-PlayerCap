@@ -90,7 +90,7 @@ func TestNewRecordSource(t *testing.T) {
 			t.Fatalf("22.16 打了 %d 条 Detail，want 0\n%s", n, logs())
 		}
 	})
-	for _, ver := range []string{"22.52", "21.81"} {
+	for _, ver := range []string{"22.52", "21.81", "22.91"} {
 		t.Run(ver, func(t *testing.T) {
 			logs := captureAssocLog(t)
 			offs := knownVersions[ver]
@@ -165,10 +165,11 @@ func TestNewRecordSource(t *testing.T) {
 	}
 }
 
-// TestKnownVersionsSongURLChain：逐版钉住 12 个版本的当前歌曲网址一跳指针链 RVA 与 20.05 为 0（#238 设计 §4.1），
+// TestKnownVersionsSongURLChain：逐版钉住 13 个版本的当前歌曲网址一跳指针链 RVA 与 20.05 为 0（#238 设计 §4.1），
 // 且表内无遗漏版本。
 func TestKnownVersionsSongURLChain(t *testing.T) {
 	want := map[string]uintptr{
+		"22.91": 0xD719D0,
 		"22.82": 0xD3E050,
 		"22.81": 0xD3E068,
 		"22.76": 0xCF05B0,
@@ -237,7 +238,8 @@ func TestSongURLChainAddr(t *testing.T) {
 // 随 #232 收录，依据见 knownVersions["22.26"] 的注释），已排序。
 var songRecordVersions = []string{"22.16", "22.22", "22.26", "22.31", "22.41", "22.60", "22.71", "22.76", "22.81", "22.82"}
 
-// SongRecord 为真的恰为 songRecordVersions。反例逐个为假：20.05、22.52（没有做真值补测）、21.81（记录不随入口变，设计 §8）。
+// SongRecord 为真的恰为 songRecordVersions。反例逐个为假：20.05、22.52（没有做真值补测）、21.81（记录不随入口变，设计 §8）、
+// 22.91（真值补测有一次记录与 QQ 所用的键不一致，见 knownVersions["22.91"] 的注释）。
 // 变异自证（实测）：22.16 的 SongRecord 去掉而红；21.81 加上 SongRecord 而红；22.26 的 SongRecord 去掉而红。
 func TestKnownVersionsSongRecord(t *testing.T) {
 	var got []string
@@ -250,7 +252,7 @@ func TestKnownVersionsSongRecord(t *testing.T) {
 	if !slices.Equal(got, songRecordVersions) {
 		t.Fatalf("SongRecord 为真的版本 %q，want %q", got, songRecordVersions)
 	}
-	for _, v := range []string{"20.05", "21.81", "22.52"} {
+	for _, v := range []string{"20.05", "21.81", "22.52", "22.91"} {
 		if o, ok := knownVersions[v]; !ok || o.SongRecord {
 			t.Errorf("%s：在表里 %v、SongRecord %v，want 在表里且为假", v, ok, o.SongRecord)
 		}

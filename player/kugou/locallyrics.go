@@ -34,6 +34,7 @@ func fileTime(t time.Time) int64 {
 type localLyrics interface {
 	SetHash(hash string)
 	Results() <-chan assoc.Result
+	QueueDuration(hash string) int64
 }
 
 // localLyricsStarter 启动本会话的读取者，ctx 取消即令其退出；返回 nil 即本会话只在线取词。

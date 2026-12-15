@@ -4,7 +4,7 @@ package qqmusic
 // 这三个是纯函数（不碰内存）；qqmusic 整包 Windows-only，只在 Windows 上跑（§8），
 // 而 fallback 选错会让整台机器的 QQ 音乐读到垃圾，值得有测试钉住选择逻辑。
 //
-// 版本表（knownVersions）当前：20.05 / 21.81 / 22.16 / 22.22 / 22.26 / 22.31 / 22.41 / 22.52 / 22.60 / 22.71 / 22.76 / 22.81 / 22.82。
+// 版本表（knownVersions）当前：20.05 / 21.81 / 22.16 / 22.22 / 22.26 / 22.31 / 22.41 / 22.52 / 22.60 / 22.71 / 22.76 / 22.81 / 22.82 / 22.91。
 // 加新版本后，标了「依赖最新版本」的用例需要跟着更新——这是刻意的，它钉的就是当前表。
 // 变异自证（实测）：nearestKnownVersion 的平局改取较小的版本，「tie 取更大 22.22」「tie 取更大 22.26」两例红。
 
@@ -48,9 +48,9 @@ func TestNearestKnownVersion(t *testing.T) {
 }
 
 func TestLatestKnownVersion(t *testing.T) {
-	// 当前表最新是 22.82。加新版本后此用例应跟着改——它钉的就是「表里最大的那个」。
-	if got := latestKnownVersion(); got != "22.82" {
-		t.Errorf("latestKnownVersion() = %q, 期望 22.82", got)
+	// 当前表最新是 22.91。加新版本后此用例应跟着改——它钉的就是「表里最大的那个」。
+	if got := latestKnownVersion(); got != "22.91" {
+		t.Errorf("latestKnownVersion() = %q, 期望 22.91", got)
 	}
 }
 
@@ -70,6 +70,7 @@ func TestParseVer(t *testing.T) {
 		{"22.76", 22076, true},
 		{"22.81", 22081, true},
 		{"22.82", 22082, true},
+		{"22.91", 22091, true},
 		{"22", 0, false},     // 无小数点
 		{"22.x", 0, false},   // minor 非数字
 		{"x.16", 0, false},   // major 非数字

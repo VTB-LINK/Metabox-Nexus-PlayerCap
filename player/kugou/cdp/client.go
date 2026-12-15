@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"Metabox-Nexus-PlayerCap/i18n"
@@ -48,6 +49,18 @@ type PlayInfo struct {
 	OriginHash looseString `json:"origin_hash"`
 	AlbumID    string      `json:"album_id"`
 	MixSongID  string      `json:"mix_song_id"`
+	// QueueEntry 与 QueueLen 只在带播放队列的读（GetPlayInfoQueue，#291）里有：页面内从回复的 playlist 摘出 index 那一项与
+	// 项数，整个队列不经 CDP。回复没有队列（不认 need_playlist 的版本，如酷狗 20.1.22）或 index 不在界内时 QueueEntry 为 nil。
+	QueueEntry *QueueEntry `json:"pcap_queue_entry"`
+	QueueLen   int         `json:"pcap_queue_n"`
+}
+
+// QueueEntry 是播放队列里 index 那一项的四个字段，页面内各转成字符串、截到 64 个字符（#291 设计 4.6）。
+type QueueEntry struct {
+	Hash       string `json:"hash"`
+	OriginHash string `json:"origin_hash"`
+	MixSongID  string `json:"mix_song_id"`
+	Duration   string `json:"duration"` // ms as string
 }
 
 // looseString 解析时只接受 JSON 字符串，数字、null、对象等其他类型记为空串而不报错。status 与 origin_hash 只是判读的
@@ -83,6 +96,8 @@ type Client struct {
 	msgID  int
 	mu     sync.Mutex
 	closed bool
+	// queueLogged：本连接已为带播放队列的读打过 Detail（每会话一条，#291 设计第 8 节）。
+	queueLogged atomic.Bool
 }
 
 // connectTimeout 是一次 Connect（取 /json、读完响应体、WebSocket 握手）的上限。调用方 waitForCDP 跑在 kugou 的轮询
@@ -186,10 +201,71 @@ new Promise(function(resolve) {
 })
 `
 
+// jsGetPlayInfoQueue 同 jsGetPlayInfo，另请酷狗带上播放队列（need_playlist，20.1.61 认；不认它的版本如 20.1.22，回复里没有队列，同普通
+// 读数）。回复的 playlist 不交回：另建对象复制其余顶层字段，playlist 为数组时加 pcap_queue_n（项数），index 为界内的整数时加
+// pcap_queue_entry（该项的 hash、origin_hash、mix_song_id、duration，各转成字符串、截到 64 个字符）。队列随长度增长（实测约
+// 400 字节一项），交回的不随它增长。任一步出错回空串，按读不到处理（#291 设计 4.6）。
+const jsGetPlayInfoQueue = `
+new Promise(function(resolve) {
+    var jname = "kgtmp_gpq_" + Date.now();
+    window[jname] = function(data) {
+        window[jname] = null;
+        try {
+            var r = typeof data === "string" ? JSON.parse(data) : data;
+            var out = {};
+            Object.keys(r).forEach(function(k) {
+                if (k !== "playlist") out[k] = r[k];
+            });
+            var list = r.playlist;
+            if (Array.isArray(list)) {
+                out.pcap_queue_n = list.length;
+                var i = r.index;
+                if (typeof i === "number" && Math.floor(i) === i && i >= 0 && i < list.length) {
+                    var item = list[i], entry = {};
+                    ["hash", "origin_hash", "mix_song_id", "duration"].forEach(function(f) {
+                        entry[f] = String(item[f]).slice(0, 64);
+                    });
+                    out.pcap_queue_entry = entry;
+                }
+            }
+            resolve(JSON.stringify(out));
+        } catch(e) {
+            resolve("");
+        }
+    };
+    try {
+        external.SuperCall(864, JSON.stringify({need_playlist: true, callback: jname}));
+    } catch(e) {
+        resolve("");
+    }
+    setTimeout(function() { resolve(""); }, 3000);
+})
+`
+
 // GetPlayInfo retrieves the current play state from KuGou.
 // JS 侧没有回复（3 s 未回调、SuperCall 抛异常）时返回 nil, nil：读不到，不等于没有歌（#258）。
 func (c *Client) GetPlayInfo() (*PlayInfo, error) {
-	raw, err := c.evaluateAsync(jsGetPlayInfo, 5*time.Second)
+	return c.playInfo(jsGetPlayInfo)
+}
+
+// GetPlayInfoQueue 同 GetPlayInfo，另带回播放队列里 index 那一项与项数（QueueEntry、QueueLen，#291 设计 4.6）。本连接第一次
+// 调用打一条 Detail，记项数与耗时。
+func (c *Client) GetPlayInfoQueue() (*PlayInfo, error) {
+	start := time.Now()
+	info, err := c.playInfo(jsGetPlayInfoQueue)
+	if err == nil && !c.queueLogged.Swap(true) {
+		if ms := time.Since(start).Milliseconds(); info != nil && info.QueueLen > 0 {
+			log.Detail("Read play info with the play queue: %d items, %d ms", info.QueueLen, ms)
+		} else {
+			log.Detail("Read play info with the play queue: no play queue in the reply, %d ms", ms)
+		}
+	}
+	return info, err
+}
+
+// playInfo 以脚本 expr 取一次播放信息并解析，GetPlayInfo 与 GetPlayInfoQueue 共用。
+func (c *Client) playInfo(expr string) (*PlayInfo, error) {
+	raw, err := c.evaluateAsync(expr, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}

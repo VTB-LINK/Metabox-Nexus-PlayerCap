@@ -79,6 +79,8 @@ func (s *delayedSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 	return r, nil
 }
 
+func (s *delayedSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return s.GetPlayInfo() }
+
 // runFile 以 fetchTagged 在线取词、轮询间隔 1 s 跑一次带假读取者的会话，并核对会话从 bubbleEpoch 开始；
 // delay 非空时在首次切入指定 hash 的 GetPlayInfo() 返回前注入相应延迟，模拟 CDP 卡顿造成的晚识别。
 func runFile(t *testing.T, delay map[string]time.Duration, replies map[string][]reply, rounds ...[]*cdp.PlayInfo) localRun {

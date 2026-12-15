@@ -41,6 +41,8 @@ type fakeLocal struct {
 	results chan assoc.Result
 	ctx     context.Context
 	ctxLive bool // 每次 SetHash 时 ctx 都未取消
+	// queueDur 是 QueueDuration 的取值（#291），在会话 goroutine 上调用；nil 即没有队列行时长。
+	queueDur func(hash string) int64
 }
 
 func newFakeLocal(replies map[string][]reply) *fakeLocal {
@@ -63,6 +65,13 @@ func (f *fakeLocal) SetHash(h string) {
 }
 
 func (f *fakeLocal) Results() <-chan assoc.Result { return f.results }
+
+func (f *fakeLocal) QueueDuration(hash string) int64 {
+	if f.queueDur == nil {
+		return 0
+	}
+	return f.queueDur(hash)
+}
 
 // send 清空旧结果后发出 res，只留最新一条。
 func (f *fakeLocal) send(res assoc.Result) {

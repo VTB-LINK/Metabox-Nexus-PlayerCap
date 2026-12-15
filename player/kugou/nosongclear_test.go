@@ -46,6 +46,8 @@ func (s *chokeSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 
 func (s *chokeSource) IsClosed() bool { return false }
 
+func (s *chokeSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return s.GetPlayInfo() }
+
 func drainAllNoFiller(p *KuGouPlayer) []player.Event {
 	var out []player.Event
 	for {

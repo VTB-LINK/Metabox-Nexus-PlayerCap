@@ -130,6 +130,8 @@ func (s *hookPlayInfoSource) GetPlayInfo() (*cdp.PlayInfo, error) {
 	return fn(call)
 }
 
+func (s *hookPlayInfoSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return s.GetPlayInfo() }
+
 func (s *hookPlayInfoSource) IsClosed() bool {
 	if s.clientLock != nil {
 		s.clientLock <- struct{}{}
@@ -2029,6 +2031,8 @@ type delayConsumeLocal struct {
 }
 
 func (d *delayConsumeLocal) SetHash(h string) { d.inner.SetHash(h) }
+
+func (d *delayConsumeLocal) QueueDuration(h string) int64 { return d.inner.QueueDuration(h) }
 
 func (d *delayConsumeLocal) Results() <-chan assoc.Result {
 	if d.paused.Load() {

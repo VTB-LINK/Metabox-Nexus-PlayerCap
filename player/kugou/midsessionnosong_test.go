@@ -55,6 +55,7 @@ type clearOpts struct {
 	apiBody string                                                   // 封面 API 兜底的回复，空为 {}
 	cover   func(url string) string                                  // 非 nil 即替换封面下载；在泡内调用
 	src     playInfoSource                                           // 非 nil 即以它作读数源、不用 reads（取词桩中途换读数，#287）
+	queue   func(hash string) int64                                  // 假读取者的队列行时长（#291），须与 local 同用；nil 即没有
 }
 
 // runClear 以 reads 跑一次会话，返回其间发出的全部事件（含已取消的封面 goroutine 退出之前发出的）。
@@ -83,7 +84,9 @@ func runClear(t *testing.T, o clearOpts, reads ...*cdp.PlayInfo) []player.Event 
 		}
 		var start localLyricsStarter
 		if o.local != nil {
-			start = newFakeLocal(o.local).starter()
+			f := newFakeLocal(o.local)
+			f.queueDur = o.queue
+			start = f.starter()
 		}
 		var src playInfoSource = &scriptedSource{reads: reads}
 		if o.src != nil {

@@ -124,7 +124,7 @@ type candidate struct {
 
 // collected 是 collect 的结局：按次序的候选；keyed 为第 1 步得出了关联键（键在 LyricInfo 里没有行的也算）；
 // playedAt 为 P 的 LastPlayTime，没有 P 为 0；localFile 为 P 的 MusicFilePath 是绝对路径；
-// menuUnassoc 为 P 命中右键菜单取消关联哨兵；pKey 为 P 的规范化 LyricKey。
+// menuUnassoc 为 P 命中右键菜单取消关联哨兵；pKey 为 P 的规范化 LyricKey；durMs 为 P 的 MusicFileDuration（#291）。
 type collected struct {
 	cands       []candidate
 	keyed       bool
@@ -132,6 +132,7 @@ type collected struct {
 	localFile   bool
 	menuUnassoc bool
 	pKey        string
+	durMs       int64
 }
 
 // errSchema 表示取不到 LyricInfo 表或其必需的列，即酷狗的表结构不是认得的这一版（设计 §6.5 末）。
@@ -166,7 +167,7 @@ func collect(db tables, hash string) (collected, error) {
 	if err != nil {
 		return collected{}, err
 	}
-	res := collected{keyed: len(keys) > 0, playedAt: p.played, localFile: filepath.IsAbs(p.path), pKey: p.key}
+	res := collected{keyed: len(keys) > 0, playedAt: p.played, localFile: filepath.IsAbs(p.path), pKey: p.key, durMs: p.durMs}
 	if p.played > 0 && p.key == unassocMenuKey {
 		res.menuUnassoc = true
 		return res, nil
@@ -223,11 +224,13 @@ func collect(db tables, hash string) (collected, error) {
 
 // playing 是正在播放的队列行 P（设计 §6.5 第 1 步）。played 为其 LastPlayTime，为 0 即没有 P；key 为其
 // LyricKey（经 lyricKey 规范化），空即不带关联；path 为其 MusicFilePath（经 filePath 规范化）；
-// musicHash 为其规范化非零 MusicFileHash（长度 <= 64），空即无有效默认音质 Hash。
+// musicHash 为其规范化非零 MusicFileHash（长度 <= 64），空即无有效默认音质 Hash；durMs 为其 MusicFileDuration（毫秒，
+// 供会话在本首读不到时长时借用，#291），表里没有该列或值不是整数为 0。
 type playing struct {
 	played    int64
 	key, path string
 	musicHash string
+	durMs     int64
 }
 
 const maxHashBytes = 64
@@ -273,7 +276,8 @@ func normMusicHash(v kgdb.Value) string {
 
 // playingRow 扫各播放队列表定出 P：MusicFileHash 或可选多音质/MV 列与 h 相符、LastPlayTime 最大且大于 0 的行，
 // 并列时取先扫到的。空串或全 0 的 h 直接返回零值，避免与音频行全 0 的 LastPlayedMVHash 误匹配。
-// 没有 LastPlayTime 列的队列表各行按 0，不扫；非整数（含 NULL）按 0。表里没有 MusicFilePath 列时 P 的路径为空。
+// 没有 LastPlayTime 列的队列表各行按 0，不扫；非整数（含 NULL）按 0。表里没有 MusicFilePath 列时 P 的路径为空，没有
+// MusicFileDuration 列时 P 的时长为 0（同一次扫描多取这一列，#291）。
 // LyricKey 超过 maxPathBytes 的行跳过（设计 §6.10）。只留 P 的一个键、一条路径与默认 Hash，工作集不随行数增长。
 func playingRow(db tables, h string) (playing, error) {
 	h = strings.TrimSpace(h)
@@ -290,6 +294,11 @@ func playingRow(db tables, h string) (playing, error) {
 		if withPath {
 			scanCols = append(scanCols, "MusicFilePath")
 		}
+		durCol := -1
+		if hasColumn(cols, "MusicFileDuration") {
+			durCol = len(scanCols)
+			scanCols = append(scanCols, "MusicFileDuration")
+		}
 		scanCols, extraStart := appendExtraHashCols(scanCols, cols)
 		return true, db.Scan(t, scanCols, func(row []kgdb.Value) bool {
 			if len(row[1].Bytes) > maxPathBytes || !rowMatchesHash(row, extraStart, h) {
@@ -299,6 +308,9 @@ func playingRow(db tables, h string) (playing, error) {
 				p = playing{played: played, key: lyricKey(row[1]), musicHash: normMusicHash(row[0])}
 				if withPath {
 					p.path = filePath(row[3])
+				}
+				if durCol >= 0 {
+					p.durMs = row[durCol].Int64()
 				}
 			}
 			return true

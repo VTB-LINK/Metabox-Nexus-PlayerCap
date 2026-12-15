@@ -634,6 +634,13 @@ var p4LogMessages = map[string]string{
 	"KuGou stopped after finishing the song; cleared the previous song":                                                             "酷狗音乐已播完停止，已清空上一首",
 	"Read stopped at progress 0 away from the end; treated as a transition (estimated position %.2fs, duration %.2fs, playing: %s)": "读到已停止、进度为 0，不在结尾，按过渡处理（推算位置 %.2fs，时长 %.2fs，在播：%s）",
 
+	// —— player/kugou：伴唱音轨读不到时长时借播放队列里这首的时长（issue #291）——
+	"Duration not available for this track; borrowed %.3fs from the play queue (%s)": "本首读不到时长，借用播放队列里这首的时长 %.3fs（%s）",
+	"KuGou database":  "酷狗数据库",
+	"KuGou play info": "酷狗播放信息",
+	"Read play info with the play queue: %d items, %d ms":                   "带播放队列读取播放信息：%d 项，耗时 %d ms",
+	"Read play info with the play queue: no play queue in the reply, %d ms": "带播放队列读取播放信息：回复中没有播放队列，耗时 %d ms",
+
 	// —— player/applemusic/mem：精确模式静态布局解析与只读采样器（issue #272、#235、#186、#231）——
 	"invalid %s PE image: %v":                                   "无效的 %s PE 映像: %v",
 	"%s is not a 64-bit PE image":                               "%s 不是 64 位 PE 映像",

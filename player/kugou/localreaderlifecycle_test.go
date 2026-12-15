@@ -38,6 +38,8 @@ type closedSource struct{}
 func (closedSource) GetPlayInfo() (*cdp.PlayInfo, error) { return nil, errors.New("closed") }
 func (closedSource) IsClosed() bool                      { return true }
 
+func (s closedSource) GetPlayInfoQueue() (*cdp.PlayInfo, error) { return s.GetPlayInfo() }
+
 // 会话的三条退出路径（Stop、连接已断开、读数出错）都取消读取者的 ctx；会话进行中不取消（runLocal 另有断言）。
 //
 // 变异自证（工作树的隔离副本里逐条注入、跑完即还原，实测）：三条退出路径各去掉 localCancel()，`go vet` 都报

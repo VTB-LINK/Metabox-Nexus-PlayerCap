@@ -112,7 +112,7 @@ func TestReadPlayStateReportsFailure(t *testing.T) {
 	}
 }
 
-// TestKnownVersionsPlayState：除 21.81 外的 12 个已收录版本收录了播放状态字段，且逐项等于设计 §6.1 的表；21.81 为零值。
+// TestKnownVersionsPlayState：除 21.81 外的 13 个已收录版本收录了播放状态字段，且逐项等于设计 §6.1 的表；21.81 为零值。
 // 加版本时照抄一整段会带上它，这条拦下。
 //
 // 变异自证（均实测）：22.81 也填上 22.82 的字段（第 5 轮之前）、22.82 的偏移写成 0xD3BBAC、20.05 的 MinPause 写成 400 ms、
@@ -120,6 +120,7 @@ func TestReadPlayStateReportsFailure(t *testing.T) {
 // 写成 0xC99FA4、22.26 的字段留空、22.31 的载入漏掉 3、22.60 照 A 类填、22.41 的暂停与在播取值对调，各自红。
 func TestKnownVersionsPlayState(t *testing.T) {
 	want := map[string]playStateSpec{
+		"22.91": {Off: 0xD6F3D0, Paused: []uint32{4}, Playing: []uint32{3}, Loading: []uint32{2}},
 		"22.82": {Off: 0xD3BBA8, Paused: []uint32{4}, Playing: []uint32{3}, Loading: []uint32{2}},
 		"22.52": {Off: 0xCC91C0, Paused: []uint32{4}, Playing: []uint32{3}, Loading: []uint32{2}},
 		"20.05": {Off: 0xAF35B0, Paused: []uint32{1}, Playing: []uint32{0}, MinPause: 300 * time.Millisecond},

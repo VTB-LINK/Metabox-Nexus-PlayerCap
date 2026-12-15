@@ -36,6 +36,7 @@ var knownVersions = map[string]verOffsets{
 	"22.76": {Struct1: 0xC7DCF0, ProgressOff: 0x0C, Wide: true},
 	"22.81": {Struct1: 0xCCB488, ProgressOff: 0x0C, Wide: true},
 	"22.82": {Struct1: 0xCCB468, ProgressOff: 0x0C, Wide: true},
+	"22.91": {Struct1: 0xCFEC60, ProgressOff: 0x0C, Wide: true},
 }
 
 // pickOffsets 同 mem.go detectVersion：版本在表里即精确命中；否则按 nearestKnownVersion
