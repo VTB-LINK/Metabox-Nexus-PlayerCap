@@ -22,6 +22,7 @@
 | Apple Music | `applemusic` | 进程内存读取 | 未限定 |
 | Spotify | `spotify` | CDP 远程调试（页面 DOM + 官方 CLI） | 未限定（实测 `1.3.6.1921`、`1.3.10.2586`），官网安装版；不支持微软商店版 |
 | 酷我音乐 | `kuwo` | CDP 远程调试 + 进程内存读取 | `9.6.0.0`（渠道后缀不限，实测 `W1`、`UG1`），官网安装版；不支持微软商店版 |
+| COOL Radio | `coolradio` | CDP 远程调试（页面全局状态） | 未限定（实测 `0.5.3`） |
 
 <details>
 <summary>版本栏说明</summary>
@@ -31,6 +32,7 @@
 - QQ 音乐遇到未收录的版本时，按最近的已收录版本推测，可能读错。
 - 酷狗以 `libcef.dll` 的字节指纹为准，10.x 不支持。
 - Spotify 以安装目录的 `Spotify.dll` 是否认调试端口开关判断，不看版本号。
+- COOL Radio 的页面随网站更新，与 exe 版本无关；不看 exe 版本，只看页面上的播放信息能否读到。
 
 </details>
 
@@ -48,6 +50,7 @@
 | Apple Music `applemusic` | ⚠ | ⚠ | ⚠ | 🚫 | ✔ | ✔ | ⚠ | ✔ | ✔ | ✔ | 🚫 |
 | Spotify `spotify` | 🚫 | ✔ | 🚫 | 🚫 | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | 🚫 |
 | 酷我音乐 `kuwo` | ⚠ | ✔ | ⚠ | 🚫 | ✔ | ✔ | ✔ | ✔ | ⚠ | ✔ | 🚫 |
+| COOL Radio `coolradio` | 🚫 | 🚫 | 🚫 | 🚫 | ✔ | ✔ | ✔ | ✔ | 🚫 | ✔ | 🚫 |
 
 <details>
 <summary>⚠ 与 🚫 各项的原因</summary>
@@ -102,16 +105,23 @@
 - 进度/跳转 `⚠`：位置读自酷我播放内核的内存，读不出时酷我整体退回等待状态。
 - 没开调试端口的酷我，已验证的构建（`W1`、`UG1`）会被重启一次，正在播放的歌会中断，关掉后正常重开的同样处理；其余构建须手动带 `--remote-debugging-port=9224` 启动。
 
+**COOL Radio `coolradio`**
+
+- 逐字 / 逐行 / 翻译 / 音译歌词与进度 `🚫`：只输出歌曲信息，同 Apple Music 的电台；电台有自己的剪辑，歌词时间不准。
+- 与 COOL Radio 播放栏的显示一致：有歌时为歌名、歌手与界面上的封面；没有歌时为界面上的节目名或「精彩节目」、电台名与节目封面或台标；界面换图即随之更换。
+- 约 256 个台有歌名，其余台整段只有台名与节目。
+- 需要带调试端口：常规打开的 COOL Radio 会被重启一次，重启前在播放的，载入后自动恢复播放，未在播放的保持停止；已由别的程序开了调试端口的不重启，须从托盘退出后重新打开。
+
 </details>
 
 ## 功能特性
 
-- ✅ **多播放器支持** — 同时监控八个播放器，按优先级自动切换输出
+- ✅ **多播放器支持** — 同时监控九个播放器，按优先级自动切换输出
 - ✅ **自动等待进程** — 播放器未启动时持续等待，启动后自动接入
 - ✅ **进程断线重连** — 播放器退出后回到等待状态，重新启动后自动恢复
 - ✅ **跨重启稳定** — 不依赖固定的内存地址，播放器重启后重新定位
 - ✅ **酷狗自动接入** — 自动检测并修补 `libcef.dll` 以开启 CDP 端口，按需提权并重启酷狗
-- ✅ **歌曲信息提取** — 歌名、歌手、封面 URL 与封面 Base64（统一为 800×800，非正方形居中裁切；不是 JPEG / PNG、宽或高超过 3200 等处理不了的原样发出）
+- ✅ **歌曲信息提取** — 歌名、歌手、封面 URL 与封面 Base64（统一为 800×800：本就是 800×800 的原样发出，其余等比缩进画幅、四周透明，编为 PNG；格式不支持、宽或高超过 8192 等处理不了的原样发出）
 - ✅ **封面跟随系统代理** — 各播放器的 https 封面下载跟随 Windows 系统代理与 `HTTPS_PROXY` 环境变量，代理连不上时直连一次；以自动配置脚本（PAC）方式设置的代理不识别
 - ✅ **实时歌词推送** — 广播当前歌词行与播放进度，轮询频率可调
 - ✅ **逐字歌词** — 每个字的时间戳与持续时间（`text_detailed`），可做卡拉 OK 式逐字高亮
@@ -225,11 +235,11 @@ go build -ldflags "-X main.Version=3.0.0-beta.5" -o Metabox-Nexus-PlayerCap.exe 
 | `-<player>-idle-hide` | *(沿用 `-per-player-idle-hide`)* | 指定播放器的无活跃自动隐藏（秒，`0`=关） |
 | `-<player>-audio-normalize` | *(沿用 `-audio-normalize`)* | 指定播放器的归一化开关 |
 
-> `<player>` ∈ `wesing` / `cloudmusicv3` / `qqmusic` / `kugou` / `sodamusic` / `applemusic` / `spotify` / `kuwo`，未设置时沿用全局值。
+> `<player>` ∈ `wesing` / `cloudmusicv3` / `qqmusic` / `kugou` / `sodamusic` / `applemusic` / `spotify` / `kuwo` / `coolradio`，未设置时沿用全局值。
 > 例：`-cloudmusicv3-offset -300`、`-wesing-idle-hide 15`、`-qqmusic-audio-normalize false`。
 >
 > 越界的取值自动钳到边界。各播放器另有自己的轮询下限，低于它的取值会被抬高：cloudmusicv3 低于 50 抬到 100、
-> qqmusic 低于 30 抬到 50、sodamusic 低于 200 抬到 200、applemusic 低于 50 抬到 50、spotify 低于 200 抬到 200、kuwo 低于 50 抬到 50。
+> qqmusic 低于 30 抬到 50、sodamusic 低于 200 抬到 200、applemusic 低于 50 抬到 50、spotify 低于 200 抬到 200、kuwo 低于 50 抬到 50、coolradio 低于 200 抬到 200。
 > 实际生效的值见启动横幅与 `/service-status` 的 `config_effective`。
 
 ### 配置文件
@@ -262,6 +272,7 @@ VTB-TOOLS Metabox Nexus-PlayerCap 多播放器歌词实时推送服务
    播放器: applemusic (*offset=-250ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
    播放器: spotify (offset=-200ms poll=30ms → 200ms idle-hide=0s audio-normalize=true)
    播放器: kuwo (*offset=-380ms poll=30ms → 50ms idle-hide=0s audio-normalize=true)
+   播放器: coolradio (offset=-200ms poll=30ms → 200ms idle-hide=0s audio-normalize=true)
    * = 显式设置（config.yml 或命令行）；a → b = 写下 a，实际生效 b
 ===========================================================
 ```
@@ -328,7 +339,7 @@ VTB-TOOLS Metabox Nexus-PlayerCap 多播放器歌词实时推送服务
 | 依赖 | 用途 |
 |------|------|
 | `github.com/getsentry/sentry-go` | 崩溃与错误上报（未注入 DSN 的构建自动禁用） |
-| `github.com/go-ole/go-ole` | 任务栏进度显示（ITaskbarList3 COM） |
+| `github.com/go-ole/go-ole` | 任务栏进度显示（ITaskbarList3 COM）；COOL Radio 的 SMTC 播放状态（WinRT） |
 | `github.com/gorilla/websocket` | WebSocket 服务 |
 | `github.com/shirou/gopsutil/v3` | 进程枚举与命令行读取（网易云 / 汽水 watchdog、网易云 park、音频捕获子进程孤儿清理） |
 | `github.com/josephspurrier/goversioninfo` | 构建期生成 exe 图标与版本信息资源（`tools/winicon`） |

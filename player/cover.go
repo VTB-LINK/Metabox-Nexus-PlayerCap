@@ -151,7 +151,7 @@ func FetchCoverBase64ContextWithOutcome(ctx context.Context, playerName string, 
 		return "", errOutcome(res.reason)
 	}
 	// 规范化在输出日志之后进行，它的警告照旧直接输出，排在 cover fetched 之后（§4.5）。
-	uri, out := CoverDataURIWithOutcome(playerName, res.body, res.mime)
+	uri, out := coverDataURIWithOutcome(playerName, coverURL, res.body, res.mime)
 	out.DurationMs = time.Since(start).Milliseconds()
 	return uri, out
 }
@@ -540,31 +540,54 @@ func classifyCoverProxyFailure(f coverHopFailure) (class error, fallback bool) {
 }
 
 // CoverDataURI 把封面图片规范为 800×800 后编成 data URI（issue #101），b 为空时返回空串。cover_base64 一律经它
-// 生成。已是 800×800 的 JPEG / PNG 原字节发出、MIME 按格式改正；其余 JPEG / PNG 居中裁成正方形（非正方形裁去
-// 长边两端）再缩放到 800×800、编码为 JPEG。处理不了的（读不出头、格式不在白名单、尺寸超限、CMYK、JPEG 扫描次数超限、解码或编码失败）原字节、原 mime
-// 发出，并打一条警告。在调用方的 goroutine 里同步执行：本机缩放一张 1200² 的 JPEG 约 75ms（BenchmarkNormalizeCover）。
+// 生成。格式按文件头认 JPEG、PNG、webp（issue #299）。已是 800×800 的原字节发出、MIME 按格式改正，透明照原样；其余
+// 整图等比缩进 800×800 的画幅、居中、四周透明，编码为 PNG（issue #299，原为居中裁切后编 JPEG）。处理不了的（读不出头、
+// 格式不在白名单、单边超过 8192、CMYK、JPEG 扫描次数超限、估算内存超过 350 MB、解码或编码失败）原字节、原 mime
+// 发出，并打一条警告；单边超过 3200 的在解码前打一条警告，每次规范化至多一条警告。在调用方的 goroutine 里同步执行：
+// 本机缩放一张 1200² 的 JPEG 约 0.18 s、放大一张 120² 的约 0.38 s（PNG 编码占大头，BenchmarkNormalizeCover），8192² 的基线 JPEG
+// 约 1.0～1.2 s（见 coverMemBudget）。
 func CoverDataURI(playerName string, b []byte, mime string) string {
 	uri, _ := CoverDataURIWithOutcome(playerName, b, mime)
 	return uri
 }
 
-// CoverDataURIWithOutcome 是 CoverDataURI 的单一真源实现，同时返回脱敏 CoverOutcome 供 RUM 上报。
+// CoverDataURIWithOutcome 同 CoverDataURI，另返回脱敏 CoverOutcome 供 RUM 上报。手里已有图片字节、没有封面地址的
+// 调用方（applemusic）用它，警告里只有播放器名。
 func CoverDataURIWithOutcome(playerName string, b []byte, mime string) (string, CoverOutcome) {
+	return coverDataURIWithOutcome(playerName, "", b, mime)
+}
+
+// coverDataURIWithOutcome 是 CoverDataURI 的单一真源实现。coverURL 是下载封面的地址（没有的为空串），只用于在
+// 警告末尾指明是哪一张。
+func coverDataURIWithOutcome(playerName, coverURL string, b []byte, mime string) (string, CoverOutcome) {
 	if len(b) == 0 {
 		return "", CoverOutcome{Action: CoverActionNone}
 	}
+	at := ""
+	if coverURL != "" {
+		at = ": " + coverURL
+	}
 	start := time.Now()
-	out, outMIME, w, h, reason, err := normalizeCoverWithReason(b, mime)
+	warned := false
+	out, outMIME, w, h, reason, err := normalizeCoverWithReason(b, mime, func(w, h int) {
+		warned = true
+		coverLog.Warn("[%s] cover is %dx%d, larger than %d on a side; decoding and resizing it to 800x800%s", playerName, w, h, coverWarnSide, at)
+	})
 	durMs := time.Since(start).Milliseconds()
 	outcome := CoverOutcome{DurationMs: durMs}
-	if err != nil {
-		coverLog.Warn("[%s] cover not normalized, sent as is: %v", playerName, err)
+	switch {
+	case err != nil:
+		if warned { // 每次规范化至多一条 Warn：解码前已警告过的，随后的失败记 Detail
+			coverLog.Detail("[%s] cover not normalized, sent as is: %v%s", playerName, err, at)
+		} else {
+			coverLog.Warn("[%s] cover not normalized, sent as is: %v%s", playerName, err, at)
+		}
 		outcome.Action = CoverActionFallbackRaw
 		outcome.FallbackReason = reason
-	} else if w != coverSide || h != coverSide {
+	case w != coverSide || h != coverSide:
 		coverLog.Detail("[%s] cover resized %dx%d → 800x800 (%d → %d bytes, %v)", playerName, w, h, len(b), len(out), time.Since(start))
 		outcome.Action = CoverActionResized800
-	} else {
+	default:
 		outcome.Action = CoverActionPassthrough800
 	}
 	return "data:" + outMIME + ";base64," + base64.StdEncoding.EncodeToString(out), outcome

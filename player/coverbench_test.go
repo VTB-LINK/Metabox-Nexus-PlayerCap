@@ -13,6 +13,7 @@ import (
 //     不消耗熵位的零系数遍历。refine444 是同样的扫描加在 YCbCr 4:4:4 的 Y 分量上（DC 扫描交错三个分量）。
 //   - repeat：基线 YCbCr 4:4:4 1600²，一个三分量交错扫描（顺序式的上限）；每个扫描都做反量化、IDCT 与写像素。
 //   - entropy：1600² 基线 JPEG（image/jpeg 只编 4:2:0），噪声大、质量 100，约 4.8MB，接近 5MB 的字节上限。
+//   - base420_8192：8192² 基线 4:2:0（历城音乐广播台标的形态，issue #299），零系数，经盒式平均再缩放。
 func coverBenchSources(t testing.TB) []struct {
 	name string
 	src  []byte
@@ -34,6 +35,7 @@ func coverBenchSources(t testing.TB) []struct {
 		{"adam7_1600", adam7PNG(t, (*image.NRGBA)(photoImage(1600, 1600, 40)))},
 		{"prog444_1600", progressiveYCC444(1600, 1600)},
 		{"prog444_1200", progressiveYCC444(1200, 1200)},
+		{"base420_8192", baseline420(8192, 8192)},
 	}
 }
 

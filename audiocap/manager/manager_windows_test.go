@@ -11,10 +11,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/shirou/gopsutil/v3/process"
 	"golang.org/x/sys/windows"
 
 	"Metabox-Nexus-PlayerCap/audiocap/frame"
@@ -215,6 +218,91 @@ func TestReapHelperKillsLiveProcess(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("reapHelper 后 5s 内 helper 进程未退出")
+	}
+}
+
+// TestSweepOrphansSparesLiveParent 用真进程核对启动清扫（issue #300）：命令行都含 helperFlag、与 m.exe 同名的两个
+// 进程，父进程仍在的（父进程是本测试进程，相当于另一个实例正在用的 helper）不清杀，父进程已退出的清杀。两个进程的
+// 句柄在清扫前打开，PID 不会被复用。
+//
+// 变异自证：去掉 orphaned 判定，「父进程仍在」那个被杀而红；orphaned 恒返回 false，「父进程已退出」那个 5s 内
+// 不退出而红。
+func TestSweepOrphansSparesLiveParent(t *testing.T) {
+	live := exec.Command(os.Args[0], helperFlag)
+	live.Env = append(os.Environ(), fakeHelperEnv+"=sleep")
+	if err := live.Start(); err != nil {
+		t.Fatalf("启动父进程仍在的 helper: %v", err)
+	}
+	bindToTest(t, live)
+
+	relay := exec.Command(os.Args[0])
+	relay.Env = append(os.Environ(), fakeHelperEnv+"=orphan")
+	var out bytes.Buffer
+	relay.Stdout = &out
+	stdin, err := relay.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	if err := relay.Start(); err != nil {
+		t.Fatalf("启动中转进程: %v", err)
+	}
+	bindToTest(t, relay)
+	stdin.Write([]byte("\n")) // 赋入 Job 之后才放行，孙进程随之进同一个 Job
+	stdin.Close()
+	if err := relay.Wait(); err != nil {
+		t.Fatalf("中转进程失败: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil {
+		t.Fatalf("中转进程输出 %q 不是 PID", out.String())
+	}
+
+	open := func(pid int) windows.Handle {
+		h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+		if err != nil {
+			t.Fatalf("OpenProcess(%d): %v", pid, err)
+		}
+		t.Cleanup(func() { windows.CloseHandle(h) })
+		return h
+	}
+	liveH, orphanH := open(live.Process.Pid), open(pid)
+
+	(&Manager{exe: os.Args[0]}).sweepOrphans()
+
+	if ev, _ := windows.WaitForSingleObject(orphanH, 5000); ev != windows.WAIT_OBJECT_0 {
+		t.Fatal("父进程已退出的 helper 5s 内未被清杀")
+	}
+	// TerminateProcess 是异步的，清扫返回时被杀的进程未必已退出，故等 1s。
+	if ev, _ := windows.WaitForSingleObject(liveH, 1000); ev != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatal("父进程仍在的 helper 被清杀")
+	}
+}
+
+// TestOrphanedUnconfirmedKeepsHelper 核对父进程查不清时不判为孤儿（issue #300）：替换 newProcess，模拟父进程查询
+// 访问被拒、查到的父进程取不到创建时间，orphaned 都返回 false。
+//
+// 变异自证：newProcess 的其他错误改判为孤儿，「访问被拒」一例红；父进程取不到创建时间改判为孤儿，「取不到创建时间」
+// 一例红。
+func TestOrphanedUnconfirmedKeepsHelper(t *testing.T) {
+	self, err := process.NewProcess(int32(os.Getpid()))
+	if err != nil {
+		t.Fatalf("NewProcess(self): %v", err)
+	}
+	orig := newProcess
+	t.Cleanup(func() { newProcess = orig })
+	for _, c := range []struct {
+		name string
+		fn   func(int32) (*process.Process, error)
+	}{
+		{"访问被拒", func(int32) (*process.Process, error) { return nil, windows.ERROR_ACCESS_DENIED }},
+		{"取不到创建时间", func(int32) (*process.Process, error) { return &process.Process{Pid: -1}, nil }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			newProcess = c.fn
+			if orphaned(self) {
+				t.Fatal("父进程查不清时判为孤儿")
+			}
+		})
 	}
 }
 

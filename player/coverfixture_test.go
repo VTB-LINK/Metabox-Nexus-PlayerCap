@@ -1,7 +1,18 @@
 package player
 
 // 本文件只放封面规范化测试的共用夹具：现场生成的 JPEG / PNG，以及 image/jpeg、image/png 编不出来、
-// 只能手工拼的形态（渐进式与重复扫描的 JPEG、4 分量 SOF、Adam7 隔行 PNG）。本身不含测试。
+// 只能手工拼的形态（渐进式与重复扫描的 JPEG、4 分量 SOF、Adam7 隔行 PNG、各颜色类型的 PNG、只有头的 webp）。
+// 本身不含测试。
+//
+// player/testdata 下的 webp 由 ffmpeg（libwebp）从本仓库测试同样画法的合成图编出，不含外来图片：
+//   - lossy-1000x600.webp、lossy-800.webp：渐变（R 随 x、G 随 y 线性升到 255，B 恒 128），有损（VP8），质量 90 / 50；
+//   - lossless-1000x600.webp：同样的渐变，无损（VP8L）；
+//   - lossy-alpha-1000x600.webp：左半全透明（白）、其后四分之一半透明红（alpha 128）、右四分之一不透明红，
+//     有损加透明通道（VP8X + ALPH + VP8，透明通道经无损压缩）；
+//   - lossless-alpha-800.webp：同样的三段，无损；lossless-opaque-800.webp：左红右蓝，不透明，无损。
+//
+// 编码参数：有损 `-c:v libwebp -lossless 0 -q:v 90 -pix_fmt yuv420p`，无损 `-lossless 1`，有损带透明
+// `-lossless 0 -q:v 90 -pix_fmt yuva420p`，无损带透明 `-lossless 1 -pix_fmt bgra`，均加 `-map_metadata -1`。
 
 import (
 	"bytes"
@@ -71,7 +82,7 @@ func decodeSize(t testing.TB, b []byte) (format string, w, h int) {
 	return format, img.Bounds().Dx(), img.Bounds().Dy()
 }
 
-// readTestdata 读 player/testdata 下的样本（原样拷自 go1.26.1 的 GOROOT/src/image/testdata）。
+// readTestdata 读 player/testdata 下的样本：两个 JPEG 原样拷自 go1.26.1 的 GOROOT/src/image/testdata，webp 见文件头。
 func readTestdata(t testing.TB, name string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", name))
@@ -79,6 +90,14 @@ func readTestdata(t testing.TB, name string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// skipUnderRace 在 race 构建下跳过只核对像素与格式的重用例（见 racebuild_race_test.go）。
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if raceBuild {
+		t.Skip("race 构建下跳过：单 goroutine 的纯函数，只核对像素与格式，普通 go test 照跑")
+	}
 }
 
 // allocBytes 返回 f 运行期间整个进程累计分配的字节数。用来断言「没有进入解码」：这些用例不并行。
@@ -96,6 +115,23 @@ func allocBytes(f func()) uint64 {
 // jpegSeg 拼一个带长度的段：FF m、长度（含自身 2 字节）、body。
 func jpegSeg(m byte, body []byte) []byte {
 	return append([]byte{0xFF, m, byte((len(body) + 2) >> 8), byte(len(body) + 2)}, body...)
+}
+
+// adobeSeg 是色彩变换为 transform 的 Adobe 段（APP14）：image/jpeg 见到变换 0 就把三分量图当 RGB，不论它在第几个扫描前。
+func adobeSeg(transform byte) []byte {
+	return jpegSeg(0xEE, []byte{'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, transform})
+}
+
+// withAdobe 在 SOI 之后插一个 Adobe 段。
+func withAdobe(jpg []byte, transform byte) []byte {
+	return append(append([]byte{0xFF, 0xD8}, adobeSeg(transform)...), jpg[2:]...)
+}
+
+// fakeSOSThenAdobe 在 head 与 tail 之间插一个内容为 FF DA 00 02 00 的注释段（形似扫描标记，解码器按段长跳过），
+// 再插一个变换为 0 的 Adobe 段。
+func fakeSOSThenAdobe(head, tail []byte) []byte {
+	out := append(head, jpegSeg(0xFE, []byte{0xFF, 0xDA, 0x00, 0x02, 0x00})...)
+	return append(append(out, adobeSeg(0)...), tail...)
 }
 
 // jpegComp 是 SOF 里的一个分量：id 与采样因子 hv（量化表一律用 0）。
@@ -252,6 +288,33 @@ func baselineScans(w, h int, comps []jpegComp, scans ...[]byte) []byte {
 	return append(out, 0xFF, 0xD9)
 }
 
+// baseline420 是基线 YCbCr 4:2:0 JPEG（Y 采样 2×2，Cb、Cr 1×1），一个交错扫描，每个 MCU 四个 Y 块加 Cb、Cr 各一块，
+// 每块是零 DC 与 EOB。历城音乐广播台标即这种形态（8192×8192）。
+func baseline420(w, h int) []byte {
+	out := jpegHead(0xC0, w, h, []jpegComp{{1, 0x22}, {2, 0x11}, {3, 0x11}})
+	var bits jpegBits
+	for i := 0; i < 6*((w+15)/16)*((h+15)/16); i++ {
+		bits.put(0, 1)
+		bits.put(0, 4)
+	}
+	out = append(out, jpegSOS([]byte{1, 2, 3}, 0, 63, 0)...)
+	return append(append(out, bits.bytes()...), 0xFF, 0xD9)
+}
+
+// progressive420 是渐进式 YCbCr 4:2:0 JPEG：一个交错的零 DC 扫描，Y、Cb、Cr 各一个 AC 扫描。
+func progressive420(w, h int) []byte {
+	out := jpegHead(0xC2, w, h, []jpegComp{{1, 0x22}, {2, 0x11}, {3, 0x11}})
+	out = append(out, jpegSOS([]byte{1, 2, 3}, 0, 0, 0)...)
+	out = append(out, zeroDC(6*((w+15)/16)*((h+15)/16))...)
+	out = append(out, jpegSOS([]byte{1}, 1, 63, 0)...)
+	out = append(out, eobRuns(blocks8(w, h))...)
+	for _, c := range []byte{2, 3} {
+		out = append(out, jpegSOS([]byte{c}, 1, 63, 0)...)
+		out = append(out, eobRuns(blocks8((w+1)/2, (h+1)/2))...)
+	}
+	return append(out, 0xFF, 0xD9)
+}
+
 // repeatedBaseline 是基线 YCbCr 4:4:4 JPEG，重复 scans 个三分量交错扫描。
 func repeatedBaseline(w, h, scans int) []byte {
 	all := make([][]byte, scans)
@@ -375,6 +438,83 @@ func adam7PNG(t testing.TB, img *image.NRGBA) []byte {
 	out = append(out, pngChunk("IHDR", ihdr)...)
 	out = append(out, pngChunk("IDAT", z.Bytes())...)
 	return append(out, pngChunk("IEND", nil)...)
+}
+
+// pngFile 拼 PNG：签名、IHDR（位深 depth、颜色类型 ctype，interlace 为 1 即 Adam7）、extra 各块（PLTE、tRNS 等）、
+// 一个 IDAT（idat 为其中已压缩的数据）与 IEND。
+func pngFile(w, h int, depth, ctype, interlace byte, idat []byte, extra ...[]byte) []byte {
+	ihdr := binary.BigEndian.AppendUint32(nil, uint32(w))
+	ihdr = binary.BigEndian.AppendUint32(ihdr, uint32(h))
+	ihdr = append(ihdr, depth, ctype, 0, 0, interlace)
+	out := []byte("\x89PNG\r\n\x1a\n")
+	out = append(out, pngChunk("IHDR", ihdr)...)
+	for _, c := range extra {
+		out = append(out, c...)
+	}
+	out = append(out, pngChunk("IDAT", idat)...)
+	return append(out, pngChunk("IEND", nil)...)
+}
+
+// pngHead 是只有头的 PNG（IDAT 为空）：够 DecodeConfig 与按头部的估算读，真去解码会失败。
+func pngHead(w, h int, depth, ctype, interlace byte, extra ...[]byte) []byte {
+	return pngFile(w, h, depth, ctype, interlace, nil, extra...)
+}
+
+// pngChannels 是各颜色类型每像素的通道数：0 灰、2 RGB、3 调色板、4 灰加透明、6 RGBA。
+var pngChannels = map[byte]int{0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+// zeroPNG 拼像素全为 0 的逐行 PNG（滤波 0，位深 8 或 16），能正常解码；image/png 编不出灰加透明与带 tRNS 的形态。
+func zeroPNG(t testing.TB, w, h int, depth, ctype byte, extra ...[]byte) []byte {
+	t.Helper()
+	row := 1 + w*pngChannels[ctype]*int(depth)/8
+	var z bytes.Buffer
+	zw := zlib.NewWriter(&z)
+	if _, err := zw.Write(make([]byte, row*h)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return pngFile(w, h, depth, ctype, 0, z.Bytes(), extra...)
+}
+
+// ── 手工拼的 webp（只有头：够 DecodeConfig 与按头部的估算读，真去解码会失败） ──
+
+// webpFile 把各块包成 RIFF/WEBP 文件。
+func webpFile(chunks ...[]byte) []byte {
+	body := []byte("WEBP")
+	for _, c := range chunks {
+		body = append(body, c...)
+	}
+	return append(binary.LittleEndian.AppendUint32([]byte("RIFF"), uint32(len(body))), body...)
+}
+
+// webpChunk 拼一个块：四字符码、小端长度、数据，数据长度为奇数时补一个 0。
+func webpChunk(id string, data []byte) []byte {
+	out := append(binary.LittleEndian.AppendUint32([]byte(id), uint32(len(data))), data...)
+	if len(data)%2 == 1 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+// vp8Frame 是有损关键帧的 10 字节帧头（显示、第一分区长 0）。
+func vp8Frame(w, h int) []byte {
+	return []byte{0x10, 0, 0, 0x9d, 0x01, 0x2a, byte(w), byte(w>>8) & 0x3f, byte(h), byte(h>>8) & 0x3f}
+}
+
+// vp8lHead 是无损位流的 5 字节头：签名 0x2f，其后按小端位序是 14 位宽减一、14 位高减一、1 位透明提示、3 位版本。
+func vp8lHead(w, h int) []byte {
+	return binary.LittleEndian.AppendUint32([]byte{0x2f}, uint32(w-1)|uint32(h-1)<<14)
+}
+
+// vp8xHead 是扩展格式头：标志字节（0x10 为带透明），三个保留字节，24 位画布宽减一、高减一。
+func vp8xHead(w, h int, alpha bool) []byte {
+	f := byte(0)
+	if alpha {
+		f = 0x10
+	}
+	return []byte{f, 0, 0, 0, byte(w - 1), byte((w - 1) >> 8), byte((w - 1) >> 16), byte(h - 1), byte((h - 1) >> 8), byte((h - 1) >> 16)}
 }
 
 // nrgba64Photo 是 16 位、带一点透明的照片样图（png.Encode 据此写出 16 位 RGBA）。

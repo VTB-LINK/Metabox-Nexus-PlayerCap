@@ -1,7 +1,9 @@
 package player
 
-// 本文件只测封面规范化的结果（issue #101，设计 §9 第 1～16、20 条）：哪些原样放行、哪些居中裁切缩放到 800×800、
-// 哪些原样退回，以及 CoverDataURI 拼出的 data URI。JPEG 扫描次数的预检另见 coverscans_test.go。
+// 本文件只测封面规范化的结果（issue #101，设计 §9 第 1～16、20 条）：哪些原样放行、哪些整图缩进 800×800 的画幅
+// 编成 PNG（issue #299 取代 #113 的居中裁切与 JPEG 输出）、哪些原样退回，透明的保留，关闭的 JPEG 加白底路径，以及
+// CoverDataURI 拼出的 data URI。JPEG 扫描次数的预检另见 coverscans_test.go，webp 另见 coverwebp_test.go，超过 3200 的
+// 警告、内存估算与盒式平均另见 coverlarge_test.go。
 //
 // 变异自证（均实测，逐条记在各用例注释里）。
 
@@ -12,9 +14,12 @@ import (
 	"image"
 	"image/color"
 	"image/gif"
+	"image/png"
 	"math"
 	"strings"
 	"testing"
+
+	"golang.org/x/image/bmp"
 )
 
 // mustNormalize 断言 normalizeCover 成功并返回输出与 MIME。
@@ -39,34 +44,119 @@ func assertAsIs(t *testing.T, src []byte, mime string) {
 	}
 }
 
-// assertResized 断言输出是 800×800 的 JPEG。
+// assertResized 断言输出是 800×800 的 PNG、MIME 为 image/png。
 func assertResized(t *testing.T, src []byte, mime string) []byte {
 	t.Helper()
 	out, outMIME := mustNormalize(t, src, mime)
-	if outMIME != "image/jpeg" {
-		t.Fatalf("缩放后 MIME 应为 image/jpeg，got %q", outMIME)
+	if outMIME != "image/png" {
+		t.Fatalf("缩放后 MIME 应为 image/png，got %q", outMIME)
 	}
-	if format, w, h := decodeSize(t, out); format != "jpeg" || w != coverSide || h != coverSide {
-		t.Fatalf("输出应为 800×800 的 JPEG，got %s %dx%d", format, w, h)
+	if format, w, h := decodeSize(t, out); format != "png" || w != coverSide || h != coverSide {
+		t.Fatalf("输出应为 800×800 的 PNG，got %s %dx%d", format, w, h)
 	}
 	return out
 }
 
-// 已是 800×800 的 JPEG / PNG 放行：原字节，MIME 按格式改正（第 1～3 条）。熵编码段截断的 800² JPEG 照样放行，
-// 证明放行不解码（与今天相同：FetchCoverBase64 已按 Content-Length 拒收不完整的下载）。
+// normalizedImage 断言规范化成功、输出为 800×800 的 PNG，并解出输出。
+func normalizedImage(t *testing.T, src []byte, mime string) image.Image {
+	t.Helper()
+	img, _, err := image.Decode(bytes.NewReader(assertResized(t, src, mime)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// nrgbaAt 返回 img 在 (x, y) 处的非预乘颜色。
+func nrgbaAt(img image.Image, x, y int) color.NRGBA {
+	return color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+}
+
+// rgbaNear 断言 img 在 (x, y) 处的非预乘颜色与 want 各分量相差不超过 tol；want.A 为 0 时只看 alpha（全透明处的颜色无意义）。
+func rgbaNear(t *testing.T, img image.Image, x, y int, want color.NRGBA, tol int) {
+	t.Helper()
+	got := nrgbaAt(img, x, y)
+	g := [4]int{int(got.R), int(got.G), int(got.B), int(got.A)}
+	w := [4]int{int(want.R), int(want.G), int(want.B), int(want.A)}
+	for i := range g {
+		if want.A == 0 && i < 3 {
+			continue
+		}
+		if d := g[i] - w[i]; d > tol || d < -tol {
+			t.Fatalf("(%d,%d) 应约为 %v（容差 %d），got %v", x, y, want, tol, got)
+		}
+	}
+}
+
+// rgbNear 断言 img 在 (x, y) 处的颜色（预乘后取高 8 位）与 want 各分量相差不超过 tol。
+func rgbNear(t *testing.T, img image.Image, x, y int, want [3]int, tol int) {
+	t.Helper()
+	r, g, b, _ := img.At(x, y).RGBA()
+	got := [3]int{int(r >> 8), int(g >> 8), int(b >> 8)}
+	for i := range got {
+		if d := got[i] - want[i]; d > tol || d < -tol {
+			t.Fatalf("(%d,%d) 应约为 rgb%v（容差 %d），got rgb%v", x, y, want, tol, got)
+		}
+	}
+}
+
+// fillNRGBA 生成 w×h 的图，每个像素的颜色由 f 给出。
+func fillNRGBA(w, h int, f func(x, y int) color.NRGBA) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, f(x, y))
+		}
+	}
+	return img
+}
+
+var (
+	clear0   = color.NRGBA{}
+	opRed    = color.NRGBA{255, 0, 0, 255}
+	opBlue   = color.NRGBA{0, 0, 255, 255}
+	opGreen  = color.NRGBA{0, 255, 0, 255}
+	opYellow = color.NRGBA{255, 255, 0, 255}
+	white    = [3]int{255, 255, 255}
+	red      = [3]int{255, 0, 0}
+	blue     = [3]int{0, 0, 255}
+)
+
+// 已是 800×800 的 JPEG / PNG 原字节放行，MIME 按格式改正（第 1～3 条），带透明的也一样，透明照原样（issue #299）。
+// 熵编码段截断的 800² JPEG 照样放行，证明放行不解码（与今天相同：FetchCoverBase64 已按 Content-Length 拒收不完整的
+// 下载）。webp 的放行见 TestCoverWebP800。
 //
-// 变异自证：删掉 normalizeCover 里 800×800 放行那一句，四例都红（截断的那例解码失败而报错，其余被重编码）；
-// 放行时 MIME 改回沿用入参，两例「标 image/jpg」红。
+// 变异自证：删掉 normalizeCover 里 800×800 放行那一句，九例都红（截断的那例解码失败而报错，其余被重编码）；
+// 放行时 MIME 改回沿用入参，三例「标 image/jpg」与「标 image/jpeg」红。
 func TestCoverPassesThrough800(t *testing.T) {
-	jpg, png := photoJPEG(t, 800, 800), photoPNG(t, 800, 800)
+	// PNG 用最快压缩编：与规范化时的默认压缩字节不同，被重编码就看得出来（同一张图解码再以默认压缩编出的字节与原图相同）。
+	fast := func(img image.Image) []byte {
+		var buf bytes.Buffer
+		if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	jpg, png800 := photoJPEG(t, 800, 800), fast(photoImage(800, 800, 40))
+	half := fast(fillNRGBA(800, 800, func(x, y int) color.NRGBA {
+		if x < 400 {
+			return clear0
+		}
+		return opBlue
+	}))
 	cases := []struct {
 		name, mime, want string
 		src              []byte
 	}{
 		{"JPEG", "image/jpeg", "image/jpeg", jpg},
 		{"JPEG 标 image/jpg", "image/jpg", "image/jpeg", jpg},
-		{"PNG 标 image/jpg（网易云 CDN 的 Content-Type）", "image/jpg", "image/png", png},
+		{"PNG 标 image/jpg（网易云 CDN 的 Content-Type）", "image/jpg", "image/png", png800},
 		{"JPEG 熵编码段截断", "image/jpeg", "image/jpeg", jpg[:len(jpg)/3]},
+		{"灰度 PNG", "image/png", "image/png", zeroPNG(t, 800, 800, 8, 0)},
+		{"调色板 PNG", "image/png", "image/png", zeroPNG(t, 800, 800, 8, 3, pngChunk("PLTE", []byte{9, 9, 9}))},
+		{"RGBA PNG 左半透明", "image/png", "image/png", half},
+		{"RGBA PNG 左半透明标 image/jpeg", "image/jpeg", "image/png", half},
+		{"灰度加 tRNS 全透明", "image/png", "image/png", zeroPNG(t, 800, 800, 8, 0, pngChunk("tRNS", []byte{0, 0}))},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -81,13 +171,17 @@ func TestCoverPassesThrough800(t *testing.T) {
 	}
 }
 
-// 非 800×800 的都缩放到 800×800（非正方形先居中裁切）编成 JPEG：缩小、放大、只差一边、PNG 源（第 4～6、8 条）。
+// 非 800×800 的都缩进 800×800 的画幅编成 PNG：缩小、放大、只差一边、PNG 源（第 4～6、8 条）；单边超过 3200、
+// 不超过 8192 的也缩放（issue #299），宽或高恰为 8192 的照样解码。
 //
-// 变异自证：放行条件改成「宽或高是 800」，800×600、600×800、801×800、800×799 四例红；改成「宽是 800 且高不小于 800」，800×801、800×1200 两例红（主会话补的反例）；尺寸上限改成
-// `>= coverMaxSide`，三个边长 3200 的例子红。
+// 变异自证：放行条件改成「宽或高是 800」，800×600、600×800、801×800、800×799、800×801、800×1200、1200×800 七例红；改成「宽是 800 且高不小于 800」，
+// 800×801、800×1200 两例红（主会话补的反例）；尺寸上限改成 `>= coverMaxSide`，8192×10、10×8192 两例红；上限改回 3200，
+// 3201 与 8192 的五例红；输出入口改回 JPEG（coverJPEG 为真），全部红。
 func TestCoverResizesTo800(t *testing.T) {
+	skipUnderRace(t)
 	sizes := [][2]int{{1200, 1200}, {1080, 1080}, {640, 640}, {300, 300}, {120, 120}, {1, 1},
-		{800, 600}, {600, 800}, {801, 800}, {800, 799}, {800, 801}, {800, 1200}, {1200, 800}, {1600, 1600}, {1600, 1}, {3200, 3200}, {3200, 1}}
+		{800, 600}, {600, 800}, {801, 800}, {800, 799}, {800, 801}, {800, 1200}, {1200, 800}, {1600, 1600}, {1600, 1}, {3200, 3200}, {3200, 1},
+		{3201, 10}, {10, 3201}, {3201, 3201}, {8192, 10}, {10, 8192}}
 	for _, s := range sizes {
 		w, h := s[0], s[1]
 		t.Run(fmt.Sprintf("JPEG %dx%d", w, h), func(t *testing.T) {
@@ -101,9 +195,9 @@ func TestCoverResizesTo800(t *testing.T) {
 	}
 }
 
-// 单边超过 3200、宽或高为 0 的不解码，原样退回（第 8 条）。
+// 单边超过 8192（issue #299，原为 3200）、宽或高为 0 的不解码，原样退回（第 8 条），失败原因为 dimension_out_of_range。
 //
-// 变异自证：上限改成 `> coverMaxSide+1`，三个 3201 的例子红；下限改成 `w < 0 || h < 0`，宽或高为 0 的
+// 变异自证：上限改成 `> coverMaxSide+1`，四个 8193 的例子红；下限改成 `w < 0 || h < 0`，宽或高为 0 的
 // 两例进入解码并返回成功而红。
 func TestCoverSizeLimits(t *testing.T) {
 	jpg := photoJPEG(t, 64, 64)
@@ -111,44 +205,118 @@ func TestCoverSizeLimits(t *testing.T) {
 		name string
 		src  []byte
 	}{
-		{"3201x10", photoJPEG(t, 3201, 10)},
-		{"10x3201", photoJPEG(t, 10, 3201)},
-		{"3201x3201 PNG", photoPNG(t, 3201, 3201)},
+		{"8193x10", photoJPEG(t, 8193, 10)},
+		{"10x8193", photoJPEG(t, 10, 8193)},
+		{"SOF 8193x8193", withSOFSize(t, jpg, 8193, 8193)},
+		{"IHDR 8193x8192 PNG", withIHDRSize(photoPNG(t, 1, 1), 8193, 8192)},
 		{"SOF 宽为 0", withSOFSize(t, jpg, 0, 64)},
 		{"SOF 高为 0", withSOFSize(t, jpg, 64, 0)},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { assertAsIs(t, c.src, "image/jpeg") })
+		t.Run(c.name, func(t *testing.T) {
+			assertAsIs(t, c.src, "image/jpeg")
+			if _, _, _, _, reason, _ := normalizeCoverWithReason(c.src, "image/jpeg", nil); reason != "dimension_out_of_range" {
+				t.Fatalf("失败原因应为 dimension_out_of_range，got %q", reason)
+			}
+		})
 	}
 }
 
-// centerSquare 取居中的正方形（issue #113）：边长取较短边，长边两端各裁一半；宽高之差为奇数时偏移向下取整，
-// 多出的 1 像素在右（下）。矩形的 Min 非零时偏移要加上 Min（解码器出的图 Min 恒为 0，这一支只能在这里测）。
+// coverFit 是缩进画幅的矩形（issue #299，取代 #113 的居中裁切）：长边贴满 800，短边按比例四舍五入、至少 1 像素，
+// 居中，两侧空白之差为奇数时多出的 1 像素在右（下）；正方形占满。
 //
-// 变异自证（均实测）：边长取较长边，非正方形各例红；横向或纵向的偏移取 Min 而不居中，各自的横、竖例红；横向偏移
-// 向上取整，1078×875、1001×1000、1003×1000、1600×1 四例红；忘了加 Min，两个 Min 非零的例子红。
-func TestCenterSquare(t *testing.T) {
-	cases := []struct {
-		name string
-		in   image.Rectangle
+// 变异自证（均实测）：短边向下取整（不四舍五入），3×1、1×3、1600×1201 三例红；去掉「至少 1 像素」，8192×4 与 4×8192
+// 两例红（得到空矩形）；不居中（贴左上），除正方形与 801×800、800×801（空白不到 2 像素）外各例红；宽高判断反了（按短边
+// 贴满），除正方形外各例红。
+func TestCoverFit(t *testing.T) {
+	for _, c := range []struct {
+		w, h int
 		want image.Rectangle
 	}{
-		{"正方形", image.Rect(0, 0, 640, 640), image.Rect(0, 0, 640, 640)},
-		{"横 1078×875", image.Rect(0, 0, 1078, 875), image.Rect(101, 0, 976, 875)},
-		{"竖 875×1078", image.Rect(0, 0, 875, 1078), image.Rect(0, 101, 875, 976)},
-		{"差 1 像素 1001×1000", image.Rect(0, 0, 1001, 1000), image.Rect(0, 0, 1000, 1000)},
-		{"差 3 像素 1003×1000", image.Rect(0, 0, 1003, 1000), image.Rect(1, 0, 1001, 1000)},
-		{"差 3 像素 1000×1003", image.Rect(0, 0, 1000, 1003), image.Rect(0, 1, 1000, 1001)},
-		{"极端横 1600×100", image.Rect(0, 0, 1600, 100), image.Rect(750, 0, 850, 100)},
-		{"极端竖 100×1600", image.Rect(0, 0, 100, 1600), image.Rect(0, 750, 100, 850)},
-		{"1 像素高 1600×1", image.Rect(0, 0, 1600, 1), image.Rect(799, 0, 800, 1)},
-		{"Min 非零 横", image.Rect(10, 20, 10+600, 20+400), image.Rect(110, 20, 510, 420)},
-		{"Min 非零 竖", image.Rect(-5, 7, -5+400, 7+601), image.Rect(-5, 107, 395, 507)},
+		{800, 800, image.Rect(0, 0, 800, 800)},
+		{1600, 1600, image.Rect(0, 0, 800, 800)},
+		{1, 1, image.Rect(0, 0, 800, 800)},
+		{1078, 875, image.Rect(0, 75, 800, 724)}, // 875×800/1078 = 649.4 → 649，上 75、下 76
+		{875, 1078, image.Rect(75, 0, 724, 800)},
+		{2000, 100, image.Rect(0, 380, 800, 420)}, // 40
+		{100, 2000, image.Rect(380, 0, 420, 800)},
+		{801, 800, image.Rect(0, 0, 800, 799)}, // 799.0 → 799
+		{800, 801, image.Rect(0, 0, 799, 800)},
+		{3, 2, image.Rect(0, 133, 800, 666)}, // 533.3 → 533，上 133、下 134
+		{3, 1, image.Rect(0, 266, 800, 533)}, // 266.7 → 267
+		{1, 3, image.Rect(266, 0, 533, 800)},
+		{1600, 1201, image.Rect(0, 99, 800, 700)}, // 600.5 → 601
+		{1000, 600, image.Rect(0, 160, 800, 640)},
+		{8192, 10, image.Rect(0, 399, 800, 400)}, // 0.98 → 1
+		{10, 8192, image.Rect(399, 0, 400, 800)},
+		{8192, 4, image.Rect(0, 399, 800, 400)}, // 0.39 → 0，取 1
+		{4, 8192, image.Rect(399, 0, 400, 800)},
+	} {
+		t.Run(fmt.Sprintf("%dx%d", c.w, c.h), func(t *testing.T) {
+			if got := coverFit(c.w, c.h); got != c.want {
+				t.Fatalf("coverFit(%d, %d) = %v，期望 %v", c.w, c.h, got, c.want)
+			}
+		})
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := centerSquare(c.in); got != c.want {
-				t.Fatalf("centerSquare(%v) = %v，期望 %v", c.in, got, c.want)
+}
+
+// bordered 生成 w×h 的不透明图：左 10% 红、右 10% 蓝，其余部分上 10% 绿、下 10% 黄、中间灰。缩进画幅后四条边的颜色
+// 都还在，证明没有裁切。
+func bordered(w, h int) *image.NRGBA {
+	bw, bh := max(1, w/10), max(1, h/10)
+	return fillNRGBA(w, h, func(x, y int) color.NRGBA {
+		switch {
+		case x < bw:
+			return opRed
+		case x >= w-bw:
+			return opBlue
+		case y < bh:
+			return opGreen
+		case y >= h-bh:
+			return opYellow
+		}
+		return color.NRGBA{128, 128, 128, 255}
+	})
+}
+
+// 非正方形缩进画幅（issue #299）：横、竖、极端长条（2000×100、100×2000）、只差一行一列（801×800、800×801）。输出
+// 800×800 的 PNG：画幅外全透明，画幅内不透明、边缘不被缩放核拖成半透明；四条边的颜色都在（不裁切）；画幅居中、
+// 长边贴满。
+//
+// 变异自证（均实测）：改回居中裁切（源矩形取居中正方形、铺满整张画布），横、竖、长条各例的左右（上下）两色缺失、
+// 画幅外不透明而红，七例全红；输出入口改回 JPEG，全部红；PNG 路径也先铺白（不保留透明），画幅外不透明而红，七例全红；
+// 画幅不居中（贴左上），空白多于 1 像素的五例的居中检查红。
+func TestCoverLetterbox(t *testing.T) {
+	for _, c := range [][2]int{{1078, 875}, {875, 1078}, {2000, 100}, {100, 2000}, {801, 800}, {800, 801}, {1600, 1200}} {
+		w, h := c[0], c[1]
+		t.Run(fmt.Sprintf("%dx%d", w, h), func(t *testing.T) {
+			out := normalizedImage(t, encodePNG(t, bordered(w, h)), "image/png")
+			fit := coverFit(w, h)
+			if w >= h && (fit.Dx() != coverSide || fit.Min.X != 0) || h >= w && (fit.Dy() != coverSide || fit.Min.Y != 0) {
+				t.Fatalf("长边应贴满 800，fit %v", fit)
+			}
+			if dx, dy := coverSide-fit.Max.X-fit.Min.X, coverSide-fit.Max.Y-fit.Min.Y; dx < 0 || dx > 1 || dy < 0 || dy > 1 {
+				t.Fatalf("画幅应居中（两侧空白相差不超过 1 像素、右下不少于左上），fit %v", fit)
+			}
+			// 画幅外：四周各取几点，全透明。
+			for _, p := range []image.Point{{0, 0}, {799, 799}, {fit.Min.X - 1, fit.Min.Y + fit.Dy()/2}, {fit.Max.X, fit.Min.Y + fit.Dy()/2},
+				{fit.Min.X + fit.Dx()/2, fit.Min.Y - 1}, {fit.Min.X + fit.Dx()/2, fit.Max.Y}} {
+				if p.In(image.Rect(0, 0, coverSide, coverSide)) && !p.In(fit) {
+					rgbaNear(t, out, p.X, p.Y, clear0, 0)
+				}
+			}
+			// 画幅内的四边：颜色都在，且不透明。
+			mx, my := fit.Min.X+fit.Dx()/2, fit.Min.Y+fit.Dy()/2
+			rgbaNear(t, out, fit.Min.X, my, opRed, 40)
+			rgbaNear(t, out, fit.Max.X-1, my, opBlue, 40)
+			if fit.Dy() >= 20 {
+				rgbaNear(t, out, mx, fit.Min.Y, opGreen, 40)
+				rgbaNear(t, out, mx, fit.Max.Y-1, opYellow, 40)
+			}
+			for _, p := range []image.Point{fit.Min, {fit.Max.X - 1, fit.Min.Y}, {fit.Min.X, fit.Max.Y - 1}, fit.Max.Sub(image.Pt(1, 1))} {
+				if a := nrgbaAt(out, p.X, p.Y).A; a != 255 {
+					t.Fatalf("画幅角上 %v 应不透明，got alpha %d", p, a)
+				}
 			}
 		})
 	}
@@ -165,152 +333,31 @@ func rampImage(w, h int) *image.NRGBA {
 	return img
 }
 
-// 非正方形居中裁切、不变形不留边（issue #113，第 7 条改订）：1078×875 左 1/4 红、其余蓝，居中裁出 875×875 后
-// 红蓝分界在 (1078/4−101)×800/875≈154（拉伸会在 x≈200）；875×1078 上 1/4 红，分界在 y≈154。短边方向的首行与
-// 末行是图像内容而不是留边。
+// 输出像素与源图的对应关系：渐变图里 R 只随 x、G 只随 y 变化，画幅内第 i 列取自源图的 (i−fit.Min.X+0.5)×w/fit.Dx()−0.5，
+// 逐点比对 R 与 G（容差 10 含重采样误差）。覆盖横、竖、极端长宽比、宽高差为奇数、放大、缩小、只差一边。
 //
-// 变异自证（均实测）：Scale 的源矩形改回整幅图（拉伸），横、竖两例红（分界落在 200）；横向或纵向的偏移取 0
-// （裁左或裁上），对应的例红；源矩形放宽 1 像素，两例红。
-func TestCoverCropsNonSquare(t *testing.T) {
-	quarter := func(w, h int, vertical bool) []byte {
-		img := image.NewRGBA(image.Rect(0, 0, w, h))
-		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				c := color.RGBA{0, 0, 255, 255}
-				if (!vertical && x*4 < w) || (vertical && y*4 < h) {
-					c = color.RGBA{255, 0, 0, 255}
+// 变异自证（均实测）：改回居中裁切，长宽比明显不为 1 的八例红；缩放的目标矩形取整张画布（拉伸），同样八例红（1001×1000、
+// 801×800、800×801 差得太少，两种变异下都不红）。
+func TestCoverLetterboxMapsPixels(t *testing.T) {
+	skipUnderRace(t)
+	near := func(a uint8, want float64) bool { return math.Abs(float64(a)-want) <= 10 }
+	for _, c := range [][2]int{{1078, 875}, {875, 1078}, {1600, 100}, {100, 1600}, {1001, 1000}, {600, 400}, {400, 600}, {1500, 1200}, {801, 800}, {800, 801}, {2000, 100}} {
+		w, h := c[0], c[1]
+		t.Run(fmt.Sprintf("%dx%d", w, h), func(t *testing.T) {
+			out := normalizedImage(t, encodePNG(t, rampImage(w, h)), "image/png")
+			fit := coverFit(w, h)
+			for _, f := range []float64{0, 0.25, 0.5, 0.75, 1} {
+				x := fit.Min.X + int(f*float64(fit.Dx()-1))
+				y := fit.Min.Y + int(f*float64(fit.Dy()-1))
+				sx := (float64(x-fit.Min.X)+0.5)*float64(w)/float64(fit.Dx()) - 0.5
+				sy := (float64(y-fit.Min.Y)+0.5)*float64(h)/float64(fit.Dy()) - 0.5
+				wantR := math.Max(0, math.Min(sx, float64(w-1))) * 255 / math.Max(float64(w-1), 1)
+				wantG := math.Max(0, math.Min(sy, float64(h-1))) * 255 / math.Max(float64(h-1), 1)
+				if p := nrgbaAt(out, x, fit.Min.Y+fit.Dy()/2); !near(p.R, wantR) {
+					t.Errorf("画幅内第 %d 列 R=%d，期望约 %.0f（取自源图 x≈%.1f）", x, p.R, wantR, sx)
 				}
-				img.SetRGBA(x, y, c)
-			}
-		}
-		return encodePNG(t, img)
-	}
-	boundary := func(out []byte, vertical bool) (edge int, img image.Image) {
-		img, _, err := image.Decode(bytes.NewReader(out))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := 0; i < coverSide; i++ {
-			x, y := i, 400
-			if vertical {
-				x, y = 400, i
-			}
-			r, _, b, _ := img.At(x, y).RGBA()
-			if b > r {
-				return i, img
-			}
-		}
-		return -1, img
-	}
-	for _, c := range []struct {
-		name     string
-		w, h     int
-		vertical bool
-	}{{"横 1078x875", 1078, 875, false}, {"竖 875x1078", 875, 1078, true}} {
-		t.Run(c.name, func(t *testing.T) {
-			out := assertResized(t, quarter(c.w, c.h, c.vertical), "image/png")
-			edge, img := boundary(out, c.vertical)
-			if edge < 150 || edge > 158 {
-				t.Fatalf("红蓝分界应在 154 附近（居中裁切），got %d", edge)
-			}
-			for _, y := range []int{0, coverSide - 1} {
-				x := 600
-				if c.vertical {
-					x, y = y, 600
-				}
-				if r, g, b, _ := img.At(x, y).RGBA(); b>>8 < 200 || r>>8 > 60 || g>>8 > 60 {
-					t.Fatalf("(%d,%d) 应是蓝色的图像内容而不是留边，got rgb(%d,%d,%d)", x, y, r>>8, g>>8, b>>8)
-				}
-			}
-		})
-	}
-}
-
-// 输出像素与源图的对应关系：渐变图里 R 只随 x、G 只随 y 变化，输出第 i 列取自源图的 x0+(i+0.5)×side/800−0.5，
-// 逐点比对 R 与 G（容差 10 含 JPEG 与重采样误差）。覆盖横、竖、极端长宽比、宽高差为奇数、放大、缩小、只差一边
-// （801×800 裁掉最右一列，不能被当成 800² 放行）。crop 是手算的裁切矩形，不经 centerSquare。
-//
-// 变异自证（均实测）：Scale 的源矩形改回整幅图（拉伸）、边长取较长边、偏移取 0（裁左或裁上）、源矩形放宽 1 像素，
-// 本用例都有子用例红。
-func TestCoverCropMapsPixels(t *testing.T) {
-	cases := []struct {
-		w, h int
-		crop image.Rectangle
-	}{
-		{1078, 875, image.Rect(101, 0, 976, 875)},
-		{875, 1078, image.Rect(0, 101, 875, 976)},
-		{1600, 100, image.Rect(750, 0, 850, 100)},
-		{100, 1600, image.Rect(0, 750, 100, 850)},
-		{1001, 1000, image.Rect(0, 0, 1000, 1000)},
-		{1003, 1000, image.Rect(1, 0, 1001, 1000)},
-		{1000, 1003, image.Rect(0, 1, 1000, 1001)},
-		{600, 400, image.Rect(100, 0, 500, 400)},
-		{400, 600, image.Rect(0, 100, 400, 500)},
-		{1500, 1200, image.Rect(150, 0, 1350, 1200)},
-		{801, 800, image.Rect(0, 0, 800, 800)},
-		{800, 801, image.Rect(0, 0, 800, 800)},
-	}
-	pts := []int{0, 1, 200, 399, 400, 599, 798, 799}
-	near := func(a uint32, want float64) bool { return math.Abs(float64(a>>8)-want) <= 10 }
-	for _, c := range cases {
-		t.Run(fmt.Sprintf("%dx%d", c.w, c.h), func(t *testing.T) {
-			out := assertResized(t, encodePNG(t, rampImage(c.w, c.h)), "image/png")
-			dec, _, err := image.Decode(bytes.NewReader(out))
-			if err != nil {
-				t.Fatal(err)
-			}
-			side := float64(c.crop.Dx())
-			for _, p := range pts {
-				sx := float64(c.crop.Min.X) + (float64(p)+0.5)*side/coverSide - 0.5
-				sy := float64(c.crop.Min.Y) + (float64(p)+0.5)*side/coverSide - 0.5
-				wantR := sx * 255 / float64(c.w-1)
-				wantG := sy * 255 / float64(c.h-1)
-				if r, _, _, _ := dec.At(p, 400).RGBA(); !near(r, wantR) {
-					t.Errorf("输出第 %d 列 R=%d，期望约 %.0f（取自源图 x≈%.1f）", p, r>>8, wantR, sx)
-				}
-				if _, g, _, _ := dec.At(400, p).RGBA(); !near(g, wantG) {
-					t.Errorf("输出第 %d 行 G=%d，期望约 %.0f（取自源图 y≈%.1f）", p, g>>8, wantG, sy)
-				}
-			}
-		})
-	}
-}
-
-// 被裁掉的区域不能渗进输出的边缘：1078×875 的左右各 101 与 102 列是红色、居中 875 列是蓝色，输出的首列与末列
-// 必须是纯蓝（缩放核不能越过裁切矩形去取邻近的红色像素）；875×1078 的上下边同理。
-//
-// 变异自证（均实测）：Scale 的源矩形放宽 2 个像素（两端各 1），两例红；改回整幅图（拉伸）、边长取较长边，同样红。
-func TestCoverCropDoesNotBleed(t *testing.T) {
-	for _, c := range []struct {
-		name     string
-		w, h     int
-		vertical bool
-	}{{"横 1078x875", 1078, 875, false}, {"竖 875x1078", 875, 1078, true}} {
-		t.Run(c.name, func(t *testing.T) {
-			r := centerSquare(image.Rect(0, 0, c.w, c.h))
-			img := image.NewNRGBA(image.Rect(0, 0, c.w, c.h))
-			for y := 0; y < c.h; y++ {
-				for x := 0; x < c.w; x++ {
-					col := color.NRGBA{255, 0, 0, 255}
-					if image.Pt(x, y).In(r) {
-						col = color.NRGBA{0, 0, 255, 255}
-					}
-					img.SetNRGBA(x, y, col)
-				}
-			}
-			dec, _, err := image.Decode(bytes.NewReader(assertResized(t, encodePNG(t, img), "image/png")))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range []int{0, coverSide - 1} {
-				for _, k := range []int{0, 100, 400, 700, coverSide - 1} {
-					x, y := e, k
-					if c.vertical {
-						x, y = k, e
-					}
-					if rr, g, b, _ := dec.At(x, y).RGBA(); rr>>8 > 40 || g>>8 > 40 || b>>8 < 200 {
-						t.Fatalf("(%d,%d) 应是纯蓝（裁掉的红色不能渗进来），got rgb(%d,%d,%d)", x, y, rr>>8, g>>8, b>>8)
-					}
+				if p := nrgbaAt(out, fit.Min.X+fit.Dx()/2, y); !near(p.G, wantG) {
+					t.Errorf("画幅内第 %d 行 G=%d，期望约 %.0f（取自源图 y≈%.1f）", y, p.G, wantG, sy)
 				}
 			}
 		})
@@ -319,8 +366,9 @@ func TestCoverCropDoesNotBleed(t *testing.T) {
 
 // 解码炸弹：PNG 的 IHDR 改为 30000²（CRC 重算），JPEG 的 SOF 改为 65000²，都在第 5 步拦下、不解码（第 9 条）。
 //
-// 变异自证：删掉尺寸上限（只留宽高不小于 1），两例都红：解码按头部尺寸分配像素，PNG 一例分配约 3.6GB、
-// JPEG 一例约 6.3GB；未变异时分别约 8KB、20KB。
+// 变异自证：删掉尺寸上限（只留宽高不小于 1），两例仍绿：按头部估算的内存（约 3.6GB、6.3GB）超过预算，照样在解码前拦下
+// （issue #299 起的第二道）；#101 时只有尺寸上限一道，删掉即红：解码按头部尺寸分配像素，PNG 一例分配约 3.6GB、JPEG 一例
+// 约 6.3GB。两道都删的变异分配量过大，未跑。
 func TestCoverHeaderBombNotDecoded(t *testing.T) {
 	cases := []struct {
 		name string
@@ -380,14 +428,18 @@ func TestCoverCMYKNotDecoded(t *testing.T) {
 	}
 }
 
-// 格式不在白名单（GIF：本测试 import image/gif 注册了它）、读不出头（只有 RIFF/WEBP 头、非图片字节、只有 SOI、
-// 空切片）：原样退回，MIME 不变（第 12、13 条；applemusic 现有会话测试的假封面字节依赖这一条）。
+// 格式不在白名单（GIF、BMP：本测试 import image/gif 与 x/image/bmp 注册了它们，生产代码只注册 jpeg、png、webp）、
+// 读不出头（webp 的帧头被截断、非图片字节、只有 SOI、空切片）：原样退回，MIME 不变（第 12、13 条；applemusic 现有
+// 会话测试的假封面字节依赖这一条）。
 //
-// 变异自证：去掉格式白名单的 default 分支，GIF 被解码并缩放成 JPEG 而红。
+// 变异自证：去掉格式白名单的 default 分支，GIF、BMP 被解码并缩放成 PNG 而红。
 func TestCoverUnsupportedAsIs(t *testing.T) {
-	var g bytes.Buffer
+	var g, bm bytes.Buffer
 	pal := image.NewPaletted(image.Rect(0, 0, 100, 100), color.Palette{color.Black, color.White})
 	if err := gif.Encode(&g, pal, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := bmp.Encode(&bm, photoImage(100, 100, 40)); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
@@ -395,7 +447,8 @@ func TestCoverUnsupportedAsIs(t *testing.T) {
 		src        []byte
 	}{
 		{"GIF", "image/gif", g.Bytes()},
-		{"RIFF/WEBP 头", "image/webp", []byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00")},
+		{"BMP", "image/bmp", bm.Bytes()},
+		{"webp 帧头截断", "image/webp", []byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00")},
 		{"非图片字节", "image/jpeg", []byte("图片字节")},
 		{"只有 SOI", "image/jpeg", []byte{0xFF, 0xD8}},
 		{"空切片", "image/jpeg", []byte{}},
@@ -405,36 +458,125 @@ func TestCoverUnsupportedAsIs(t *testing.T) {
 	}
 }
 
-// 带透明区的 PNG：输出 JPEG，透明处按黑底（第 15 条）。左半是 alpha 为 0 的白色，右半不透明的红色。
-//
-// 变异自证：缩放前先把目标图铺成白色、改用 Over 合成，左半变白而红。
-func TestCoverTransparentOnBlack(t *testing.T) {
-	img := image.NewNRGBA(image.Rect(0, 0, 400, 300))
-	for y := 0; y < 300; y++ {
-		for x := 0; x < 400; x++ {
-			c := color.NRGBA{255, 0, 0, 255}
-			if x < 200 {
-				c = color.NRGBA{255, 255, 255, 0}
-			}
-			img.SetNRGBA(x, y, c)
+// logo 生成 400×300 的图：中间 200×100 不透明红，其余为 bg。
+func logo(bg color.NRGBA) *image.NRGBA {
+	return fillNRGBA(400, 300, func(x, y int) color.NRGBA {
+		if x >= 100 && x < 300 && y >= 100 && y < 200 {
+			return opRed
 		}
+		return bg
+	})
+}
+
+// 透明保留（issue #299，原为黑底，一度改为白底）：输出是 PNG，不铺底色。全透明的画幅内仍全透明，半透明红（alpha 128）
+// 的 alpha 与颜色不变，不透明的颜色不变；台标形状（四周透明、中间不透明红）画幅四角与画幅外透明、中间为不透明红。
+// 透明像素的颜色分量不论是黑是白都不影响结果。
+//
+// 变异自证：PNG 路径也先铺白底，五例都红（不透明一例红在画幅外不透明）；JPEG 入口打开（coverJPEG 为真），五例都红；
+// 改回居中裁切，「半透明红」「不透明」两例红。
+func TestCoverKeepsAlpha(t *testing.T) {
+	fit := coverFit(400, 300) // (0,100)-(800,700)
+	cases := []struct {
+		name  string
+		img   *image.NRGBA
+		check func(t *testing.T, out image.Image)
+	}{
+		{"全透明（透明处为黑）", fillNRGBA(400, 300, func(x, y int) color.NRGBA { return color.NRGBA{0, 0, 0, 0} }), func(t *testing.T, out image.Image) {
+			for _, p := range []image.Point{{0, 0}, {799, 799}, {400, 400}, fit.Min, fit.Max.Sub(image.Pt(1, 1))} {
+				rgbaNear(t, out, p.X, p.Y, clear0, 0)
+			}
+		}},
+		{"半透明红", fillNRGBA(400, 300, func(x, y int) color.NRGBA { return color.NRGBA{255, 0, 0, 128} }), func(t *testing.T, out image.Image) {
+			rgbaNear(t, out, 400, 400, color.NRGBA{255, 0, 0, 128}, 2)
+			rgbaNear(t, out, fit.Min.X, fit.Min.Y, color.NRGBA{255, 0, 0, 128}, 2)
+			rgbaNear(t, out, 0, 0, clear0, 0)
+		}},
+		{"不透明（左红右蓝）", fillNRGBA(400, 300, func(x, y int) color.NRGBA {
+			if x < 200 {
+				return opRed
+			}
+			return color.NRGBA{0, 0, 255, 254} // 一个像素通道不满 255，PNG 才写成 RGBA、解出 NRGBA
+		}), func(t *testing.T, out image.Image) {
+			rgbaNear(t, out, 0, 400, opRed, 2)
+			rgbaNear(t, out, 799, 400, color.NRGBA{0, 0, 255, 254}, 2)
+			rgbaNear(t, out, 400, 0, clear0, 0)
+		}},
+		{"台标（四周透明白）", logo(color.NRGBA{255, 255, 255, 0}), func(t *testing.T, out image.Image) {
+			for _, p := range []image.Point{{0, 0}, fit.Min, {fit.Max.X - 1, fit.Min.Y}, {fit.Min.X, fit.Max.Y - 1}, fit.Max.Sub(image.Pt(1, 1))} {
+				rgbaNear(t, out, p.X, p.Y, clear0, 0)
+			}
+			rgbaNear(t, out, 400, 400, opRed, 2)
+		}},
+		{"台标（四周透明黑）", logo(color.NRGBA{0, 0, 0, 0}), func(t *testing.T, out image.Image) {
+			rgbaNear(t, out, fit.Min.X, fit.Min.Y, clear0, 0)
+			rgbaNear(t, out, 400, 400, opRed, 2)
+		}},
 	}
-	out := assertResized(t, encodePNG(t, img), "image/png")
-	dec, _, err := image.Decode(bytes.NewReader(out))
-	if err != nil {
-		t.Fatal(err)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) { c.check(t, normalizedImage(t, encodePNG(t, c.img), "image/png")) })
 	}
-	if r, g, b, _ := dec.At(200, 400).RGBA(); r>>8 > 16 || g>>8 > 16 || b>>8 > 16 {
-		t.Fatalf("透明处应接近黑色，got rgb(%d,%d,%d)", r>>8, g>>8, b>>8)
+}
+
+// 关闭的 JPEG 加白底路径（coverJPEG 为假时 normalizeCover 不走它）直接调用 renderCover，保证它不坏：输出解出 800×800
+// 的 JPEG；整张画布先铺白，画幅外与透明处为白，半透明红按白底混成约 rgb(255,127,127)，不透明处颜色不变；画幅照样
+// 缩进、居中（台标形状的图画幅外为白、中间为红）。透明像素的颜色分量不影响结果。
+//
+// 变异自证：JPEG 路径不铺白，画幅外与透明处成黑色，四例都红（不透明一例红在画幅外）；缩放的合成方式改成 xdraw.Src，
+// 画幅内透明处成黑色，全透明、半透明、台标三例红，不透明一例不红。
+func TestCoverRenderJPEG(t *testing.T) {
+	if coverJPEG {
+		t.Fatal("现行输出应为 PNG：coverJPEG 应为假")
 	}
-	if r, g, b, _ := dec.At(600, 400).RGBA(); r>>8 < 200 || g>>8 > 60 || b>>8 > 60 {
-		t.Fatalf("不透明处应是红色，got rgb(%d,%d,%d)", r>>8, g>>8, b>>8)
+	fit := coverFit(400, 300)
+	cases := []struct {
+		name  string
+		img   *image.NRGBA
+		check func(t *testing.T, out image.Image)
+	}{
+		{"全透明（透明处为黑）", fillNRGBA(400, 300, func(x, y int) color.NRGBA { return color.NRGBA{0, 0, 0, 0} }), func(t *testing.T, out image.Image) {
+			for _, p := range [][2]int{{0, 0}, {799, 799}, {400, 400}, {fit.Min.X, fit.Min.Y}} {
+				rgbNear(t, out, p[0], p[1], white, 6)
+			}
+		}},
+		{"半透明红", fillNRGBA(400, 300, func(x, y int) color.NRGBA { return color.NRGBA{255, 0, 0, 128} }), func(t *testing.T, out image.Image) {
+			rgbNear(t, out, 400, 400, [3]int{255, 127, 127}, 8)
+			rgbNear(t, out, 0, 0, white, 6)
+		}},
+		{"不透明（左红右蓝）", fillNRGBA(400, 300, func(x, y int) color.NRGBA {
+			if x < 200 {
+				return opRed
+			}
+			return opBlue
+		}), func(t *testing.T, out image.Image) {
+			rgbNear(t, out, 10, 400, red, 8)
+			rgbNear(t, out, 790, 400, blue, 8)
+			rgbNear(t, out, 400, 10, white, 6) // 画幅外
+		}},
+		{"台标（四周透明黑）", logo(color.NRGBA{0, 0, 0, 0}), func(t *testing.T, out image.Image) {
+			for _, p := range [][2]int{{0, 0}, {fit.Min.X, fit.Min.Y}, {fit.Max.X - 1, fit.Max.Y - 1}} {
+				rgbNear(t, out, p[0], p[1], white, 6)
+			}
+			rgbNear(t, out, 400, 400, red, 8)
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, mime, err := renderCover(c.img, c.img.Bounds(), fit, true)
+			if err != nil || mime != "image/jpeg" {
+				t.Fatalf("应编成 JPEG，got %q %v", mime, err)
+			}
+			img, format, err := image.Decode(bytes.NewReader(out))
+			if err != nil || format != "jpeg" || img.Bounds() != image.Rect(0, 0, coverSide, coverSide) {
+				t.Fatalf("应解出 800×800 的 JPEG，got %s %v %v", format, img.Bounds(), err)
+			}
+			c.check(t, img)
+		})
 	}
 }
 
 // 同一输入两次调用输出逐字节相同（第 16 条）：server/dedup.go 按 cover_base64 全文去重。
 //
-// 变异自证：编码质量改成每次调用递增（用包级计数器），第二次输出不同而红。
+// 变异自证：PNG 的压缩级别改成每次调用轮换（用包级计数器），第二次输出不同而红。
 func TestCoverDeterministic(t *testing.T) {
 	for _, src := range [][]byte{photoJPEG(t, 1200, 1200), photoPNG(t, 300, 500)} {
 		a, _ := mustNormalize(t, src, "image/jpeg")
@@ -449,8 +591,9 @@ func TestCoverDeterministic(t *testing.T) {
 // （第 20 条；分配量见 BenchmarkNormalizeCover）。
 //
 // 变异自证：jpegScanBudget 把渐进式判成顺序式（`== 0xC2` 改成 `== 0xC0`），两个渐进式 4:4:4 的 4 个扫描共 6 个
-// 分量、超过帧的 3 个而被原样退回，两例红；尺寸上限改成 `>= coverMaxSide`，三个 1600² 的红。
+// 分量、超过帧的 3 个而被原样退回，两例红；尺寸上限改成 `>= coverMaxSide`（当时为 1600），三个 1600² 的红。
 func TestCoverUnusualSources(t *testing.T) {
+	skipUnderRace(t)
 	cases := []struct {
 		name string
 		src  []byte
@@ -465,7 +608,7 @@ func TestCoverUnusualSources(t *testing.T) {
 	}
 }
 
-// CoverDataURI：空字节返回空串（第 14 条）；原样退回的拼原 mime；放行的拼改正后的 MIME；缩放的拼 JPEG。
+// CoverDataURI：空字节返回空串（第 14 条）；原样退回的拼原 mime；放行的拼改正后的 MIME；缩放的拼 PNG。
 //
 // 变异自证：删掉 `len(b) == 0` 的提前返回，空字节得到 "data:image/jpeg;base64," 而红；原样退回时改用
 // normalizeCover 之外写死的 image/jpeg，image/png 的那例红。
@@ -485,15 +628,15 @@ func TestCoverDataURI(t *testing.T) {
 		t.Fatal("800² PNG 应原字节放行并拼 image/png")
 	}
 	got := CoverDataURI("Test", photoJPEG(t, 1200, 1200), "image/jpeg")
-	b64, ok := strings.CutPrefix(got, "data:image/jpeg;base64,")
+	b64, ok := strings.CutPrefix(got, "data:image/png;base64,")
 	if !ok {
-		t.Fatalf("缩放后应拼 image/jpeg，got 前缀 %q", got[:min(len(got), 30)])
+		t.Fatalf("缩放后应拼 image/png，got 前缀 %q", got[:min(len(got), 30)])
 	}
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, w, h := decodeSize(t, raw); w != coverSide || h != coverSide {
-		t.Fatalf("应为 800×800，got %dx%d", w, h)
+	if format, w, h := decodeSize(t, raw); format != "png" || w != coverSide || h != coverSide {
+		t.Fatalf("应为 800×800 的 PNG，got %s %dx%d", format, w, h)
 	}
 }

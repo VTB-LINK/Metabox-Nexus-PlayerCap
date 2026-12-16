@@ -116,37 +116,74 @@ func systemCmd() string {
 // 入口先过 Gate（issue #212）：exePath 为空或在 WindowsApps 下即返回 Gate 的错误，不启动任何进程。这只是兜底，
 // 挡不住拉起之前的结束进程：调用方须在结束、修补之前自行调用 Gate。
 func Detached(exePath string, args []string, dir string) (detached bool, err error) {
+	detached, _, err = DetachedEnv(exePath, args, dir, nil)
+	return detached, err
+}
+
+// Spawned 是 DetachedEnv 直接创建的那个进程：经 cmd.exe 中转时是中转的 cmd，退回直接启动时是被拉起的进程本身。
+type Spawned struct {
+	PID     uint32
+	Created uint64 // 创建时间（FILETIME）；读不到为 0
+}
+
+// DetachedEnv 同 Detached，另把 env 非空时作为被拉起进程的全部环境变量（经中转时设给中转的 cmd，start 拉起的进程
+// 继承 cmd 的环境），本进程的环境不变（#297）。环境变量不经命令行，不受 passable 的字符限制。另返回它直接创建的
+// 那个进程的身份，在 cmd.Wait 之前读：此时 os/exec 仍持有该进程的句柄，PID 一定还没被复用；经中转时中转 cmd 的
+// PID 此后由 holdRelay 的句柄保住。出错时 spawned 为零值。
+func DetachedEnv(exePath string, args []string, dir string, env []string) (detached bool, spawned Spawned, err error) {
 	if err := Gate(exePath); err != nil {
-		return false, err
+		return false, Spawned{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
 	defer cancel()
 	cmd, viaShell := command(ctx, exePath, args, dir)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	if !viaShell {
-		return false, cmd.Start()
+		if err := cmd.Start(); err != nil {
+			return false, Spawned{}, err
+		}
+		return false, spawnedOf(cmd.Process.Pid), nil
 	}
 	st, err := os.Stat(exePath)
 	if err != nil {
-		return false, err
+		return false, Spawned{}, err
 	}
 	if !st.Mode().IsRegular() {
-		return false, i18n.Errorf("%s is not a regular file", exePath)
+		return false, Spawned{}, i18n.Errorf("%s is not a regular file", exePath)
 	}
 	if err := cmd.Start(); err != nil {
-		return false, i18n.Errorf("start cmd.exe: %w", err)
+		return false, Spawned{}, i18n.Errorf("start cmd.exe: %w", err)
 	}
+	spawned = spawnedOf(cmd.Process.Pid)
 	holdRelay(exePath, cmd.Process.Pid)
 	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
-			return false, i18n.Errorf("cmd.exe did not exit within %s while starting %s; stopped it", waitLimit, exePath)
+			return false, Spawned{}, i18n.Errorf("cmd.exe did not exit within %s while starting %s; stopped it", waitLimit, exePath)
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return false, i18n.Errorf("cmd.exe exited with code %d while starting %s", ee.ExitCode(), exePath)
+			return false, Spawned{}, i18n.Errorf("cmd.exe exited with code %d while starting %s", ee.ExitCode(), exePath)
 		}
-		return false, i18n.Errorf("start cmd.exe: %w", err)
+		return false, Spawned{}, i18n.Errorf("start cmd.exe: %w", err)
 	}
-	return true, nil
+	return true, spawned, nil
+}
+
+// spawnedOf 读 pid 的创建时间；读不到时 Created 为 0，调用方按身份不明处理。
+func spawnedOf(pid int) Spawned {
+	s := Spawned{PID: uint32(pid)}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return s
+	}
+	defer windows.CloseHandle(h)
+	var created, exit, kernel, user windows.Filetime
+	if windows.GetProcessTimes(h, &created, &exit, &kernel, &user) == nil {
+		s.Created = uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
+	}
+	return s
 }
 
 // command 构造拉起 exePath 的命令，不启动它；viaShell 报告是否经 cmd.exe 中转。

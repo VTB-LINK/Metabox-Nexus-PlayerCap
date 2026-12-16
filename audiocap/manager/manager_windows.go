@@ -3,6 +3,7 @@
 package manager
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -418,11 +419,11 @@ func (m *Manager) reconcile() {
 	desired := desiredCaptures(procscan.Players, hasRoot, playing, m.sink.HasSubscribers)
 
 	// 4. desired → want = map[player]pid：键始终是播放器名，仅在此把播放器名映射到进程名族去
-	//    MainPIDAny 求主进程、AliveAny 复核（防 PID 复用 TOCTOU）。
+	//    RootPID 求捕获的根（coolradio 按父子关系，其余为主进程）、AliveAny 复核（防 PID 复用 TOCTOU）。
 	want := map[string]uint32{}
 	for player := range desired {
 		procs := procscan.PlayerProcesses(player)
-		pid, ok := procscan.MainPIDAny(snap, procs...)
+		pid, ok := procscan.RootPID(player, snap)
 		if !ok || !procscan.AliveAny(pid, procs...) {
 			continue // 进程刚退出 / PID 已复用 → 本轮不抓，下轮再看
 		}
@@ -925,9 +926,9 @@ func (m *Manager) teardownHelper() {
 // 常规场景；本清扫只兜底「上次主服务在赋 Job 前就崩」的窄窗残留 helper。
 //
 // 识别：同名于本 exe（helper 是同一 exe 的 --audio-capture-helper 子命令，进程名与主服务相同，
-// Toolhelp 快照只给名区分不开）且命令行含 helperFlag、且 PID≠自身。用已在依赖的 gopsutil 取
-// 命令行（不为它引 WMI 等重依赖）。管理器在主服务成功绑定端口后才起（Task 11），端口独占保证此刻
-// 不存在第二个主服务实例，故命令行含 helperFlag 的同名进程必是遗留 helper、清杀安全。
+// Toolhelp 快照只给名区分不开）且命令行含 helperFlag、且 PID≠自身，且父进程已不在。用已在依赖的
+// gopsutil 取命令行（不为它引 WMI 等重依赖）。同机可以有换 -addr 启动的另一个实例，它的 helper 父进程
+// 仍在，不得清杀（issue #300）。
 func (m *Manager) sweepOrphans() {
 	self := os.Getpid()
 	exeName := filepath.Base(m.exe)
@@ -944,7 +945,7 @@ func (m *Manager) sweepOrphans() {
 			continue
 		}
 		cmdline, err := p.Cmdline()
-		if err != nil || !strings.Contains(cmdline, helperFlag) {
+		if err != nil || !strings.Contains(cmdline, helperFlag) || !orphaned(p) {
 			continue
 		}
 		managerLog.Warn("Cleaning up leftover orphaned audio helper process pid=%d", p.Pid)
@@ -952,6 +953,28 @@ func (m *Manager) sweepOrphans() {
 			m.orphansSwept.Add(1)
 		}
 	}
+}
+
+// newProcess 即 process.NewProcess，测试替换它以模拟父进程查询失败。
+var newProcess = process.NewProcess
+
+// orphaned 报告 p 的父进程是否确已不在：PPID 对应的进程已退出，或该 PID 已被复用（复用者必晚于 p 创建）。任一项
+// 查询失败都无法确认，返回 false：宁可留下遗留 helper，也不结束另一实例正在用的。
+func orphaned(p *process.Process) bool {
+	ppid, err := p.Ppid()
+	if err != nil {
+		return false
+	}
+	parent, err := newProcess(ppid)
+	if errors.Is(err, process.ErrorProcessNotRunning) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	pct, perr := parent.CreateTime()
+	ct, err := p.CreateTime()
+	return perr == nil && err == nil && pct > ct
 }
 
 // isClosed 非阻塞判定一个 struct{} 通道是否已关闭。

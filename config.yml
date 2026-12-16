@@ -23,6 +23,7 @@ prior-player:
 # - applemusic
 # - spotify
 # - kuwo
+# - coolradio
 
 # 优先播放器暂停超过n秒，自动切换到最后一个普通播放器
 prior-player-expire: 15
@@ -99,3 +100,9 @@ kuwo-offset: -380
 # kuwo-poll: 50           # 低于 50 会被静默抬到 50
 # kuwo-idle-hide: 15      # 不写=跟随全局 per-player-idle-hide，0=关
 # kuwo-audio-normalize: false   # 不写=跟随全局 audio-normalize
+
+# COOL Radio 配置
+# coolradio-offset: 0         # 不使用：COOL Radio 只输出歌曲信息，没有歌词
+# coolradio-poll: 200         # 低于 200 会被静默抬到 200
+# coolradio-idle-hide: 15     # 不写=跟随全局 per-player-idle-hide，0=关
+# coolradio-audio-normalize: false   # 不写=跟随全局 audio-normalize

@@ -12,9 +12,12 @@ package player
 // # 它守什么、不守什么
 //
 // 两条判据，都按包（目录）算，只看非测试文件：
-//   - 调用了 NewBaseEmitter 的包（即播放器包）必须调用 LyricMatchTime；
+//   - 调用了 NewBaseEmitter 的包（即播放器包）必须调用 LyricMatchTime，豁免表 matchTimeExempt 里的除外；
 //   - player/ 的各子目录里不得对名为 offsetSec / offsetMs 的标识符或字段做加、减、取负（含 += 与 -=）。
-//     毫秒到秒的换算（float32(p.offsetMs) / 1000）是除法，不在此列。
+//     毫秒到秒的换算（float32(p.offsetMs) / 1000）是除法，不在此列。豁免的包同样适用这一条。
+//
+// 豁免表列出没有歌词行匹配的播放器包（只输出歌曲信息）。豁免的包不存在（改名、删掉）或调用了 LyricMatchTime，
+// 即报豁免过时。
 //
 // 只查有没有调用与有没有这几种形状：传给 LyricMatchTime 的位置取的是哪个读数、它的返回值有没有被拿去
 // 填对外事件的 position，查不了，靠读代码与真机（applemusic 另有 sessionoffset_test.go）。变量改了名
@@ -35,6 +38,11 @@ import (
 	"testing"
 )
 
+// matchTimeExempt 是不调用 LyricMatchTime 的播放器包（目录相对 player/）→ 理由。
+var matchTimeExempt = map[string]string{
+	"coolradio": "只输出歌曲信息、没有歌词行匹配（#297）",
+}
+
 // TestPlayersUseLyricMatchTime 全部播放器包强制：行匹配经由 LyricMatchTime，不自行对 offset 做加减。
 //
 // 变异自证（隔离的 worktree，实测）：把 player/kugou/kugou.go 的行匹配改回 `interpSec + offsetSec`
@@ -45,9 +53,13 @@ func TestPlayersUseLyricMatchTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("定位仓库根目录失败: %v", err)
 	}
-	missing, arithmetic, players, err := offsetSignProblems(filepath.Join(root, "player"))
+	missing, arithmetic, stale, players, err := offsetSignProblems(filepath.Join(root, "player"), matchTimeExempt)
 	if err != nil {
 		t.Fatalf("扫描源码失败: %v", err)
+	}
+	if len(stale) > 0 {
+		t.Errorf("以下豁免已过时（包不存在、不是播放器包，或已调用 LyricMatchTime），从 matchTimeExempt 删掉：\n  %s",
+			strings.Join(stale, "\n  "))
 	}
 	// 零命中自检：一个播放器包都认不出来时，下面的断言恒真。现有七家。
 	if players < 7 {
@@ -68,6 +80,8 @@ func TestPlayersUseLyricMatchTime(t *testing.T) {
 
 // TestOffsetSignLintCatchesKnownHoles 钉死门禁自身认得出目标形状（教训同 callback_lint_test.go：
 // 抓不住目标形状的门禁比没有门禁更糟）。
+//
+// 变异自证（实测变红）：不查豁免的包是否存在；豁免的包调用了 LyricMatchTime 不报；豁免的包不查加减。
 func TestOffsetSignLintCatchesKnownHoles(t *testing.T) {
 	const header = `package p
 import "Metabox-Nexus-PlayerCap/player"
@@ -113,22 +127,43 @@ func New() *P { return &P{BaseEmitter: player.NewBaseEmitter("p")} }
 			"p/p.go": header + matched}, false, false},
 		{"不是播放器包", map[string]string{"util/util.go": "package util\nfunc F() {}\n"}, false, false},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			for name, src := range c.files {
-				path := filepath.Join(dir, filepath.FromSlash(name))
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			missing, arithmetic, _, err := offsetSignProblems(dir)
-			if err != nil {
+	// 豁免表的夹具：q 是豁免的包；除注明者外，另放一个合规的播放器包，免得「豁免的包不存在」误报。
+	exempt := map[string]string{"q": "只输出歌曲信息"}
+	qHeader := strings.Replace(header, "package p", "package q", 1)
+	exemptCases := []struct {
+		name                       string
+		files                      map[string]string
+		missing, arithmetic, stale bool
+	}{
+		{"豁免的包没有调用", map[string]string{"q/q.go": qHeader}, false, false, false},
+		{"豁免只管表里的包", map[string]string{"q/q.go": qHeader, "p/p.go": header}, true, false, false},
+		{"豁免的包调用了", map[string]string{"q/q.go": qHeader + matched}, false, false, true},
+		{"豁免的包不存在", map[string]string{"p/p.go": header + matched}, false, false, true},
+		{"豁免的包不是播放器包", map[string]string{"q/q.go": "package q\nfunc F() {}\n", "p/p.go": header + matched}, false, false, true},
+		{"豁免的包里加减照样算", map[string]string{"q/q.go": qHeader +
+			"func (p *P) bad(pos, offsetSec float32) { _ = pos - offsetSec }\n"}, false, true, false},
+	}
+	run := func(t *testing.T, files map[string]string, ex map[string]string) (missing, arithmetic, stale []string) {
+		t.Helper()
+		dir := t.TempDir()
+		for name, src := range files {
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		missing, arithmetic, stale, _, err := offsetSignProblems(dir, ex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return missing, arithmetic, stale
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			missing, arithmetic, _ := run(t, c.files, nil)
 			if got := len(missing) > 0; got != c.missing {
 				t.Errorf("判为没有调用 LyricMatchTime = %v，期望 %v（%v）", got, c.missing, missing)
 			}
@@ -137,12 +172,27 @@ func New() *P { return &P{BaseEmitter: player.NewBaseEmitter("p")} }
 			}
 		})
 	}
+	for _, c := range exemptCases {
+		t.Run(c.name, func(t *testing.T) {
+			missing, arithmetic, stale := run(t, c.files, exempt)
+			if got := len(missing) > 0; got != c.missing {
+				t.Errorf("判为没有调用 LyricMatchTime = %v，期望 %v（%v）", got, c.missing, missing)
+			}
+			if got := len(arithmetic) > 0; got != c.arithmetic {
+				t.Errorf("判为自行加减 = %v，期望 %v（%v）", got, c.arithmetic, arithmetic)
+			}
+			if got := len(stale) > 0; got != c.stale {
+				t.Errorf("判为豁免过时 = %v，期望 %v（%v）", got, c.stale, stale)
+			}
+		})
+	}
 }
 
 // offsetSignProblems 扫 dir 下的非测试 .go 文件，按目录归包：missing 是调用了 NewBaseEmitter 却没有调用
-// LyricMatchTime 的目录（相对 dir，已排序）；arithmetic 是 dir 的各子目录里对 offsetSec / offsetMs 做
-// 加、减、取负的位置（「相对路径:行号」，已排序）；players 是调用了 NewBaseEmitter 的目录总数。
-func offsetSignProblems(dir string) (missing, arithmetic []string, players int, err error) {
+// LyricMatchTime、又不在 exempt 里的目录（相对 dir，已排序）；arithmetic 是 dir 的各子目录里对 offsetSec /
+// offsetMs 做加、减、取负的位置（「相对路径:行号」，已排序），豁免的包同样查；stale 是过时的豁免（exempt 里
+// 不是播放器包或调用了 LyricMatchTime 的目录，已排序）；players 是调用了 NewBaseEmitter 的目录总数。
+func offsetSignProblems(dir string, exempt map[string]string) (missing, arithmetic, stale []string, players int, err error) {
 	type calls struct{ newEmitter, matchTime bool }
 	pkgs := map[string]*calls{}
 	fset := token.NewFileSet()
@@ -205,14 +255,27 @@ func offsetSignProblems(dir string) (missing, arithmetic []string, players int, 
 			continue
 		}
 		players++
+		rel, _ := filepath.Rel(dir, pkg)
+		rel = filepath.ToSlash(rel)
+		if _, ok := exempt[rel]; ok {
+			if c.matchTime {
+				stale = append(stale, rel)
+			}
+			continue
+		}
 		if !c.matchTime {
-			rel, _ := filepath.Rel(dir, pkg)
 			missing = append(missing, rel)
+		}
+	}
+	for rel := range exempt {
+		if c := pkgs[filepath.Join(dir, filepath.FromSlash(rel))]; c == nil || !c.newEmitter {
+			stale = append(stale, rel)
 		}
 	}
 	sort.Strings(missing)
 	sort.Strings(arithmetic)
-	return missing, arithmetic, players, err
+	sort.Strings(stale)
+	return missing, arithmetic, stale, players, err
 }
 
 // mentionsOffset 报告加减或取负的操作数 e 是不是用户配置的 offset：名为 offsetSec / offsetMs 的标识符或

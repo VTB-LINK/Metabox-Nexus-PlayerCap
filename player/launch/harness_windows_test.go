@@ -29,6 +29,7 @@ const (
 	envMode         = "PLAYERCAP_LAUNCH_TEST_MODE"          // playercap 拉起假播放器的方式：direct / detached
 	envPlayerExe    = "PLAYERCAP_LAUNCH_TEST_PLAYER_EXE"    // playercap 要拉起的假播放器
 	envPlayerReport = "PLAYERCAP_LAUNCH_TEST_PLAYER_REPORT" // 假播放器的报告写到哪里
+	envProbe        = "PLAYERCAP_LAUNCH_TEST_ENV"           // 只设给被拉起进程的变量，假播放器照录进报告（DetachedEnv）
 )
 
 // lingerCap 是被拉起进程的存活上限。
@@ -62,6 +63,7 @@ type report struct {
 	Flags      uint32 // STARTUPINFO.dwFlags
 	ShowWindow uint16 // STARTUPINFO.wShowWindow
 	Detached   bool   // playercap：launch.Detached 的返回
+	Env        string // player：envProbe 的值
 	Err        string // playercap：拉起出错时的错误
 }
 
@@ -87,6 +89,7 @@ func rolePlayer() {
 		Cwd:        cwd,
 		Flags:      si.Flags,
 		ShowWindow: si.ShowWindow,
+		Env:        os.Getenv(envProbe),
 	})
 	if d, err := time.ParseDuration(os.Getenv(envLinger)); err == nil {
 		time.Sleep(min(d, lingerCap))

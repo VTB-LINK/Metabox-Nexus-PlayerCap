@@ -10,6 +10,7 @@ import (
 	"Metabox-Nexus-PlayerCap/i18n"
 	"Metabox-Nexus-PlayerCap/player/applemusic"
 	"Metabox-Nexus-PlayerCap/player/cloudmusic"
+	"Metabox-Nexus-PlayerCap/player/coolradio"
 	"Metabox-Nexus-PlayerCap/player/kugou"
 	"Metabox-Nexus-PlayerCap/player/kuwo"
 	"Metabox-Nexus-PlayerCap/player/qqmusic"
@@ -59,6 +60,7 @@ func TestReadmeExpectedBannerMatchesTemplate(t *testing.T) {
 		applemusic.PlayerName,
 		spotify.PlayerName,
 		kuwo.PlayerName,
+		coolradio.PlayerName,
 	}
 	reg := config.RegisteredPlayers()
 	slices.Sort(reg)

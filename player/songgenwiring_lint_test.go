@@ -1,8 +1,8 @@
 package player
 
-// 本文件只守一件事：用 BaseEmitter 代次守卫的四家播放器（wesing、cloudmusic、qqmusic、spotify），
+// 本文件只守一件事：用 BaseEmitter 代次守卫的五家播放器（wesing、cloudmusic、qqmusic、spotify、coolradio），
 // 在 Start 的会话循环里，runSession 返回之后必须先无条件调 InvalidateSongGen()，再发
-// clear_song_data（issue #118）。它不测业务逻辑，扫的是四家的源码。
+// clear_song_data（issue #118）。它不测业务逻辑，扫的是五家的源码。
 //
 // # 它守的是什么
 //
@@ -14,7 +14,7 @@ package player
 //
 // # 为什么用 AST 门禁
 //
-// 四家的 Start 要真进程或真 CDP 才能跑到会话结束，没有离线夹具（cloudmusic 的 startstatus_test.go 经桩能跑到会话结束，
+// 各家的 Start 要真进程或真 CDP 才能跑到会话结束，没有离线夹具（cloudmusic 的 startstatus_test.go 经桩能跑到会话结束，
 // 只查状态与 clear_song_data 的先后，不查作废代次）。AST 扫描不需要编译目标平台。
 //
 // # 它不守什么
@@ -35,12 +35,13 @@ import (
 	"testing"
 )
 
-// songGenPlayers 是用代次守卫的四家，相对 player/ 目录。
+// songGenPlayers 是用代次守卫的五家，相对 player/ 目录。coolradio 的封面跟随界面换图，每次换图也取新代次（#297）。
 var songGenPlayers = []string{
 	"wesing/wesing.go",
 	"cloudmusic/cloudmusic.go",
 	"qqmusic/qqmusic.go",
 	"spotify/spotify.go",
+	"coolradio/coolradio.go",
 }
 
 // callStmt 报告 s 是不是对名为 name 的方法（任意接收者）的调用语句。
@@ -164,7 +165,7 @@ func scanSessionEndSrc(t *testing.T, src string) (violations []string, found boo
 	return scanSessionEnd(fset, f)
 }
 
-// TestSessionEndInvalidatesSongGen 四家的会话结束处：先作废代次，再发 clear_song_data。
+// TestSessionEndInvalidatesSongGen 五家的会话结束处：先作废代次，再发 clear_song_data。
 //
 // 变异自证（均实测）：删掉 wesing 的 p.InvalidateSongGen() 即红；把 qqmusic 的 InvalidateSongGen
 // 挪到 Emit(EventClearSongData) 之后即红；删掉 cloudmusic 或 spotify 的该调用即红；在 wesing 的

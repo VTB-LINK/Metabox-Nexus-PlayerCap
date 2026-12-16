@@ -226,6 +226,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <li>Apple Music：版本不限定。</li>
 <li>Spotify：版本不限定（实测 1.3.6.1921、1.3.10.2586），须为官网安装版，不支持微软商店版。</li>
 <li>酷我音乐：9.6.0.0（渠道后缀不限，实测 W1、UG1），须为官网安装版，不支持微软商店版。官网下载页 <a href="https://www.kuwo.cn/down">https://www.kuwo.cn/down</a> 现提供的即为 9.6.0.0。</li>
+<li>COOL Radio：版本不限定（实测 0.5.3）。</li>
 </ul>
 </div>
 <div data-lang="en">
@@ -245,6 +246,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <li>Apple Music: any version.</li>
 <li>Spotify: any version (tested with 1.3.6.1921 and 1.3.10.2586); official installer version only, the Microsoft Store version is not supported.</li>
 <li>Kuwo Music (酷我音乐): 9.6.0.0 (any channel suffix; tested with W1 and UG1); official installer version only, the Microsoft Store version is not supported. The official download page <a href="https://www.kuwo.cn/down">https://www.kuwo.cn/down</a> currently provides 9.6.0.0.</li>
+<li>COOL Radio: any version (tested with 0.5.3).</li>
 </ul>
 </div>
 <h3><span data-lang="zh">QQ 音乐已收录的版本</span><span data-lang="en">Supported QQ Music versions</span></h3>
@@ -308,6 +310,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <tr><th>Apple Music</th><td>⚠</td><td>⚠</td><td>⚠</td><td>🚫</td><td>✔</td><td>✔</td><td>⚠</td><td>✔</td><td>✔</td><td>✔</td><td>🚫</td></tr>
 <tr><th>Spotify</th><td>🚫</td><td>✔</td><td>🚫</td><td>🚫</td><td>✔</td><td>✔</td><td>✔</td><td>✔</td><td>✔</td><td>✔</td><td>🚫</td></tr>
 <tr><th><span data-lang="zh">酷我音乐</span><span data-lang="en">Kuwo Music</span></th><td>⚠</td><td>✔</td><td>⚠</td><td>🚫</td><td>✔</td><td>✔</td><td>✔</td><td>✔</td><td>⚠</td><td>✔</td><td>🚫</td></tr>
+<tr><th>COOL Radio</th><td>🚫</td><td>🚫</td><td>🚫</td><td>🚫</td><td>✔</td><td>✔</td><td>✔</td><td>✔</td><td>🚫</td><td>✔</td><td>🚫</td></tr>
 </tbody>
 </table>
 </div>
@@ -348,12 +351,16 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <dt>Spotify</dt>
 <dd>逐字歌词 🚫：平台仅提供逐行歌词。</dd>
 <dd>翻译与音译歌词 🚫：平台不提供。</dd>
-<dd>须带调试端口等启动参数运行，详见<a href="#faq">常见问题</a>「本程序为何会重启网易云音乐、Spotify、酷我音乐」。</dd>
+<dd>须带调试端口等启动参数运行，详见<a href="#faq">常见问题</a>「本程序为何会重启网易云音乐、Spotify、酷我音乐、COOL Radio」。</dd>
 <dt>酷我音乐</dt>
 <dd>逐字歌词 ⚠：仅限带有效逐字时间的歌曲，其余为逐行。</dd>
 <dd>翻译歌词 ⚠：仅支持经实测的一种双语歌词格式，其他格式无法获取翻译。</dd>
 <dd>音译歌词 🚫：目前不提供。</dd>
 <dd>进度与跳转 ⚠：播放位置读取自酷我的内存，无法读取时本程序将酷我整体视为等待状态。</dd>
+<dt>COOL Radio</dt>
+<dd>歌词、进度与跳转 🚫：只提供歌曲信息，同 Apple Music 的电台；电台播出有剪辑，歌词时间不准。</dd>
+<dd>显示的内容与 COOL Radio 播放栏一致：有歌时为歌名、歌手与封面；没有歌时为节目名或「精彩节目」、电台名与节目封面或台标。约 256 个电台有歌名，其余电台只有电台名与节目。</dd>
+<dd>须带调试端口运行，详见<a href="#faq">常见问题</a>「本程序为何会重启网易云音乐、Spotify、酷我音乐、COOL Radio」。</dd>
 </dl>
 </details>
 </div>
@@ -394,12 +401,16 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <dt>Spotify</dt>
 <dd>Word-by-word lyrics 🚫: the platform only provides line-by-line lyrics.</dd>
 <dd>Translation and romanization 🚫: the platform has none.</dd>
-<dd>Spotify has to run with the debug port and related launch options; see "Why does this program restart NetEase Cloud Music, Spotify or Kuwo Music?" in the <a href="#faq">FAQ</a>.</dd>
+<dd>Spotify has to run with the debug port and related launch options; see "Why does this program restart NetEase Cloud Music, Spotify, Kuwo Music or COOL Radio?" in the <a href="#faq">FAQ</a>.</dd>
 <dt>Kuwo Music</dt>
 <dd>Word-by-word lyrics ⚠: only for songs with valid per-word timing; other songs fall back to line-by-line.</dd>
 <dd>Translation ⚠: only the one bilingual lyric format that has been tested; other formats give no translation.</dd>
 <dd>Romanization 🚫: not provided at present.</dd>
 <dd>Position and seeking ⚠: the position is read from Kuwo's memory; when it cannot be read, this program treats Kuwo as being in the waiting state.</dd>
+<dt>COOL Radio</dt>
+<dd>Lyrics, position and seeking 🚫: only song information is provided, as with Apple Music radio stations; broadcasts are edited, so lyric timing would not be accurate.</dd>
+<dd>What is shown matches the COOL Radio player bar: the title, artist and cover while a song is on; otherwise the programme name or 精彩节目, the station name and the programme cover or station logo. About 256 stations provide song titles; the others only have the station name and programmes.</dd>
+<dd>COOL Radio has to run with the debug port; see "Why does this program restart NetEase Cloud Music, Spotify, Kuwo Music or COOL Radio?" in the <a href="#faq">FAQ</a>.</dd>
 </dl>
 </details>
 </div>
@@ -430,7 +441,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <ul>
 <li>全民K歌、QQ 音乐、酷狗音乐、汽水音乐提供；</li>
 <li>网易云音乐仅在一字一音的歌曲（如粤语歌）上提供；</li>
-<li>Apple Music、Spotify、酷我音乐不提供。</li>
+<li>Apple Music、Spotify、酷我音乐、COOL Radio 不提供。</li>
 </ul>
 <p>日语歌词汉字上方的假名注音（振假名）：仅 QQ 音乐在平台歌词自带该注音时提供。</p>
 
@@ -462,13 +473,14 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 </ol>
 <p>Apple Music 仅有微软商店版；本程序只读取其内存，不会重启该播放器，因此不受影响。</p>
 
-<h3>本程序为何会重启网易云音乐、Spotify、酷我音乐？</h3>
+<h3>本程序为何会重启网易云音乐、Spotify、酷我音乐、COOL Radio？</h3>
 <p>本程序通过这几个播放器的调试端口取词，而调试端口只能在播放器启动时通过启动参数开启。</p>
 <p>检测到播放器未带所需参数运行时，本程序会将其关闭并带参数重新启动，正在播放的歌曲会中断。</p>
 <p>此后若用户自行关闭播放器并以常规方式重新打开，本程序会再次执行上述操作。</p>
 <ul>
 <li>网易云音乐、Spotify：若已设置开机自启，本程序会将参数补入自启项，此后经开机自启启动的播放器无需再重启。</li>
 <li>酷我音乐：仅已验证的渠道版本（W1、UG1）会被自动重启；其他渠道版本须由用户自行以启动参数 <code>--remote-debugging-port=9224</code> 启动酷我。</li>
+<li>COOL Radio：每次以常规方式打开（含开机自启）都会被重启一次；重启前在播放的，重启后自动恢复播放，未在播放的保持停止。已由其他程序开启调试端口的 COOL Radio 不会被重启，须从托盘退出后重新打开。</li>
 </ul>
 <p>酷狗音乐首次接入时，本程序会修补酷狗的文件以开启调试端口，可能弹出管理员授权提示（UAC）并重启酷狗。</p>
 <p>对于未适配的酷狗版本，本程序不会强行修改。</p>
@@ -498,7 +510,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <li>自动生成的 <code>config.yml</code> 已为多个播放器设定了各自的值，调整时应修改对应播放器的项，例如网易云音乐的 <code>cloudmusicv3-offset</code>。</li>
 </ul>
 <p>修改后重新启动本程序。</p>
-<p>各播放器在设置中的名称：全民K歌 <code>wesing</code>、网易云音乐 <code>cloudmusicv3</code>、QQ 音乐 <code>qqmusic</code>、酷狗音乐 <code>kugou</code>、汽水音乐 <code>sodamusic</code>、Apple Music <code>applemusic</code>、Spotify <code>spotify</code>、酷我音乐 <code>kuwo</code>。</p>
+<p>各播放器在设置中的名称：全民K歌 <code>wesing</code>、网易云音乐 <code>cloudmusicv3</code>、QQ 音乐 <code>qqmusic</code>、酷狗音乐 <code>kugou</code>、汽水音乐 <code>sodamusic</code>、Apple Music <code>applemusic</code>、Spotify <code>spotify</code>、酷我音乐 <code>kuwo</code>、COOL Radio <code>coolradio</code>。</p>
 
 <h3>同时运行多个播放器时显示哪一个？</h3>
 <p>默认优先显示全民K歌（设置项 <code>prior-player</code>）：</p>
@@ -542,7 +554,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <ul>
 <li>provided by WeSing, QQ Music, KuGou Music and Soda Music;</li>
 <li>NetEase Cloud Music has it only for songs with one syllable per character (such as Cantonese songs);</li>
-<li>Apple Music, Spotify and Kuwo Music do not have it.</li>
+<li>Apple Music, Spotify, Kuwo Music and COOL Radio do not have it.</li>
 </ul>
 <p>Furigana (kana readings above kanji in Japanese lyrics): provided by QQ Music only, for songs whose platform lyrics include them.</p>
 
@@ -574,13 +586,14 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 </ol>
 <p>Apple Music only exists as a Microsoft Store app; this program only reads from it and never restarts it, so it is not affected.</p>
 
-<h3>Why does this program restart NetEase Cloud Music, Spotify or Kuwo Music?</h3>
+<h3>Why does this program restart NetEase Cloud Music, Spotify, Kuwo Music or COOL Radio?</h3>
 <p>This program reads lyrics from these players through their debug port, which can only be opened with launch options when the player starts.</p>
 <p>When it finds one of them running without the required options, this program closes it and opens it again with the options, which interrupts the song that is playing.</p>
 <p>If the player is later closed and reopened without these options, the same restart is performed again.</p>
 <ul>
 <li>NetEase Cloud Music and Spotify: if the player is set to start with Windows, this program adds the options to that startup entry, so the player no longer needs a restart when it starts that way.</li>
 <li>Kuwo Music: only the verified channel builds (W1, UG1) are restarted automatically; other builds must be started by yourself with the launch option <code>--remote-debugging-port=9224</code>.</li>
+<li>COOL Radio: it is restarted once every time it is opened normally (including when it starts with Windows). If it was playing before the restart, playback resumes automatically afterwards; otherwise it stays stopped. A COOL Radio whose debug port was opened by another program is not restarted; quit it from the tray and open it again.</li>
 </ul>
 <p>When KuGou Music is connected for the first time, this program patches a KuGou file to open its debug port; this may show an administrator prompt (UAC) and restarts KuGou.</p>
 <p>KuGou versions that have not been adapted are never modified.</p>
@@ -610,7 +623,7 @@ The online v3 is a frozen copy of the 3.x pages. It takes the same parameters as
 <li>The generated <code>config.yml</code> already sets values for several players, so change the entry for the player in question, for example <code>cloudmusicv3-offset</code> for NetEase Cloud Music.</li>
 </ul>
 <p>Restart this program afterwards.</p>
-<p>Player names in the settings: WeSing <code>wesing</code>, NetEase Cloud Music <code>cloudmusicv3</code>, QQ Music <code>qqmusic</code>, KuGou Music <code>kugou</code>, Soda Music <code>sodamusic</code>, Apple Music <code>applemusic</code>, Spotify <code>spotify</code>, Kuwo Music <code>kuwo</code>.</p>
+<p>Player names in the settings: WeSing <code>wesing</code>, NetEase Cloud Music <code>cloudmusicv3</code>, QQ Music <code>qqmusic</code>, KuGou Music <code>kugou</code>, Soda Music <code>sodamusic</code>, Apple Music <code>applemusic</code>, Spotify <code>spotify</code>, Kuwo Music <code>kuwo</code>, COOL Radio <code>coolradio</code>.</p>
 
 <h3>Several players are open. Which one is shown?</h3>
 <p>By default WeSing has priority (setting <code>prior-player</code>):</p>

@@ -103,10 +103,26 @@ func TestCoverDataURIWithOutcomeClassification(t *testing.T) {
 	})
 
 	t.Run("超尺寸走 dimension_out_of_range", func(t *testing.T) {
-		raw := withSOFSize(t, photoJPEG(t, 16, 16), 3201, 3201)
+		raw := withSOFSize(t, photoJPEG(t, 16, 16), 8193, 8193)
 		uri, out := CoverDataURIWithOutcome("Test", raw, "image/jpeg")
 		if uri == "" || out.Action != CoverActionFallbackRaw || out.FallbackReason != "dimension_out_of_range" {
 			t.Fatalf("got len(uri)=%d out=%+v", len(uri), out)
+		}
+	})
+
+	t.Run("估算内存超预算走 memory_budget_exceeded", func(t *testing.T) {
+		raw := progressive420(8192, 8192)
+		uri, out := CoverDataURIWithOutcome("Test", raw, "image/jpeg")
+		if uri == "" || out.Action != CoverActionFallbackRaw || out.FallbackReason != "memory_budget_exceeded" {
+			t.Fatalf("got len(uri)=%d out=%+v", len(uri), out)
+		}
+	})
+
+	t.Run("800x800 带透明的 webp 原样放行走 passthrough_800", func(t *testing.T) {
+		raw := readTestdata(t, "lossless-alpha-800.webp")
+		uri, out := CoverDataURIWithOutcome("Test", raw, "image/png")
+		if !strings.HasPrefix(uri, "data:image/webp;base64,") || out.Action != CoverActionPassthrough800 || out.FallbackReason != "" {
+			t.Fatalf("got uri 前缀 %q out=%+v", uri[:min(len(uri), 30)], out)
 		}
 	})
 

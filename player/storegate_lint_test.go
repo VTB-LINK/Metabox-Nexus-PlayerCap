@@ -64,6 +64,11 @@ var storeGateSites = map[string]map[string][]gateMatcher{
 	"kuwo/watchdog/watchdog.go": {
 		"ensure": {{fun: "m.ops.stop"}, {fun: "m.ops.start"}},
 	},
+	// COOL Radio：ensure 判定后调 restart；restart 在计划的句柄上结束进程、拉起宿主，门禁对计划里每一个进程（#297）。
+	"coolradio/watchdog/watchdog.go": {
+		"ensure":  {{fun: "m.restart"}},
+		"restart": {{fun: "m.ops.terminate"}, {fun: "m.ops.launch"}},
+	},
 	"kugou/watchdog/watchdog.go": {
 		"ensurePatched": {{fun: "launchElevatedHelper"}, {fun: "killAndPatch"}, {fun: "launchKuGou"}},
 		"killAndPatch":  {{fun: "kill"}},
@@ -85,6 +90,7 @@ var storeGateSites = map[string]map[string][]gateMatcher{
 // shimInjectLoop 的循环之外（只核验一次）；把网易云 watchdog 的 gateAll 改名为不以 gate 开头的名字。酷狗
 // ensurePatched（EnsurePatched 与 EnsurePatchedNoElevate 的实体）有两处门禁，只删开头那处本门禁不红（另一处仍在侵入
 // 调用之前），它先于「CDP 已可用」的早退由 kugou/watchdog 的 TestEnsurePatchedGateFirst 守；两处都删即红。
+// coolradio 的 restart 删掉 gatePlan、ensure 删掉 gateHosts，均实测变红（#297）。
 func TestStoreGateBeforeInvasiveCalls(t *testing.T) {
 	root, err := repoRoot()
 	if err != nil {

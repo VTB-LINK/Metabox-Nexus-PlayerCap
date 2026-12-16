@@ -107,15 +107,17 @@ var p4ErrMessages = map[string]string{
 	"KuGou process has exited":                                                                                      "酷狗进程已退出",
 
 	// —— 封面规范化（player/covernormalize.go）——
-	"cannot read the image header: %v":                               "读不出图片头: %v",
-	"unsupported image format %q":                                    "图片格式 %q 不在支持之列",
-	"image size %dx%d is outside 1-%d":                               "图片尺寸 %dx%d 超出 1～%d",
-	"CMYK JPEG is not re-encoded":                                    "CMYK JPEG 不重编码",
-	"image decode failed: %v":                                        "图片解码失败: %v",
-	"JPEG encode failed: %v":                                         "JPEG 编码失败: %v",
-	"cannot locate the JPEG frame header":                            "找不到 JPEG 帧头",
-	"progressive JPEG has %d scans (limit %d)":                       "渐进式 JPEG 有 %d 个扫描（上限 %d）",
-	"sequential JPEG scans cover %d components but the frame has %d": "顺序式 JPEG 的各扫描共含 %d 个分量，帧只有 %d 个",
+	"cannot read the image header: %v":                                             "读不出图片头: %v",
+	"unsupported image format %q":                                                  "图片格式 %q 不在支持之列",
+	"image size %dx%d is outside 1-%d":                                             "图片尺寸 %dx%d 超出 1～%d",
+	"CMYK JPEG is not re-encoded":                                                  "CMYK JPEG 不重编码",
+	"image decode failed: %v":                                                      "图片解码失败: %v",
+	"JPEG encode failed: %v":                                                       "JPEG 编码失败: %v",
+	"PNG encode failed: %v":                                                        "PNG 编码失败: %v",
+	"cannot locate the JPEG frame header":                                          "找不到 JPEG 帧头",
+	"progressive JPEG has %d scans (limit %d)":                                     "渐进式 JPEG 有 %d 个扫描（上限 %d）",
+	"sequential JPEG scans cover %d components but the frame has %d":               "顺序式 JPEG 的各扫描共含 %d 个分量，帧只有 %d 个",
+	"image %dx%d would need an estimated %d MB to decode and resize (limit %d MB)": "图片 %dx%d 解码与缩放估计需要 %d MB 内存（上限 %d MB）",
 
 	// —— spotify：CDP、歌词请求、watchdog ——
 	"failed to read /json/list: %w":                                           "读取 /json/list 失败: %w",

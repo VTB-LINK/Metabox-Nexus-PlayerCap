@@ -12,12 +12,12 @@ import (
 	"Metabox-Nexus-PlayerCap/player"
 )
 
-// TestServiceStatusPlayerRunning 八个播放器各置一种状态，按注册顺序断言 player_running 与 player_status；
+// TestServiceStatusPlayerRunning 九个播放器各置一种状态（状态共八种，按序循环），按注册顺序断言 player_running 与 player_status；
 // 再把状态整体轮换一位做一遍，免得哪个名字恰好配上了期望的状态。
 //
 // 变异自证（实测变红）：判据改回排除 standby（`st != "standby"` 加回去）；判据漏掉 waiting_process 的排除。
 func TestServiceStatusPlayerRunning(t *testing.T) {
-	names := []string{"wesing", "cloudmusicv3", "qqmusic", "kugou", "sodamusic", "applemusic", "spotify", "kuwo"}
+	names := []string{"wesing", "cloudmusicv3", "qqmusic", "kugou", "sodamusic", "applemusic", "spotify", "kuwo", "coolradio"}
 	statuses := []string{"offline", "waiting_process", "standby", "waiting_song", "playing", "paused", "error", "loading"}
 	counted := map[string]bool{"standby": true, "waiting_song": true, "playing": true, "paused": true, "error": true, "loading": true}
 

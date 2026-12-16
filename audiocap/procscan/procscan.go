@@ -77,3 +77,33 @@ func MainPIDAny(procs []Proc, names ...string) (uint32, bool) {
 func MainPID(procs []Proc, name string) (uint32, bool) {
 	return MainPIDAny(procs, name)
 }
+
+// ChildRootPID 在 procs 里找映像名为 child、父进程是某个映像名为 parent 的进程的进程（名字不分大小写），恰好一个时
+// 返回它：出声的进程是宿主的子进程而不是宿主进程族的一员时，以它为捕获的根（COOL Radio：宿主 cool-radio.exe，
+// 根为它的 WebView2 浏览器进程，设计 doc/design/coolradio-297-design.md 第 5 节）。零个或多个都不捕获。
+//
+// 只比父进程号，不读命令行、不比创建时间（快照不带创建时间）：误配只影响捕获，不结束任何进程。宿主刚启动、浏览器
+// 进程还没起来时，父进程号恰与宿主 PID 相同的遗留进程可能被认作根，下一轮浏览器进程起来后候选成为两个即停。
+// 不能对 child 用 MainPIDAny：它会在本机全部 WebView2 程序的进程族里挑一个。
+func ChildRootPID(procs []Proc, parent, child string) (uint32, bool) {
+	if parent == "" || child == "" {
+		return 0, false
+	}
+	parents := map[uint32]bool{}
+	for _, p := range procs {
+		if strings.EqualFold(p.Name, parent) {
+			parents[p.PID] = true
+		}
+	}
+	var root uint32
+	n := 0
+	for _, p := range procs {
+		if strings.EqualFold(p.Name, child) && parents[p.PPID] {
+			root, n = p.PID, n+1
+		}
+	}
+	if n != 1 {
+		return 0, false
+	}
+	return root, true
+}

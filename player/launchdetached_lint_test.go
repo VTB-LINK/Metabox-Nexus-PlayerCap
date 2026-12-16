@@ -13,9 +13,9 @@ package player
 //  (a) 扫 player/ 下的非测试 .go（player/launch 自身除外），exec.Command / exec.CommandContext 的结果被 .Start() 的写法即红：
 //      链式调用，以及同一个顶层声明里先赋给变量或字段（:=、=、var）、再对它 .Start()。.Run() / .Output() 不管
 //      （taskkill、tasklist、spotify_cli 是等它结束的一次性命令，不留在进程树里）。
-//  (b) 四个已知拉起点（cloudmusic 的 EnsureDebugMode、spotify 的 startDetached、kugou 的 launchKuGou、kuwo 的 startExact）必须调用
-//      launch.Detached（直接调用，或经同一文件里初始化为 launch.Detached 的包级变量调用，即 spotify 供测试替换的
-//      detachFn），且四处各有一条逐字相同的 Warn（退回直接启动时打的那条）。
+//  (b) 五个已知拉起点（cloudmusic 的 EnsureDebugMode、spotify 的 startDetached、kugou 的 launchKuGou、kuwo 的 startExact、
+//      coolradio 的 startHost）必须调用 launch.Detached 或 launch.DetachedEnv（直接调用，或经同一文件里初始化为二者之一的
+//      包级变量调用，即 spotify 供测试替换的 detachFn），且各处有一条逐字相同的 Warn（退回直接启动时打的那条）。
 //
 // 盲区：只认 os/exec 的这两个构造函数与 .Start() 这个名字；os.StartProcess、syscall / windows 的 CreateProcess、
 // ShellExecute、exec.Cmd 字面量、跨顶层声明传递的 *exec.Cmd 都查不出；不做类型解析。player/ 之外不扫（audiocap 的
@@ -34,12 +34,13 @@ import (
 	"testing"
 )
 
-// launchPoints 是四个已知的播放器拉起点：相对 player/ 的文件 → 必须调用 launch.Detached 的函数名。
+// launchPoints 是五个已知的播放器拉起点：相对 player/ 的文件 → 必须调用 launch.Detached 或 launch.DetachedEnv 的函数名。
 var launchPoints = map[string]string{
-	"cloudmusic/watchdog/process.go":   "EnsureDebugMode",
-	"spotify/watchdog/watchdog.go":     "startDetached",
-	"kugou/watchdog/watchdog.go":       "launchKuGou",
-	"kuwo/watchdog/process_windows.go": "startExact",
+	"cloudmusic/watchdog/process.go":        "EnsureDebugMode",
+	"spotify/watchdog/watchdog.go":          "startDetached",
+	"kugou/watchdog/watchdog.go":            "launchKuGou",
+	"kuwo/watchdog/process_windows.go":      "startExact",
+	"coolradio/watchdog/process_windows.go": "startHost",
 }
 
 // TestPlayersNeverStartDirectly 是门禁 (a)。
@@ -65,7 +66,8 @@ func TestPlayersNeverStartDirectly(t *testing.T) {
 
 // TestKnownLaunchPointsUseDetached 是门禁 (b)。它同时是 (a) 的零命中自检：扫描若失效、一个拉起点都认不出，这里红。
 //
-// 变异自证（实测）：cloudmusic 的 EnsureDebugMode 不再调用 launch.Detached、kugou 那条 Warn 改动一个字，均红。
+// 变异自证（实测）：cloudmusic 的 EnsureDebugMode 不再调用 launch.Detached、kugou 那条 Warn 改动一个字，均红；coolradio 的
+// startHost 经的包级变量不再初始化为 launch.DetachedEnv、那条 Warn 改动一个字，判定不认 DetachedEnv，均红（#297）。
 func TestKnownLaunchPointsUseDetached(t *testing.T) {
 	root, err := repoRoot()
 	if err != nil {
@@ -174,6 +176,10 @@ func other() { launch.Detached("x", nil, "") }`)}, true},
 			`func B() { d, _ := l.Detached("x", nil, ""); if !d { ` + warn + ` } }`}, false},
 		{"经初始化为 launch.Detached 的包级变量调用", map[string]string{"a/a.go": ok("A"), "b/b.go": file(`var detachFn = launch.Detached
 func B() { d, _ := detachFn("x", nil, ""); if !d { ` + warn + ` } }`)}, false},
+		{"调用 DetachedEnv", map[string]string{"a/a.go": ok("A"), "b/b.go": file(`func B() { d, _, _ := launch.DetachedEnv("x", nil, "", nil); if !d { ` + warn + ` } }`)}, false},
+		{"经初始化为 launch.DetachedEnv 的包级变量调用", map[string]string{"a/a.go": ok("A"), "b/b.go": file(`var detachEnvFn = launch.DetachedEnv
+func B() { d, _, _ := detachEnvFn("x", nil, "", nil); if !d { ` + warn + ` } }`)}, false},
+		{"调用名字相近的别的函数", map[string]string{"a/a.go": ok("A"), "b/b.go": file(`func B() { d, _ := launch.DetachedX("x", nil, ""); if !d { ` + warn + ` } }`)}, true},
 		{"经初始化为别的函数的包级变量调用", map[string]string{"a/a.go": ok("A"), "b/b.go": file(`var detachFn = other
 func other(string, []string, string) (bool, error) { return true, nil }
 func B() { d, _ := detachFn("x", nil, ""); if !d { ` + warn + ` } }`)}, true},
@@ -306,7 +312,7 @@ func checkLaunchPoints(dir string, points map[string]string) []string {
 				return false
 			}
 			x, ok := sel.X.(*ast.Ident)
-			return ok && launchName != "" && x.Name == launchName && sel.Sel.Name == "Detached"
+			return ok && launchName != "" && x.Name == launchName && (sel.Sel.Name == "Detached" || sel.Sel.Name == "DetachedEnv")
 		}
 		// 包级变量初始化为 launch.Detached 的（spotify 的 detachFn，供测试替换），经它调用也算。
 		seams := map[string]bool{}
@@ -373,7 +379,7 @@ func checkLaunchPoints(dir string, points map[string]string) []string {
 		}
 	}
 	if len(common) == 0 {
-		problems = append(problems, "各拉起点之间没有一条逐字相同的 Warn（退回直接启动时打的那条须三处一致）")
+		problems = append(problems, "各拉起点之间没有一条逐字相同的 Warn（退回直接启动时打的那条须各处一致）")
 	}
 	return problems
 }

@@ -54,6 +54,8 @@ var procSetConsoleCtrlHandler = windows.NewLazySystemDLL("kernel32.dll").NewProc
 //	ready  往 stdout 打印 ready 后长睡；没有 signal.Notify，控制台事件按系统默认处理
 //	ctrl   在自己的（隐藏的）控制台里启动一个 ready 子进程，向它发 AUDIOCAP_FAKE_EVENT（c 或 break），
 //	       打印它的退出码；自己接住中断，不被同一事件结束
+//	orphan 从 stdin 读到一行后，以命令行含 helperFlag 的方式启动一个 sleep 子进程，打印其 PID 后退出，留下
+//	       父进程已不在的 helper（先等一行，测试把它赋入 Job 之后子进程才起，随之进同一个 Job）
 func fakeHelperMain(role string) {
 	switch role {
 	case "exit":
@@ -77,6 +79,17 @@ func fakeHelperMain(role string) {
 		os.Exit(97)
 	case "ctrl":
 		fakeCtrlRelay(os.Getenv("AUDIOCAP_FAKE_EVENT"))
+	case "orphan":
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			os.Exit(94)
+		}
+		child := exec.Command(os.Args[0], helperFlag)
+		child.Env = append(os.Environ(), fakeHelperEnv+"=sleep")
+		if err := child.Start(); err != nil {
+			os.Exit(95)
+		}
+		fmt.Println(child.Process.Pid)
+		os.Exit(0)
 	}
 	os.Exit(96)
 }

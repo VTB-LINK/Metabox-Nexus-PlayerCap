@@ -51,7 +51,7 @@ func TestSessionCoverWithAnnounce(t *testing.T) {
 	}
 }
 
-// 存储里是一张真实的 1200² JPEG：缩放落地后补发的 cover_base64 是规范化之后的 800×800 JPEG（issue #101），
+// 存储里是一张真实的 1200² JPEG：缩放落地后补发的 cover_base64 是规范化之后的 800×800 PNG（issue #101、#299），
 // 缩放走真的 player.CoverDataURI、在独立 goroutine 里（issue #110）。之后存储在新地址重建、图不变：盯梢发现、
 // 全扫重认，不重复补发、也不重新缩放——换图判定按原始字节的哈希，与规范化之后的字节无关。（其余用例的封面是
 // 假字节，规范化原样退回。）
@@ -79,16 +79,16 @@ func TestSessionCoverNormalizedTo800(t *testing.T) {
 	if len(si) != 2 || si[0].CoverBase64 != "" {
 		t.Fatalf("应先发一条不带图的宣告、缩放落地后补一条，got %d 条", len(si))
 	}
-	b64, ok := strings.CutPrefix(si[1].CoverBase64, "data:image/jpeg;base64,")
+	b64, ok := strings.CutPrefix(si[1].CoverBase64, "data:image/png;base64,")
 	if !ok {
-		t.Fatalf("cover_base64 应是 image/jpeg 的 data URI，got 前缀 %q", si[1].CoverBase64[:min(len(si[1].CoverBase64), 30)])
+		t.Fatalf("cover_base64 应是 image/png 的 data URI，got 前缀 %q", si[1].CoverBase64[:min(len(si[1].CoverBase64), 30)])
 	}
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg, format, err := image.DecodeConfig(bytes.NewReader(raw)); err != nil || format != "jpeg" || cfg.Width != 800 || cfg.Height != 800 {
-		t.Fatalf("宣告的封面应为 800×800 的 JPEG，got %s %dx%d %v", format, cfg.Width, cfg.Height, err)
+	if cfg, format, err := image.DecodeConfig(bytes.NewReader(raw)); err != nil || format != "png" || cfg.Width != 800 || cfg.Height != 800 {
+		t.Fatalf("宣告的封面应为 800×800 的 PNG，got %s %dx%d %v", format, cfg.Width, cfg.Height, err)
 	}
 
 	from, scans, jobs := h.mark(), h.f.scans, h.s.coverSeq

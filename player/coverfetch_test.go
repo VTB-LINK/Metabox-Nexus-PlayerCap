@@ -41,7 +41,7 @@ func coverServer(t *testing.T, files map[string][2]string) (*httptest.Server, *a
 	return srv, &hits
 }
 
-// 经 FetchCoverBase64 下载的封面被规范化：640² 放大到 800²；800² 原字节放行；800² PNG 按格式标 image/png；
+// 经 FetchCoverBase64 下载的封面被规范化：640² 放大到 800² 的 PNG；800² 原字节放行；800² PNG 按格式标 image/png；
 // 非图片字节原样、MIME 沿用 Content-Type；超过 5MB 的不发 base64。
 //
 // 变异自证：FetchCoverBase64 末尾改回直接 base64 的旧写法，640² 那一步即红；规范化原样退回时把 MIME 写死成
@@ -73,8 +73,8 @@ func TestFetchCoverBase64Normalizes(t *testing.T) {
 		return mime, raw
 	}
 
-	if mime, raw := fetch("/640.jpg"); mime != "image/jpeg" {
-		t.Fatalf("640²: MIME 应为 image/jpeg，got %q", mime)
+	if mime, raw := fetch("/640.jpg"); mime != "image/png" {
+		t.Fatalf("640²: MIME 应为 image/png，got %q", mime)
 	} else if _, w, h := decodeSize(t, raw); w != 800 || h != 800 {
 		t.Fatalf("640² 应放大到 800×800，got %dx%d", w, h)
 	}
@@ -609,6 +609,29 @@ func TestFetchCoverBase64FlushesBeforeNormalize(t *testing.T) {
 	fetched, warn := strings.Index(logOut, "cover fetched"), strings.Index(logOut, "[Cover] [!]")
 	if fetched < 0 || warn < 0 || fetched > warn {
 		t.Fatalf("cover fetched 应在规范化警告之前，got %q", logOut)
+	}
+}
+
+// 经下载得到的超大封面（单边超过 3200），解码前那条警告以封面地址结尾（issue #299）；原样退回的那条同样带地址。
+//
+// 变异自证：FetchCoverBase64 交给规范化时不带地址（传空串），红；不调用解码前的回调、警告不带地址，同样红。
+func TestFetchCoverBase64WarnsWithURL(t *testing.T) {
+	orig := newCoverClient
+	newCoverClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
+	t.Cleanup(func() { newCoverClient = orig })
+	srv, _ := coverServer(t, map[string][2]string{
+		"/wide.jpg": {"image/jpeg", string(photoJPEG(t, 3201, 10))},
+		"/huge.jpg": {"image/jpeg", string(photoJPEG(t, 8193, 10))},
+	})
+	for _, path := range []string{"/wide.jpg", "/huge.jpg"} {
+		buf := captureCoverLog(t)
+		if got := FetchCoverBase64("Test", srv.URL+path, 5*time.Second); !strings.HasPrefix(got, "data:image/") {
+			t.Fatalf("%s: 应返回 data URI，got %q", path, got[:min(len(got), 40)])
+		}
+		warns := logLines(buf.String(), "[Cover] [!]")
+		if len(warns) != 1 || !strings.HasSuffix(warns[0], ": "+srv.URL+path) {
+			t.Fatalf("%s: 应有一条以地址结尾的警告，got %q", path, warns)
+		}
 	}
 }
 

@@ -10,12 +10,12 @@ import (
 	"testing"
 )
 
-// TestPlayerProcessMapping 守护「播放器名 ↔ 进程名」单一真源：Players 各家齐备、与 PlayerProcess
+// TestPlayerProcessMapping 守护「播放器名 ↔ 进程名」单一真源：Players 九家齐备、与 PlayerProcess
 // 一一对应，且映射值锁死。若某 player 改名而漏改此处，literal 断言即失败。
 // windows 门控：PlayerProcess/Players 依赖 windows-only 的 player 包常量；CI（linux）不跑此测试。
 func TestPlayerProcessMapping(t *testing.T) {
-	if len(Players) != 8 {
-		t.Fatalf("len(Players) = %d, want 8", len(Players))
+	if len(Players) != 9 {
+		t.Fatalf("len(Players) = %d, want 9", len(Players))
 	}
 	if len(PlayerProcess) != len(Players) {
 		t.Errorf("PlayerProcess 有 %d 项，Players 有 %d 项，应一一对应", len(PlayerProcess), len(Players))
@@ -35,6 +35,7 @@ func TestPlayerProcessMapping(t *testing.T) {
 		"applemusic":   "AMPLibraryAgent.exe",
 		"spotify":      "Spotify.exe",
 		"kuwo":         "kwmusic.exe",
+		"coolradio":    "msedgewebview2.exe",
 	}
 	for player, proc := range want {
 		if got := PlayerProcess[player]; got != proc {
@@ -53,6 +54,7 @@ func TestPlayerProcesses(t *testing.T) {
 		"applemusic":   {"AMPLibraryAgent.exe"},
 		"spotify":      {"Spotify.exe"},
 		"kuwo":         {"kwmusic.exe"},
+		"coolradio":    {"msedgewebview2.exe"},
 	}
 	for player, expected := range want {
 		got := PlayerProcesses(player)
@@ -108,5 +110,38 @@ func TestAliveAny(t *testing.T) {
 	}
 	if AliveAny(^uint32(0), selfName) {
 		t.Fatalf("AliveAny(不存在PID, %q) = true, want false", selfName)
+	}
+}
+
+// TestRootPID 第 55～57 条：coolradio 以宿主唯一的 WebView2 浏览器进程为根；其余八家与 MainPIDAny 的结果相同。
+//
+// 变异自证（go test -overlay 换入改过的 names_windows.go，实测变红）：RootPID 对 coolradio 也走 MainPIDAny。
+func TestRootPID(t *testing.T) {
+	snap := []Proc{
+		{PID: 4, Name: "System"},
+		{PID: 50, Name: "msedgewebview2.exe", PPID: 900}, // 别的程序的 WebView2，PID 更小
+		{PID: 900, Name: "ms-teams.exe", PPID: 4},
+		{PID: 100, Name: "cool-radio.exe", PPID: 4},
+		{PID: 200, Name: "msedgewebview2.exe", PPID: 100},
+		{PID: 300, Name: "msedgewebview2.exe", PPID: 200},
+		{PID: 400, Name: "kwmusic.exe", PPID: 4},
+		{PID: 410, Name: "kwmusic.exe", PPID: 400},
+		{PID: 500, Name: "HD_KuGou.exe", PPID: 4},
+		{PID: 510, Name: "KuGou.exe", PPID: 500},
+	}
+	if got, ok := RootPID("coolradio", snap); !ok || got != 200 {
+		t.Errorf("RootPID(coolradio) = (%d, %v)，期望 (200, true)", got, ok)
+	}
+	for _, p := range Players {
+		if p == "coolradio" {
+			continue
+		}
+		wantPID, wantOK := MainPIDAny(snap, PlayerProcesses(p)...)
+		if got, ok := RootPID(p, snap); got != wantPID || ok != wantOK {
+			t.Errorf("RootPID(%s) = (%d, %v)，期望与 MainPIDAny 相同 (%d, %v)", p, got, ok, wantPID, wantOK)
+		}
+	}
+	if got, ok := RootPID("kuwo", snap); !ok || got != 400 {
+		t.Errorf("RootPID(kuwo) = (%d, %v)", got, ok)
 	}
 }

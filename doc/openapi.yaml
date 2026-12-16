@@ -5,7 +5,7 @@ info:
   description: |
     VTB-TOOLS Metabox-Nexus-PlayerCap 多播放器歌词捕获服务 API。除 JSON 接口外另有两条二进制 WebSocket 通道：音频波形 `/audio-ws`（帧格式见该接口）与网易云特效镜像 `/cloudmusicv3/effect-ws`（二进制 JPEG 帧加 JSON 文本状态，本文档未单列接口）。
 
-    **多播放器架构：** HTTP 响应与 `/ws`、`/{player}/ws`、SSE 的 JSON 事件均包含 `player` 字段，标识数据来源的播放器；音频波形帧内携带 `player`。当前八家：`"wesing"`（全民K歌）、`"cloudmusicv3"`（网易云音乐 v3）、`"qqmusic"`（QQ 音乐）、`"kugou"`（酷狗音乐）、`"sodamusic"`（汽水音乐）、`"applemusic"`（Apple Music for Windows）、`"spotify"`（Spotify）、`"kuwo"`（酷我音乐）。**八家的能力不一致**，逐字与翻译的差异见各字段说明。
+    **多播放器架构：** HTTP 响应与 `/ws`、`/{player}/ws`、SSE 的 JSON 事件均包含 `player` 字段，标识数据来源的播放器；音频波形帧内携带 `player`。当前九家：`"wesing"`（全民K歌）、`"cloudmusicv3"`（网易云音乐 v3）、`"qqmusic"`（QQ 音乐）、`"kugou"`（酷狗音乐）、`"sodamusic"`（汽水音乐）、`"applemusic"`（Apple Music for Windows）、`"spotify"`（Spotify）、`"kuwo"`（酷我音乐）、`"coolradio"`（COOL Radio）。**各家的能力不一致**，逐字与翻译的差异见各字段说明。
 
     **酷我接入边界：** `kuwo` 经 CDP 9224 读取元数据与状态；读取对 9.6.0.0 的任意渠道后缀放行（桥版本与页面目录后缀须一致）。高频毫秒位置来自 KwService 的 PlayerCore，按结构匹配（解析导出表定位单例、读位置函数须是该单例虚表的虚方法）加原生音频后端，不再钉死时间戳；未知结构、权限不足或身份不一致时降级，不回退四秒快照，播放满 20 秒而这首歌的核心位置从未变化时也降级（暂停清零，位置动过一次后不再检查）。拖动后核心位置领先实际出声的部分（实测最多约 300 ms）已按解码时间戳从 `position` 中扣除，只对代码指纹已知的播放插件（当前 9.6.0.0_UG1）生效，其他构建不扣除。受控重启只对白名单内构建（当前 W1、UG1 的 EXE 哈希）放行以开启端口，每个酷我进程至多一次，重启拉起的实例确认开启端口之前不再重启，它未经确认即退出则本次服务不再自动重启；白名单外需手动带 --remote-debugging-port=9224 启动；不改注册表或 DLL。逐字仅采用有效 lrcx 时间头，无头/坏头降级逐行；翻译支持已实测的 `[ml:1.0]` 双语 lrcx，按相邻原文与下一时间戳配对为 sub_text；未知格式不猜测。音译为空。封面按 RID 异步获取并统一为 800×800。音频按 kwmusic.exe 及其 KwService.exe 子进程树捕获，已在 9.6.0.0_UG1 真机核对 RMS 非零。
 
@@ -79,7 +79,7 @@ paths:
 
         **capabilities 说明：**
         - 后端行为的能力判据，供前端按字段探测；旧版本无此字段
-        - `"init_position_live"` - 连接补发与 HTTP `all_lyrics` / `lyric_update` 快照中的 `position` / `progress` 已外推到发送时刻（状态为 `playing` 时按经过时间外推、钳到 `duration`，其余状态为最后记录的值）。无此项时补发的是最近一次缓存值，可能落后，宜等第一条实时事件再校准
+        - `"init_position_live"` - 连接补发与 HTTP `all_lyrics` / `lyric_update` 快照中的 `position` / `progress` 已外推到发送时刻（状态为 `playing` 时按经过时间外推、钳到 `duration`，`duration` 为 0 的（applemusic 不可定位的电台流、coolradio）不钳、从宣告起外推，其余状态为最后记录的值）。无此项时补发的是最近一次缓存值，可能落后，宜等第一条实时事件再校准
 
         **config_sources 说明：**
         - 实际生效的配置来源列表。成功加载 `config.yml` 时其值为 `config.yml`（「内置默认」已被它取代、不再出现在列表中）；`config.yml` 读取或 YAML 解析失败时仍为「内置默认」；命令行覆盖了任何键时追加「命令行参数」。为未设键兜底的内置默认不体现在此列表
@@ -88,7 +88,7 @@ paths:
         **config 与 config_effective 说明：**
         - 两者键集合与顺序相同：全局键 `addr`、`offset`、`poll`、`prior-player`、`prior-player-expire`、`per-player-idle-hide`、`audio-normalize`、`audio-normalize-target`、`audio-normalize-max-gain`、`audio-frame-rate`、`song-info-keep-first`、`cloudmusicv3-effect-strategy`，随后每个播放器（按 `player_support` 顺序）`<player>-offset`、`<player>-poll`、`<player>-idle-hide`、`<player>-audio-normalize`
         - `config` 为配置写下的值：按「播放器覆盖 → 全局 → 内置默认」解析继承，不做钳制或纠正。越界的数值与非法的 `cloudmusicv3-effect-strategy` 字符串按原值回显；类型错误等解析不出值的键视同未设置
-        - `config_effective` 为运行时实际生效的值，计入配置层钳制（`poll` 与 `<player>-poll` 钳到 [10,2000]，`audio-normalize-target` 钳到 [-60,0]，`audio-normalize-max-gain` 钳到 [0,45]，`audio-frame-rate` 钳到 [15,60]）、非法值回退、播放器层轮询下限（`cloudmusicv3` 低于 50 抬到 100，`qqmusic` 低于 30 抬到 50，`sodamusic` 低于 200 抬到 200，`applemusic` 低于 50 抬到 50，`spotify` 低于 200 抬到 200，`kuwo` 低于 50 抬到 50）与 Windows 11 下 `park` 强制改为 `fadeout`
+        - `config_effective` 为运行时实际生效的值，计入配置层钳制（`poll` 与 `<player>-poll` 钳到 [10,2000]，`audio-normalize-target` 钳到 [-60,0]，`audio-normalize-max-gain` 钳到 [0,45]，`audio-frame-rate` 钳到 [15,60]）、非法值回退、播放器层轮询下限（`cloudmusicv3` 低于 50 抬到 100，`qqmusic` 低于 30 抬到 50，`sodamusic` 低于 200 抬到 200，`applemusic` 低于 50 抬到 50，`spotify` 低于 200 抬到 200，`kuwo` 低于 50 抬到 50，`coolradio` 低于 200 抬到 200）与 Windows 11 下 `park` 强制改为 `fadeout`
         - 某键在两者中取值不同，即写下的值未按原样生效
         - `offset` 与各 `<player>-offset` 是歌词延迟（毫秒），正值=延后，负值=提前；4.0 之前方向相反（正值=提前）。客户端不要拿回显的 offset 自行换算时间，直接用事件里的 `play_time`：它已计入 offset，在两种方向下取值相同
 
@@ -193,6 +193,10 @@ paths:
                         kuwo-poll: 30
                         kuwo-idle-hide: 0
                         kuwo-audio-normalize: true
+                        coolradio-offset: -200
+                        coolradio-poll: 30
+                        coolradio-idle-hide: 0
+                        coolradio-audio-normalize: true
                       config_effective:
                         addr: "0.0.0.0:8765"
                         offset: -200
@@ -238,8 +242,12 @@ paths:
                         kuwo-poll: 50
                         kuwo-idle-hide: 0
                         kuwo-audio-normalize: true
+                        coolradio-offset: -200
+                        coolradio-poll: 200
+                        coolradio-idle-hide: 0
+                        coolradio-audio-normalize: true
                       config_overwritten: ["addr", "offset", "poll", "prior-player", "prior-player-expire", "per-player-idle-hide", "audio-normalize", "audio-normalize-target", "audio-normalize-max-gain", "audio-frame-rate", "song-info-keep-first", "cloudmusicv3-effect-strategy", "cloudmusicv3-offset", "qqmusic-offset", "kugou-offset", "sodamusic-offset", "applemusic-offset", "kuwo-offset"]
-                      player_support: ["wesing", "cloudmusicv3", "qqmusic", "kugou", "sodamusic", "applemusic", "spotify", "kuwo"]
+                      player_support: ["wesing", "cloudmusicv3", "qqmusic", "kugou", "sodamusic", "applemusic", "spotify", "kuwo", "coolradio"]
                       player_running: ["wesing"]
                       player_status:
                         wesing: playing
@@ -250,6 +258,7 @@ paths:
                         applemusic: waiting_process
                         spotify: waiting_process
                         kuwo: waiting_process
+                        coolradio: waiting_process
                       endpoints:
                         health-check: "http://0.0.0.0:8765/health-check"
                         service-status: "http://0.0.0.0:8765/service-status"
@@ -334,6 +343,15 @@ paths:
                           song_info: "http://0.0.0.0:8765/kuwo/song_info"
                           lyric_update-SSE: "http://0.0.0.0:8765/kuwo/lyric_update-SSE"
                           song_info-SSE: "http://0.0.0.0:8765/kuwo/song_info-SSE"
+                        coolradio:
+                          ws: "ws://0.0.0.0:8765/coolradio/ws"
+                          audio-ws: "ws://0.0.0.0:8765/coolradio/audio-ws"
+                          all_lyrics: "http://0.0.0.0:8765/coolradio/all_lyrics"
+                          lyric_update: "http://0.0.0.0:8765/coolradio/lyric_update"
+                          status_update: "http://0.0.0.0:8765/coolradio/status_update"
+                          song_info: "http://0.0.0.0:8765/coolradio/song_info"
+                          lyric_update-SSE: "http://0.0.0.0:8765/coolradio/lyric_update-SSE"
+                          song_info-SSE: "http://0.0.0.0:8765/coolradio/song_info-SSE"
                       client_count: 2
                       ws_connected:
                         connected: true
@@ -371,7 +389,7 @@ paths:
         - `lyrics[].roma_text` - 逐行音译（发音标注）歌词文本；cloudmusicv3（网易云 romalrc，罗马音）、qqmusic（QQ QRC 逐字罗马音）与 kugou（KRC 内嵌 type=0 轨、按行号对齐，形态因语言而异：日文罗马音、韩文汉语谐音）提供，均与翻译 sub_text 相互独立、互不覆盖，该曲无音译轨或该行未被覆盖时为空；sodamusic 平台自身无音译源，改由酷狗歌词接口按歌名 + 时长匹配「借」音译补全（非平台原生、不保证稳定：跨平台歌名搜索可能搜不到对应曲、或匹配到不同版本 / 母带 / 翻唱，匹配失败、无对应曲或该行主歌词文本对不上时留空）；wesing 取自进程内存里的音译轨（与主歌词同一个歌词对象，逐行对应、按行号 + 行起始时间配上；只有曲库带音译的歌才有，与全民K歌界面上的音译开关无关；2026-10-09 用韩文、日文歌实测，罗马音）；applemusic 恒为空字符串（不解析 TTML 里的音译轨）；kuwo 当前不提供音译；spotify 无音译源（自家 color-lyrics/v2 只有行级时间轴，provider 为 MusixMatch），恒为空字符串
         - `lyrics[].roma_text_detailed` - 逐字音译：`roma_text` 的逐音节时间轴，形状与 `text_detailed` 相同（timestamp、play_time、duration、words[]），没有时为空对象 `{}`。wesing、qqmusic、kugou、sodamusic 提供，cloudmusicv3 只在一字一音的歌（粤语）上提供：wesing 与 qqmusic 取音译轨自带的字级时间，kugou、sodamusic 与 cloudmusicv3 的时间取自主歌词的字（sodamusic 的音译借自酷狗，只有按字对齐上的行才有）。cloudmusicv3 的音译只有逐行的 romalrc / yromalrc、没有字级时间（2026-10-10 实测）；带逐字歌词的行里，每个逐字单元（纯空白的不计）恰为一个汉字、行级音译的音节数与汉字数相等且都是罗马字时，把音节按顺序配上各个字的时间；带逐字歌词的行里出现假名或谚文的歌（日文、韩文歌）整首为 `{}`，中英混排等对不上的行为 `{}`。applemusic、spotify 与 kuwo 无音译，恒为 `{}`。有 `roma_text` 的行不一定有它：音译的字级单元与行级音译对不上、或时间轴不合法的行为 `{}`。它是一条独立的数组，单元与 `text_detailed` 不一一对应（一个汉字可以拆成多个音节，空格可以单独占一个单元）；各单元的 `text` 拼起来、去掉首尾空白即 `roma_text`
         - `lyrics[].text_detailed` - 逐字/细粒度歌词扩展（含 timestamp、play_time、duration、words[]）；无逐字数据时为空对象 `{}`。cloudmusicv3（YRC）/ qqmusic（QRC）/ kugou（KRC）/ sodamusic（明文 KRC）/ wesing（进程内存卡拉OK字级时间）/ applemusic（TTML `<span>`）/ kuwo（有效 lrcx 时间头）提供逐字；kugou 回落到行级 LRC 时各行均为 `{}`，wesing 字级时间轴不合法的行为 `{}`。sodamusic 无行级回落，各行要么都带逐字，要么 `lyrics` 为空；applemusic 仅 `itunes:timing="Word"` 型歌曲有逐字，Line 型各行均为 `{}`；kuwo 无有效 lrcx 时间头或字级时间时为 `{}`；spotify 无逐字源（自家 color-lyrics/v2 只有行级时间轴），恒为 `{}`。逐字文本为 `words[].text` 直接拼接，与该行 `text` 可能有标点差异，不可用于相等比较
-        - `lyrics[].furigana` - 该行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段数组，绝不为 `null`；无注音行恒为空数组 `[]`。当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 并通过全曲目标字符游标守恒校验时提供（翻译与音译轨残留 `[kana:]` 会被忽略；无 `[kana:]` 曲目不加载本地词典兜底）；无 `[kana:]` 曲目、无注音行及其余七家播放器恒为 `[]`。与 `roma_text` / `roma_text_detailed` 完全正交，双模式拼接契约详见 `LyricLine.furigana` 与 `LyricFuriganaSegment`
+        - `lyrics[].furigana` - 该行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段数组，绝不为 `null`；无注音行恒为空数组 `[]`。当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 并通过全曲目标字符游标守恒校验时提供（翻译与音译轨残留 `[kana:]` 会被忽略；无 `[kana:]` 曲目不加载本地词典兜底）；无 `[kana:]` 曲目、无注音行及其余八家播放器恒为 `[]`。与 `roma_text` / `roma_text_detailed` 完全正交，双模式拼接契约详见 `LyricLine.furigana` 与 `LyricFuriganaSegment`
       responses:
         "200":
           description: 200 成功
@@ -491,14 +509,14 @@ paths:
         - `position` - 整曲实时播放位置（秒），= `progress × duration`，每条都带、与 index 无关；与 `play_time`（本行播出时间）是两个量。本端点的 `position` / `progress` 按 `all_lyrics` 的 `position` 规则外推到响应时刻，其余字段与最近一条 `lyric_update` 相同
         - `progress` - 整曲播放进度（0-1），= `position / 歌曲总时长`；与 `play_time`（本行歌词的播出时间）无换算关系
         - `text_detailed` - 逐字/细粒度歌词扩展（含 timestamp、play_time、duration、words[]）；无逐字数据时为空对象 `{}`
-        - `furigana` - 本行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段数组，绝不为 `null`；无注音行恒为空数组 `[]`。当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 并通过全曲守恒校验时提供（与 `roma_text` / `roma_text_detailed` 完全正交），其余行、无 `[kana:]` 曲目、无歌词（`index: -1`）及其余七家播放器恒为 `[]`；详见 `LyricUpdateData.furigana` 与 `LyricFuriganaSegment`
+        - `furigana` - 本行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段数组，绝不为 `null`；无注音行恒为空数组 `[]`。当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 并通过全曲守恒校验时提供（与 `roma_text` / `roma_text_detailed` 完全正交），其余行、无 `[kana:]` 曲目、无歌词（`index: -1`）及其余八家播放器恒为 `[]`；详见 `LyricUpdateData.furigana` 与 `LyricFuriganaSegment`
 
         **`index: -1` 纯音乐说明：**
         当平台未返回任何歌词数据时，发送 `index: -1` 而非空对象 `{}`。此时 `timestamp` 为 `0`，`sub_text` 与 `roma_text` 均为空字符串，`text_detailed` 与 `roma_text_detailed` 为 `{}`，`furigana` 为 `[]`；**`progress` 照常反映整曲播放进度，不为 `0`**（歌没有歌词，但它还在播）。
-        **`text` 不保证为空**：平台对无歌词歌曲给出提示语时（如「纯音乐，请欣赏」，或「此歌曲为…欣赏」「该歌曲为…欣赏」，前面可带一行与标题去掉空白后相同的歌名行），服务端把 `index` 归一为 `-1` 并原样保留提示原文进 `text`（前置歌名行不进 `text`）；平台没有给出提示语（零行、404、取词失败、超时，或 sodamusic 未给出 KRC、applemusic 扫不到该曲 TTML、kuwo 明确无歌词）时，`text` 为 `""`。共用提示识别对除 wesing 外的七家播放器生效（spotify 的异步取词无标题，仅认单行形状；qqmusic 已适配三段冒号提示行，并对在线、关联与本地歌词统一经共用识别保留原文）。
+        **`text` 不保证为空**：平台对无歌词歌曲给出提示语时（如「纯音乐，请欣赏」，或「此歌曲为…欣赏」「该歌曲为…欣赏」，前面可带一行与标题去掉空白后相同的歌名行），服务端把 `index` 归一为 `-1` 并原样保留提示原文进 `text`（前置歌名行不进 `text`）；平台没有给出提示语（零行、404、取词失败、超时，或 sodamusic 未给出 KRC、applemusic 扫不到该曲 TTML、kuwo 明确无歌词）时，`text` 为 `""`。共用提示识别对除 wesing 与 coolradio 外的七家播放器生效（spotify 的异步取词无标题，仅认单行形状；qqmusic 已适配三段冒号提示行，并对在线、关联与本地歌词统一经共用识别保留原文）。
         wesing 不发 `index: -1`：读不到歌词时不宣告这首歌，首行之前不发 `lyric_update`。
         判断**当前位置**是否有可显示歌词行请看 `msg.data.index !== -1`（不要看 `msg.data.text` 是否为空，纯音乐提示语会保留原文）。
-        无歌词曲目对应的 `all_lyrics` 为 `count: 0`、`lyrics: []`，二者不一定同时到达：applemusic、spotify、kuwo 换歌时，以及 qqmusic 换歌时一律先发空的 `all_lyrics`，确定没有歌词后才发 `index: -1`（applemusic 精确直读模式下，不可定位电台流、`LyricsState == 1`（明确无词）、`LyricsState == 2`（无时间轴纯文本）及 `LyricsState == 4` 伴明确空 `lyric-id` 在确认当拍即发 `-1`，其余 `LyricsState == 4` 错误态连续维持满 1.5 秒发 `-1`；降级堆扫模式下在线明确空 `lyric-id` 宣告拍即发 `-1`；常规曲目音频慢缓冲期不抢发第 0 秒 `-1`、正时长到达后原地升级，其余等待歌词加载或未开过面板的曲目满 15 秒无词后发 `-1`）；另，applemusic 精确模式下有歌词曲目在暂停中拖回、播放中回拖或曾输出歌词行后恢复落于首句歌词之前时也会发一次 `index: -1` 清行并刷新位置，此时全曲歌词保留。
+        coolradio 只输出歌曲信息：每次宣告都在同一拍依次发空的 `all_lyrics`（`duration`、`position` 为 0）与 `index: -1`（`text` 为空，`position`、`progress` 为 0），同 applemusic 不可定位的电台流，此后不发歌词行。其余播放器无歌词曲目对应的 `all_lyrics` 为 `count: 0`、`lyrics: []`，二者不一定同时到达：applemusic、spotify、kuwo 换歌时，以及 qqmusic 换歌时一律先发空的 `all_lyrics`，确定没有歌词后才发 `index: -1`（applemusic 精确直读模式下，不可定位电台流、`LyricsState == 1`（明确无词）、`LyricsState == 2`（无时间轴纯文本）及 `LyricsState == 4` 伴明确空 `lyric-id` 在确认当拍即发 `-1`，其余 `LyricsState == 4` 错误态连续维持满 1.5 秒发 `-1`；降级堆扫模式下在线明确空 `lyric-id` 宣告拍即发 `-1`；常规曲目音频慢缓冲期不抢发第 0 秒 `-1`、正时长到达后原地升级，其余等待歌词加载或未开过面板的曲目满 15 秒无词后发 `-1`）；另，applemusic 精确模式下有歌词曲目在暂停中拖回、播放中回拖或曾输出歌词行后恢复落于首句歌词之前时也会发一次 `index: -1` 清行并刷新位置，此时全曲歌词保留。
         `msg.data.index === -1` 表示**当前位置无可显示歌词行**（不要依赖 `msg.data.text` 是否为空）；判断**整曲是否存在已加载歌词**应结合最新的 `all_lyrics`（空列表仅表示当前尚无已加载歌词，可能仍在加载或等待打开歌词面板，不能单凭空列表确认整曲无歌词；`all_lyrics` 非空而收到 `index: -1` 如 applemusic 暂停拖回首句之前，仅清空当前行并更新位置，不表示整曲无歌词）。
       responses:
         "200":
@@ -653,9 +671,9 @@ paths:
         - `"waiting_process"` - 播放器进程没在运行。`reason` 为 `process_not_running`（本次服务期间没见它运行过）或 `process_exited`（曾在运行、现已退出；保持到进程重新出现为止）。进程是否在运行先于一切判定：已知的读取受阻原因（如版本不受支持、微软商店版、未取得管理员权限）在进程不在运行时只写进 `detail`，进程启动后改报 `standby` 加该原因
         - `"standby"` - 进程在运行，但本服务读不了它；只在进程在运行时出现。`reason` 为 `cdp_disconnected`（调试通道未就绪或已断开）、`version_unsupported`（版本不受支持，含微软商店版）、`no_admin`（无权读取进程或其安装路径，多因播放器以管理员身份运行；读不到安装路径时无从确知不是微软商店版，本服务不结束、重启、修补或注入它，也不连接）、`install_not_found`（未找到安装）或 `metadata_unavailable`（曲目在而读不到曲目信息）。版本不受支持等原因按间隔重查，条件满足即自动恢复、不必重启本服务；重查期间进程退出，在下一个常规轮次即改报 `waiting_process`，不等重查间隔
         - `"waiting_song"` - 已连上，播放器此刻没有当前歌曲。`reason` 为 `no_song`；wesing 的 K 歌播放窗口未打开时为 `window_not_open`。连上之后第一次读到没有歌曲即报（含 wesing 连上时 K 歌窗口已关，不发 `lyric_idle`；wesing 首次连上即处于加载中时以 `waiting_song` / `no_song` 脱离未运行，已宣告歌曲后的换歌加载仍保持静默）。已宣告过歌曲之后再读到没有歌曲：sodamusic、wesing 当即报；kugou 在酷狗明确报告没有当前歌曲（`{"status":"0"}`），或播完停下后仍报上一首（或这首的另一份文件）、播放态为已停止且进度归零（20.1.61 起的版本）时当即报，再次播放按新歌宣告，酷狗没有回复或回复无法识别时不报、保留上一首；kuwo 累计满 2 秒才报（换歌时网页桥会短暂报告没有歌曲，其间保留上一首，2 秒内新歌到来即直接换成新歌、不报此状态；播放态为空的换歌间隙不计入）；cloudmusicv3、qqmusic、spotify 当前不报，保留上一首（qqmusic 连上进程后尚未认领过歌曲且歌名为空或为窗口占位串时已当拍报 `waiting_song` / `no_song`，会话中途无歌待真机探针）。applemusic 精确模式下：连接后空闲无曲（或初连连续 2 秒无法读到播放器对象）、列表播完或清空待播列表（无当前项且控制标志全零满 200 毫秒；仍有非零标志的换歌过渡最多保留 6 秒）时报 `waiting_song`（`no_song`）并清屏；已宣告曲目后核心读取连续 5 秒不可判定，或加载占位项持续 6 秒（未宣告或原 `playing` 时）撤销活跃态并改报 `standby` + `metadata_unavailable` + 清屏。仅当未知版本失配自动降级为旧内存扫描模式时，保留连上至认出在放曲目前（含暂停启动）报 `waiting_song`、换歌加载超 6 秒报 `waiting_song`、换歌 10 秒取不到标题改报 `standby` + `metadata_unavailable` 的旧行为
-        - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic 为 `歌手 - 歌曲名`），详见 SongInfo.title
+        - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic / coolradio 为 `歌手 - 歌曲名`），详见 SongInfo.title
         - `"paused"` - 暂停中，`detail` 为歌曲标题。通常伴随一条 `playback_pause`，但不保证：kugou、sodamusic、kuwo 与 applemusic（精确模式）宣告新歌时（含暂停态启动、暂停中切歌），都按当时的原生播放态直接发 `playing` 或 `paused`，此时若为 `paused` 不另发 `playback_pause`（applemusic 精确模式直读原生播放控制位且与音量/静音正交，放歌中静音或界面进度停更不误报 `paused`，同曲播放中启用双档暂停去抖（原位暂停 350 毫秒；点击/拖动跳转 900 毫秒，本地音频渲染帧活跃推进时保活至最高 5 秒硬上限）吸收本地音频跳转瞬态停止不误报 `paused`，恢复播放当拍发 `playback_resume` 与 `playing`）。kugou 换歌那一拍读到的播放态既非播放也非暂停（切歌未起播的过渡态）时不发状态，等读到播放或暂停再发，发之前先发对应的 `playback_resume` 或 `playback_pause`；每次连上 CDP 后的第一首例外，按 `paused` 发、不另发 `playback_pause`（酷狗启动后恢复了上次的歌而未播放即是此情形；连上时酷狗已播完停下的，读数与之相同，同样按 `paused` 报），开始播放后照常发 `playback_resume` 与 `playing`。仅当 applemusic 因未知版本失配自动降级为旧内存扫描模式时，新歌起手按播放中计（暂停中切歌时长为 0 不宣告、开播后才宣告），且位置结构失效（连续读不出超过 0.9 秒）时按 `paused` 报（伴随 `playback_pause`），重新找到后补发 `playback_resume` 与 `playing`
-        - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余七家不产生），下游可不为它单独处理
+        - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余八家不产生），下游可不为它单独处理
         - `"error"` - 保留值：当前版本各播放器均不产出此状态，下游可不为它单独处理
 
         **`reason`（稳定机器码，仅非歌名状态出现、永不本地化）**：下游应按它做逻辑判断，取代对 `detail` 中文的字面量匹配。取值：`process_not_running`（进程未运行，本次服务期间没见它运行过）、`process_exited`（曾在运行、现已退出）、`cdp_disconnected`（进程在运行，调试通道未就绪或已断开）、`window_not_open`（wesing 的 K 歌窗口未打开）、`version_unsupported`（版本不受支持，含微软商店版）、`install_not_found`（未找到安装）、`no_admin`（权限不足：本服务无权读取播放器进程或读不到其安装路径，多因播放器以管理员身份运行，读不到安装路径时无从确知不是微软商店版；kugou 另指未取得修补所需的管理员权限）、`no_song`（已连上，当前没有可宣告的歌曲）、`metadata_unavailable`（进程在运行、已连上，曲目在而读不到曲目信息）。playing/paused 时 `detail` 是歌名、不带 `reason`（`reason` 非空 ⟺ 非歌名状态）。另注：`detail` 现按系统显示语言本地化（中文系统中文、其余英文），供人读；机器判断一律用 `reason`。
@@ -883,9 +901,9 @@ paths:
         - `"waiting_process"` - 播放器进程没在运行。`reason` 为 `process_not_running`（本次服务期间没见它运行过）或 `process_exited`（曾在运行、现已退出；保持到进程重新出现为止）。进程是否在运行先于一切判定：已知的读取受阻原因（如版本不受支持、微软商店版、未取得管理员权限）在进程不在运行时只写进 `detail`，进程启动后改报 `standby` 加该原因
         - `"standby"` - 进程在运行，但本服务读不了它；只在进程在运行时出现。`reason` 为 `cdp_disconnected`（调试通道未就绪或已断开）、`version_unsupported`（版本不受支持，含微软商店版）、`no_admin`（无权读取进程或其安装路径，多因播放器以管理员身份运行；读不到安装路径时无从确知不是微软商店版，本服务不结束、重启、修补或注入它，也不连接）、`install_not_found`（未找到安装）或 `metadata_unavailable`（曲目在而读不到曲目信息）。版本不受支持等原因按间隔重查，条件满足即自动恢复、不必重启本服务；重查期间进程退出，在下一个常规轮次即改报 `waiting_process`，不等重查间隔
         - `"waiting_song"` - 已连上，播放器此刻没有当前歌曲。`reason` 为 `no_song`；wesing 的 K 歌播放窗口未打开时为 `window_not_open`。连上之后第一次读到没有歌曲即报（含 wesing 连上时 K 歌窗口已关，不发 `lyric_idle`；wesing 首次连上即处于加载中时以 `waiting_song` / `no_song` 脱离未运行，已宣告歌曲后的换歌加载仍保持静默）。已宣告过歌曲之后再读到没有歌曲：sodamusic、wesing 当即报；kugou 在酷狗明确报告没有当前歌曲（`{"status":"0"}`），或播完停下后仍报上一首（或这首的另一份文件）、播放态为已停止且进度归零（20.1.61 起的版本）时当即报，再次播放按新歌宣告，酷狗没有回复或回复无法识别时不报、保留上一首；kuwo 累计满 2 秒才报（换歌时网页桥会短暂报告没有歌曲，其间保留上一首，2 秒内新歌到来即直接换成新歌、不报此状态；播放态为空的换歌间隙不计入）；cloudmusicv3、qqmusic、spotify 当前不报，保留上一首（qqmusic 连上进程后尚未认领过歌曲且歌名为空或为窗口占位串时已当拍报 `waiting_song` / `no_song`，会话中途无歌待真机探针）。applemusic 精确模式下：连接后空闲无曲（或初连连续 2 秒无法读到播放器对象）、列表播完或清空待播列表（无当前项且控制标志全零满 200 毫秒；仍有非零标志的换歌过渡最多保留 6 秒）时报 `waiting_song`（`no_song`）并清屏；已宣告曲目后核心读取连续 5 秒不可判定，或加载占位项持续 6 秒（未宣告或原 `playing` 时）撤销活跃态并改报 `standby` + `metadata_unavailable` + 清屏。仅当未知版本失配自动降级为旧内存扫描模式时，保留连上至认出在放曲目前（含暂停启动）报 `waiting_song`、换歌加载超 6 秒报 `waiting_song`、换歌 10 秒取不到标题改报 `standby` + `metadata_unavailable` 的旧行为
-        - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic 为 `歌手 - 歌曲名`），详见 SongInfo.title
+        - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic / coolradio 为 `歌手 - 歌曲名`），详见 SongInfo.title
         - `"paused"` - 暂停中，`detail` 为歌曲标题。通常伴随一条 `playback_pause`，但不保证：kugou、sodamusic、kuwo 与 applemusic（精确模式）宣告新歌时（含暂停态启动、暂停中切歌），都按当时的原生播放态直接发 `playing` 或 `paused`，此时若为 `paused` 不另发 `playback_pause`（applemusic 精确模式直读原生播放控制位且与音量/静音正交，放歌中静音或界面进度停更不误报 `paused`，同曲播放中启用双档暂停去抖（原位暂停 350 毫秒；点击/拖动跳转 900 毫秒，本地音频渲染帧活跃推进时保活至最高 5 秒硬上限）吸收本地音频跳转瞬态停止不误报 `paused`，恢复播放当拍发 `playback_resume` 与 `playing`）。kugou 换歌那一拍读到的播放态既非播放也非暂停（切歌未起播的过渡态）时不发状态，等读到播放或暂停再发，发之前先发对应的 `playback_resume` 或 `playback_pause`；每次连上 CDP 后的第一首例外，按 `paused` 发、不另发 `playback_pause`（酷狗启动后恢复了上次的歌而未播放即是此情形；连上时酷狗已播完停下的，读数与之相同，同样按 `paused` 报），开始播放后照常发 `playback_resume` 与 `playing`。仅当 applemusic 因未知版本失配自动降级为旧内存扫描模式时，新歌起手按播放中计（暂停中切歌时长为 0 不宣告、开播后才宣告），且位置结构失效（连续读不出超过 0.9 秒）时按 `paused` 报（伴随 `playback_pause`），重新找到后补发 `playback_resume` 与 `playing`
-        - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余七家不产生），下游可不为它单独处理
+        - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余八家不产生），下游可不为它单独处理
         - `"error"` - 保留值：当前版本各播放器均不产出此状态，下游可不为它单独处理
 
         ---
@@ -923,7 +941,7 @@ paths:
 
         **5. `lyric_idle` - 歌词空闲通知**
 
-        **仅 wesing 发送此事件**——cloudmusicv3 / qqmusic / kugou / sodamusic / applemusic / spotify / kuwo 不产生 `lyric_idle`，接这七家的下游不应等待它。
+        **仅 wesing 发送此事件**——cloudmusicv3 / qqmusic / kugou / sodamusic / applemusic / spotify / kuwo / coolradio 不产生 `lyric_idle`，接这八家的下游不应等待它。
 
         wesing 在歌曲播放结束、切歌或窗口关闭时发送；同一首歌中途更换播放位置的来源（伴奏解码器失效改用兜底，或兜底改用另一个播放时间地址）时也发一条，随后整套重新宣告（`status_update`、`song_info_update`、`all_lyrics`）：
         ```json
@@ -1310,7 +1328,7 @@ paths:
         - `play_time` - 本行歌词的上屏时间（秒）。基准为 `timestamp` + offset（offset 是延迟量，取负值即提前）；若本行逐字首字早于行时间戳（典型是 cloudmusicv3 的 YRC 长引子行；kugou 与 sodamusic 的 KRC 字级偏移相对行首、首字即行首，不会提前），取首字时刻，此时 play_time 小于该基准。`index` 为 -1（无可显示歌词）时为 0
         - `position` - 整曲实时播放位置（秒），= `progress × duration`，每条都带、与 index 无关；与 `play_time`（本行播出时间）是两个量。本端点的 `position` / `progress` 按 `all_lyrics` 的 `position` 规则外推到响应时刻，其余字段与最近一条 `lyric_update` 相同
         - `progress` - 整曲播放进度（0-1），= `position / 歌曲总时长`；与 `play_time`（本行歌词的播出时间）无换算关系
-        - `furigana` - 本行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段数组，绝不为 `null`；无注音行恒为空数组 `[]`。当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 并通过全曲守恒校验时提供（与 `roma_text` / `roma_text_detailed` 完全正交），其余行、无 `[kana:]` 曲目、无歌词（`index: -1`）及其余七家播放器恒为 `[]`；详见 `LyricUpdateData.furigana` 与 `LyricFuriganaSegment`
+        - `furigana` - 本行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段数组，绝不为 `null`；无注音行恒为空数组 `[]`。当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 并通过全曲守恒校验时提供（与 `roma_text` / `roma_text_detailed` 完全正交），其余行、无 `[kana:]` 曲目、无歌词（`index: -1`）及其余八家播放器恒为 `[]`；详见 `LyricUpdateData.furigana` 与 `LyricFuriganaSegment`
 
         **`index: -1` 纯音乐说明：** 参见根端点 `/lyric_update` 的说明。
       parameters:
@@ -1382,9 +1400,9 @@ paths:
         - `"waiting_process"` - 播放器进程没在运行。`reason` 为 `process_not_running`（本次服务期间没见它运行过）或 `process_exited`（曾在运行、现已退出；保持到进程重新出现为止）。进程是否在运行先于一切判定：已知的读取受阻原因（如版本不受支持、微软商店版、未取得管理员权限）在进程不在运行时只写进 `detail`，进程启动后改报 `standby` 加该原因
         - `"standby"` - 进程在运行，但本服务读不了它；只在进程在运行时出现。`reason` 为 `cdp_disconnected`（调试通道未就绪或已断开）、`version_unsupported`（版本不受支持，含微软商店版）、`no_admin`（无权读取进程或其安装路径，多因播放器以管理员身份运行；读不到安装路径时无从确知不是微软商店版，本服务不结束、重启、修补或注入它，也不连接）、`install_not_found`（未找到安装）或 `metadata_unavailable`（曲目在而读不到曲目信息）。版本不受支持等原因按间隔重查，条件满足即自动恢复、不必重启本服务；重查期间进程退出，在下一个常规轮次即改报 `waiting_process`，不等重查间隔
         - `"waiting_song"` - 已连上，播放器此刻没有当前歌曲。`reason` 为 `no_song`；wesing 的 K 歌播放窗口未打开时为 `window_not_open`。连上之后第一次读到没有歌曲即报（含 wesing 连上时 K 歌窗口已关，不发 `lyric_idle`；wesing 首次连上即处于加载中时以 `waiting_song` / `no_song` 脱离未运行，已宣告歌曲后的换歌加载仍保持静默）。已宣告过歌曲之后再读到没有歌曲：sodamusic、wesing 当即报；kugou 在酷狗明确报告没有当前歌曲（`{"status":"0"}`），或播完停下后仍报上一首（或这首的另一份文件）、播放态为已停止且进度归零（20.1.61 起的版本）时当即报，再次播放按新歌宣告，酷狗没有回复或回复无法识别时不报、保留上一首；kuwo 累计满 2 秒才报（换歌时网页桥会短暂报告没有歌曲，其间保留上一首，2 秒内新歌到来即直接换成新歌、不报此状态；播放态为空的换歌间隙不计入）；cloudmusicv3、qqmusic、spotify 当前不报，保留上一首（qqmusic 连上进程后尚未认领过歌曲且歌名为空或为窗口占位串时已当拍报 `waiting_song` / `no_song`，会话中途无歌待真机探针）。applemusic 精确模式下：连接后空闲无曲（或初连连续 2 秒无法读到播放器对象）、列表播完或清空待播列表（无当前项且控制标志全零满 200 毫秒；仍有非零标志的换歌过渡最多保留 6 秒）时报 `waiting_song`（`no_song`）并清屏；已宣告曲目后核心读取连续 5 秒不可判定，或加载占位项持续 6 秒（未宣告或原 `playing` 时）撤销活跃态并改报 `standby` + `metadata_unavailable` + 清屏。仅当未知版本失配自动降级为旧内存扫描模式时，保留连上至认出在放曲目前（含暂停启动）报 `waiting_song`、换歌加载超 6 秒报 `waiting_song`、换歌 10 秒取不到标题改报 `standby` + `metadata_unavailable` 的旧行为
-        - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic 为 `歌手 - 歌曲名`），详见 SongInfo.title
+        - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic / coolradio 为 `歌手 - 歌曲名`），详见 SongInfo.title
         - `"paused"` - 暂停中，`detail` 为歌曲标题。通常伴随一条 `playback_pause`，但不保证：kugou、sodamusic、kuwo 与 applemusic（精确模式）宣告新歌时（含暂停态启动、暂停中切歌），都按当时的原生播放态直接发 `playing` 或 `paused`，此时若为 `paused` 不另发 `playback_pause`（applemusic 精确模式直读原生播放控制位且与音量/静音正交，放歌中静音或界面进度停更不误报 `paused`，同曲播放中启用双档暂停去抖（原位暂停 350 毫秒；点击/拖动跳转 900 毫秒，本地音频渲染帧活跃推进时保活至最高 5 秒硬上限）吸收本地音频跳转瞬态停止不误报 `paused`，恢复播放当拍发 `playback_resume` 与 `playing`）。kugou 换歌那一拍读到的播放态既非播放也非暂停（切歌未起播的过渡态）时不发状态，等读到播放或暂停再发，发之前先发对应的 `playback_resume` 或 `playback_pause`；每次连上 CDP 后的第一首例外，按 `paused` 发、不另发 `playback_pause`（酷狗启动后恢复了上次的歌而未播放即是此情形；连上时酷狗已播完停下的，读数与之相同，同样按 `paused` 报），开始播放后照常发 `playback_resume` 与 `playing`。仅当 applemusic 因未知版本失配自动降级为旧内存扫描模式时，新歌起手按播放中计（暂停中切歌时长为 0 不宣告、开播后才宣告），且位置结构失效（连续读不出超过 0.9 秒）时按 `paused` 报（伴随 `playback_pause`），重新找到后补发 `playback_resume` 与 `playing`
-        - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余七家不产生），下游可不为它单独处理
+        - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余八家不产生），下游可不为它单独处理
         - `"error"` - 保留值：当前版本各播放器均不产出此状态，下游可不为它单独处理
       parameters:
         - $ref: "#/components/parameters/PlayerParam"
@@ -1710,7 +1728,7 @@ webhooks:
                     cover: ""
                     cover_base64: ""
               applemusic（补发）:
-                summary: 同一首歌 55 毫秒后、缩放完补发的第二条（真实录音）。cover_base64 已截断。
+                summary: 同一首歌 55 毫秒后、缩放完补发的第二条（真实录音）。cover_base64 已截断；录音早于 issue #299，录得的是缩放后编成的 JPEG（data:image/jpeg;base64,…），现行代码编为 PNG，按现行写。
                 value:
                   type: song_info_update
                   player: applemusic
@@ -1719,9 +1737,9 @@ webhooks:
                     singer: "Jeff Chang"
                     title: "Jeff Chang - 過火"
                     cover: ""
-                    cover_base64: "data:image/jpeg;base64,/9j/4AAQSkZJRg..."
+                    cover_base64: "data:image/png;base64,iVBORw0KGgo..."
               kuwo:
-                summary: kuwo（真实录音，2026-11-14，`ws/27-batch1-1114` ms 6967725）。换歌时先发一条 cover 与 cover_base64 均为空串的（同一首歌 ms 6967418，与 status_update 同一毫秒），封面按 RID 取到后补发这一条（307 毫秒后）。cover_base64 已截断。
+                summary: kuwo（真实录音，2026-11-14，`ws/27-batch1-1114` ms 6967725）。换歌时先发一条 cover 与 cover_base64 均为空串的（同一首歌 ms 6967418，与 status_update 同一毫秒），封面按 RID 取到后补发这一条（307 毫秒后）。cover_base64 已截断；500 档的封面经缩放，录音早于 issue #299、录得的是 JPEG，现行代码编为 PNG，按现行写。
                 value:
                   type: song_info_update
                   player: kuwo
@@ -1730,9 +1748,9 @@ webhooks:
                     singer: "Troye Sivan"
                     title: "SUBURBIA - Troye Sivan"
                     cover: "http://img1.kwcdn.kuwo.cn/star/albumcover/500/s4s58/46/1137963837.jpg"
-                    cover_base64: "data:image/jpeg;base64,/9j/2wCEAAMCAgMC..."
+                    cover_base64: "data:image/png;base64,iVBORw0KGgo..."
               spotify:
-                summary: spotify（真实录音，2026-11-24，`ws/32-spotify-184` ms 151956）。换歌时先发一条 cover 有值、cover_base64 为空串的（同一首歌 ms 151246），封面下载并缩放后补发这一条（710 毫秒后），两条的 cover 相同。cover_base64 已截断。
+                summary: spotify（真实录音，2026-11-24，`ws/32-spotify-184` ms 151956）。换歌时先发一条 cover 有值、cover_base64 为空串的（同一首歌 ms 151246），封面下载并缩放后补发这一条（710 毫秒后），两条的 cover 相同。cover_base64 已截断；录音早于 issue #299、录得的是缩放后编成的 JPEG，现行代码编为 PNG，按现行写。
                 value:
                   type: song_info_update
                   player: spotify
@@ -1741,7 +1759,7 @@ webhooks:
                     singer: "Billyrrom"
                     title: "Eclipse - Billyrrom"
                     cover: "https://i.scdn.co/image/ab67616d0000e1a358e20b29dd6ef6af28346d86"
-                    cover_base64: "data:image/jpeg;base64,/9j/2wCEAAMCAgMC..."
+                    cover_base64: "data:image/png;base64,iVBORw0KGgo..."
       responses:
         "200":
           description: 事件已接收
@@ -1755,8 +1773,8 @@ webhooks:
         歌词行发生变化时推送。连接建立时，若已有缓存的歌词则补发一次，否则不发。
 
         **`index: -1` 纯音乐说明：**
-        当平台未返回任何歌词数据时，发送 `index: -1`。此时 `data` 不为 `{}`，而是包含完整字段的对象：`timestamp: 0`、`sub_text: ""`、`roma_text: ""`、`text_detailed: {}`、`roma_text_detailed: {}`、`furigana: []`，而 **`progress` 照常反映播放进度**；`text` 不保证为空：平台给出无歌词提示语时原样保留提示原文（不含前置歌名行），没有提示语时为 `""`（共用识别对除 wesing 外的七家播放器生效，spotify 仅认单行形状，kuwo 在取词有结论之后发出）。wesing 不发 `index: -1`。
-        无歌词曲目对应的 `all_lyrics` 为 `count: 0`、`lyrics: []`，二者不一定同时到达：applemusic、spotify、kuwo 换歌时，以及 qqmusic 换歌时一律先发空的 `all_lyrics`，确定没有歌词后才发 `index: -1`（applemusic 精确直读模式下，不可定位电台流、`LyricsState == 1`（明确无词）、`LyricsState == 2`（无时间轴纯文本）及 `LyricsState == 4` 伴明确空 `lyric-id` 在确认当拍即发 `-1`，其余 `LyricsState == 4` 错误态连续维持满 1.5 秒发 `-1`；降级堆扫模式下在线明确空 `lyric-id` 宣告拍即发 `-1`；常规曲目音频慢缓冲期不抢发第 0 秒 `-1`、正时长到达后原地升级，其余等待歌词加载或未开过面板的曲目满 15 秒无词后发 `-1`）；另，applemusic 精确模式下有歌词曲目在暂停中拖回、播放中回拖或曾输出歌词行后恢复落于首句歌词之前时也会发一次 `index: -1` 清行并刷新位置，此时全曲歌词保留。
+        当平台未返回任何歌词数据时，发送 `index: -1`。此时 `data` 不为 `{}`，而是包含完整字段的对象：`timestamp: 0`、`sub_text: ""`、`roma_text: ""`、`text_detailed: {}`、`roma_text_detailed: {}`、`furigana: []`，而 **`progress` 照常反映播放进度**；`text` 不保证为空：平台给出无歌词提示语时原样保留提示原文（不含前置歌名行），没有提示语时为 `""`（共用识别对除 wesing 与 coolradio 外的七家播放器生效，spotify 仅认单行形状，kuwo 在取词有结论之后发出）。wesing 不发 `index: -1`。
+        coolradio 只输出歌曲信息：每次宣告都在同一拍依次发空的 `all_lyrics`（`duration`、`position` 为 0）与 `index: -1`（`text` 为空，`position`、`progress` 为 0），同 applemusic 不可定位的电台流，此后不发歌词行。其余播放器无歌词曲目对应的 `all_lyrics` 为 `count: 0`、`lyrics: []`，二者不一定同时到达：applemusic、spotify、kuwo 换歌时，以及 qqmusic 换歌时一律先发空的 `all_lyrics`，确定没有歌词后才发 `index: -1`（applemusic 精确直读模式下，不可定位电台流、`LyricsState == 1`（明确无词）、`LyricsState == 2`（无时间轴纯文本）及 `LyricsState == 4` 伴明确空 `lyric-id` 在确认当拍即发 `-1`，其余 `LyricsState == 4` 错误态连续维持满 1.5 秒发 `-1`；降级堆扫模式下在线明确空 `lyric-id` 宣告拍即发 `-1`；常规曲目音频慢缓冲期不抢发第 0 秒 `-1`、正时长到达后原地升级，其余等待歌词加载或未开过面板的曲目满 15 秒无词后发 `-1`）；另，applemusic 精确模式下有歌词曲目在暂停中拖回、播放中回拖或曾输出歌词行后恢复落于首句歌词之前时也会发一次 `index: -1` 清行并刷新位置，此时全曲歌词保留。
         `msg.data.index === -1` 表示**当前位置无可显示歌词行**（不要依赖 `msg.data.text` 是否为空，纯音乐提示语会保留原文）；判断**整曲是否存在已加载歌词**应结合最新的 `all_lyrics`（空列表仅表示当前尚无已加载歌词，可能仍在加载或等待打开歌词面板，不能单凭空列表确认整曲无歌词；`all_lyrics` 非空而收到 `index: -1` 如 applemusic 暂停拖回首句之前，仅清空当前行并更新位置，不表示整曲无歌词）。
       requestBody:
         required: true
@@ -2262,7 +2280,7 @@ webhooks:
       summary: 歌词空闲通知事件
       operationId: onLyricIdle
       description: |
-        仅 wesing 发送（cloudmusicv3 / qqmusic / kugou / sodamusic / applemusic / spotify / kuwo 不产生）：歌曲播放结束、切歌或窗口关闭时发送；同一首歌中途更换播放位置的来源时也发一条，随后整套重新宣告（`status_update`、`song_info_update`、`all_lyrics`）。纯通知事件，`data` 始终为 `{}`。
+        仅 wesing 发送（cloudmusicv3 / qqmusic / kugou / sodamusic / applemusic / spotify / kuwo / coolradio 不产生）：歌曲播放结束、切歌或窗口关闭时发送；同一首歌中途更换播放位置的来源时也发一条，随后整套重新宣告（`status_update`、`song_info_update`、`all_lyrics`）。纯通知事件，`data` 始终为 `{}`。
         服务端不会发送清空歌词数据的消息，前端可自行决定是否响应。
       requestBody:
         required: true
@@ -2538,6 +2556,7 @@ components:
           - applemusic
           - spotify
           - kuwo
+          - coolradio
         example: wesing
 
   schemas:
@@ -2621,7 +2640,7 @@ components:
           type: array
           description: |
             后端行为的能力判据，供前端按字段探测；旧版本无此字段。
-            `"init_position_live"`：连接补发与 HTTP `all_lyrics` / `lyric_update` 快照中的 `position` / `progress` 已外推到发送时刻（状态为 `playing` 时按经过时间外推、钳到 `duration`，其余状态为最后记录的值）
+            `"init_position_live"`：连接补发与 HTTP `all_lyrics` / `lyric_update` 快照中的 `position` / `progress` 已外推到发送时刻（状态为 `playing` 时按经过时间外推、钳到 `duration`，`duration` 为 0 的（applemusic 不可定位的电台流、coolradio）不钳、从宣告起外推，其余状态为最后记录的值）
           items:
             type: string
           example: ["init_position_live"]
@@ -2823,9 +2842,25 @@ components:
               type: boolean
               description: kuwo 音频波形音量归一化开关
               example: true
+            coolradio-offset:
+              type: integer
+              description: coolradio 歌词延迟（毫秒），方向同 offset；COOL Radio 只输出歌曲信息，不使用
+              example: -200
+            coolradio-poll:
+              type: integer
+              description: coolradio 轮询间隔（毫秒）
+              example: 30
+            coolradio-idle-hide:
+              type: integer
+              description: coolradio 通道无活跃自动隐藏阈值（秒），0=关闭
+              example: 0
+            coolradio-audio-normalize:
+              type: boolean
+              description: coolradio 音频波形音量归一化开关
+              example: true
         config_effective:
           type: object
-          description: 运行时实际生效的配置值，键集合、顺序与各键含义同 `config`。计入配置层钳制（`poll` 与 `<player>-poll` 钳到 [10,2000]，`audio-normalize-target` 钳到 [-60,0]，`audio-normalize-max-gain` 钳到 [0,45]，`audio-frame-rate` 钳到 [15,60]）、非法值回退、播放器层轮询下限（`cloudmusicv3` 低于 50 抬到 100，`qqmusic` 低于 30 抬到 50，`sodamusic` 低于 200 抬到 200，`applemusic` 低于 50 抬到 50，`spotify` 低于 200 抬到 200，`kuwo` 低于 50 抬到 50）与 Windows 11 下 `park` 强制改为 `fadeout`。某键与 `config` 取值不同，即写下的值未按原样生效
+          description: 运行时实际生效的配置值，键集合、顺序与各键含义同 `config`。计入配置层钳制（`poll` 与 `<player>-poll` 钳到 [10,2000]，`audio-normalize-target` 钳到 [-60,0]，`audio-normalize-max-gain` 钳到 [0,45]，`audio-frame-rate` 钳到 [15,60]）、非法值回退、播放器层轮询下限（`cloudmusicv3` 低于 50 抬到 100，`qqmusic` 低于 30 抬到 50，`sodamusic` 低于 200 抬到 200，`applemusic` 低于 50 抬到 50，`spotify` 低于 200 抬到 200，`kuwo` 低于 50 抬到 50，`coolradio` 低于 200 抬到 200）与 Windows 11 下 `park` 强制改为 `fadeout`。某键与 `config` 取值不同，即写下的值未按原样生效
           example:
             poll: 30
             cloudmusicv3-poll: 100
@@ -2834,6 +2869,7 @@ components:
             applemusic-poll: 50
             spotify-poll: 200
             kuwo-poll: 50
+            coolradio-poll: 200
         config_overwritten:
           type: array
           description: 被更高优先级来源覆盖的配置键名列表，按 `config` 的键顺序。写下但未被采纳的值（如非法的 `cloudmusicv3-effect-strategy`）不计入，被钳制的值仍计入
@@ -2854,7 +2890,8 @@ components:
               - applemusic
               - spotify
               - kuwo
-          example: ["wesing", "cloudmusicv3", "qqmusic", "kugou", "sodamusic", "applemusic", "spotify", "kuwo"]
+              - coolradio
+          example: ["wesing", "cloudmusicv3", "qqmusic", "kugou", "sodamusic", "applemusic", "spotify", "kuwo", "coolradio"]
         player_running:
           type: array
           description: 进程在运行（非 offline / waiting_process）的播放器列表，按注册顺序。standby 计入，故它不表示能取到歌词
@@ -2869,6 +2906,7 @@ components:
               - applemusic
               - spotify
               - kuwo
+              - coolradio
           example: ["wesing"]
         player_status:
           type: object
@@ -2887,6 +2925,7 @@ components:
             applemusic: waiting_process
             spotify: waiting_process
             kuwo: waiting_process
+            coolradio: waiting_process
         endpoints:
           type: object
           description: |
@@ -2954,9 +2993,9 @@ components:
             - `"waiting_process"` - 播放器进程没在运行。`reason` 为 `process_not_running`（本次服务期间没见它运行过）或 `process_exited`（曾在运行、现已退出；保持到进程重新出现为止）。进程是否在运行先于一切判定：已知的读取受阻原因（如版本不受支持、微软商店版、未取得管理员权限）在进程不在运行时只写进 `detail`，进程启动后改报 `standby` 加该原因
             - `"standby"` - 进程在运行，但本服务读不了它；只在进程在运行时出现。`reason` 为 `cdp_disconnected`（调试通道未就绪或已断开）、`version_unsupported`（版本不受支持，含微软商店版）、`no_admin`（无权读取进程或其安装路径，多因播放器以管理员身份运行；读不到安装路径时无从确知不是微软商店版，本服务不结束、重启、修补或注入它，也不连接）、`install_not_found`（未找到安装）或 `metadata_unavailable`（曲目在而读不到曲目信息）。版本不受支持等原因按间隔重查，条件满足即自动恢复、不必重启本服务；重查期间进程退出，在下一个常规轮次即改报 `waiting_process`，不等重查间隔
             - `"waiting_song"` - 已连上，播放器此刻没有当前歌曲。`reason` 为 `no_song`；wesing 的 K 歌播放窗口未打开时为 `window_not_open`。连上之后第一次读到没有歌曲即报（含 wesing 连上时 K 歌窗口已关，不发 `lyric_idle`；wesing 首次连上即处于加载中时以 `waiting_song` / `no_song` 脱离未运行，已宣告歌曲后的换歌加载仍保持静默）。已宣告过歌曲之后再读到没有歌曲：sodamusic、wesing 当即报；kugou 在酷狗明确报告没有当前歌曲（`{"status":"0"}`），或播完停下后仍报上一首（或这首的另一份文件）、播放态为已停止且进度归零（20.1.61 起的版本）时当即报，再次播放按新歌宣告，酷狗没有回复或回复无法识别时不报、保留上一首；kuwo 累计满 2 秒才报（换歌时网页桥会短暂报告没有歌曲，其间保留上一首，2 秒内新歌到来即直接换成新歌、不报此状态；播放态为空的换歌间隙不计入）；cloudmusicv3、qqmusic、spotify 当前不报，保留上一首（qqmusic 连上进程后尚未认领过歌曲且歌名为空或为窗口占位串时已当拍报 `waiting_song` / `no_song`，会话中途无歌待真机探针）。applemusic 精确模式下：连接后空闲无曲（或初连连续 2 秒无法读到播放器对象）、列表播完或清空待播列表（无当前项且控制标志全零满 200 毫秒；仍有非零标志的换歌过渡最多保留 6 秒）时报 `waiting_song`（`no_song`）并清屏；已宣告曲目后核心读取连续 5 秒不可判定，或加载占位项持续 6 秒（未宣告或原 `playing` 时）撤销活跃态并改报 `standby` + `metadata_unavailable` + 清屏。仅当未知版本失配自动降级为旧内存扫描模式时，保留连上至认出在放曲目前（含暂停启动）报 `waiting_song`、换歌加载超 6 秒报 `waiting_song`、换歌 10 秒取不到标题改报 `standby` + `metadata_unavailable` 的旧行为
-            - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic 为 `歌手 - 歌曲名`），详见 SongInfo.title
+            - `"playing"` - 播放中，`detail` 为歌曲标题。拼接顺序按播放器而异（wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，kugou / sodamusic / applemusic / coolradio 为 `歌手 - 歌曲名`），详见 SongInfo.title
             - `"paused"` - 暂停中，`detail` 为歌曲标题。通常伴随一条 `playback_pause`，但不保证：kugou、sodamusic、kuwo 与 applemusic（精确模式）宣告新歌时（含暂停态启动、暂停中切歌），都按当时的原生播放态直接发 `playing` 或 `paused`，此时若为 `paused` 不另发 `playback_pause`（applemusic 精确模式直读原生播放控制位且与音量/静音正交，放歌中静音或界面进度停更不误报 `paused`，同曲播放中启用双档暂停去抖（原位暂停 350 毫秒；点击/拖动跳转 900 毫秒，本地音频渲染帧活跃推进时保活至最高 5 秒硬上限）吸收本地音频跳转瞬态停止不误报 `paused`，恢复播放当拍发 `playback_resume` 与 `playing`）。kugou 换歌那一拍读到的播放态既非播放也非暂停（切歌未起播的过渡态）时不发状态，等读到播放或暂停再发，发之前先发对应的 `playback_resume` 或 `playback_pause`；每次连上 CDP 后的第一首例外，按 `paused` 发、不另发 `playback_pause`（酷狗启动后恢复了上次的歌而未播放即是此情形；连上时酷狗已播完停下的，读数与之相同，同样按 `paused` 报），开始播放后照常发 `playback_resume` 与 `playing`。仅当 applemusic 因未知版本失配自动降级为旧内存扫描模式时，新歌起手按播放中计（暂停中切歌时长为 0 不宣告、开播后才宣告），且位置结构失效（连续读不出超过 0.9 秒）时按 `paused` 报（伴随 `playback_pause`），重新找到后补发 `playback_resume` 与 `playing`
-            - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余七家不产生），下游可不为它单独处理
+            - `"loading"` - 保留值：当前版本各播放器均不产出此状态（wesing 的 loading 发送已停用，其余八家不产生），下游可不为它单独处理
             - `"error"` - 保留值：当前版本各播放器均不产出此状态，下游可不为它单独处理
           enum:
             - waiting_process
@@ -3008,20 +3047,21 @@ components:
           type: string
           description: |
             歌曲标题。拼接顺序**按播放器而异**：wesing / cloudmusicv3 / qqmusic / spotify / kuwo 为 `歌曲名 - 歌手`，
-            而 **kugou / sodamusic / applemusic 为 `歌手 - 歌曲名`**（如 `"Taylor Swift - Cruel Summer (伴奏)"`）。
+            而 **kugou / sodamusic / applemusic / coolradio 为 `歌手 - 歌曲名`**（如 `"Taylor Swift - Cruel Summer (伴奏)"`）。
             需要歌名与歌手时请直接读 `name` / `singer`，不要解析 `title`。
-            歌手为空时：wesing / kugou / sodamusic / applemusic / spotify / kuwo 的 `title` 即 `name` 本身（不含分隔符），而 cloudmusicv3 / qqmusic 无条件拼接、会得到带尾随 ` - ` 的 `title`。需要歌名与歌手请直接读 `name` / `singer`。
+            歌手为空时：wesing / kugou / sodamusic / applemusic / spotify / kuwo / coolradio 的 `title` 即 `name` 本身（不含分隔符），而 cloudmusicv3 / qqmusic 无条件拼接、会得到带尾随 ` - ` 的 `title`。需要歌名与歌手请直接读 `name` / `singer`。
             同一首歌内 `title` 不变，之后补发的 `song_info_update`、`all_lyrics` 与 `status_update` 的 `detail` 都沿用宣告时的值，宣告时歌名或歌手为空、之后补上的，`title` 也不改；判断是否换了歌请比较 `title`。同一首歌重新宣告（wesing 更换播放位置的来源、applemusic 降级扫描模式纠正换歌后首次读到的上一首标题）时整套事件再发一遍，`title` 可能改变。
+            coolradio 与 COOL Radio 播放栏的显示一致：没有歌时（节目时段、歌放完之后）`name` 为界面上的节目名或「精彩节目」、`singer` 为电台名，`title` 即 `电台名 - 节目名`，同 applemusic 电台的台标项，接口上不另加标记；歌与节目之间切换时各宣告一次。`name` 只差括号段（如 `(Radio Edit)`）时沿用宣告时的歌名。
             sodamusic 的 `singer` 是平台 `artists[]` 全部艺人名以 ` / ` 连接的结果（多艺人时 `title` 里会出现多个 ` / `）；spotify 的 `singer` 同理，是页面上歌手名以 ` / ` 连接的结果。
           example: "晚风 - 陈婧霏"
         cover:
           type: string
-          description: 封面图片 URL。wesing 的封面地址由专辑 mid 构造，查不到专辑时为空字符串，也不会补发带 cover_base64 的一条。kuwo 按 RID 异步解析封面 URL，规范为 800×800 的图片在 cover_base64，下载完成后补发 song_info_update。applemusic 的封面取自本地缓存原图（降级旧扫描模式取自进程内存属性存储的图片字节）、没有外部 URL：`cover` 恒为空字符串，图片在 `cover_base64`；spotify 两者都有：`cover` 为页面上的图 URL（300×300），`cover_base64` 是同一张图 640×640 那一档异步下载后补发的（取不到时改用 `cover` 下载），两条的 `cover` 相同
+          description: 封面图片 URL。wesing 的封面地址由专辑 mid 构造，查不到专辑时为空字符串，也不会补发带 cover_base64 的一条。kuwo 按 RID 异步解析封面 URL，规范为 800×800 的图片在 cover_base64，下载完成后补发 song_info_update。applemusic 的封面取自本地缓存原图（降级旧扫描模式取自进程内存属性存储的图片字节）、没有外部 URL：`cover` 恒为空字符串，图片在 `cover_base64`；spotify 两者都有：`cover` 为页面上的图 URL（300×300），`cover_base64` 是同一张图 640×640 那一档异步下载后补发的（取不到时改用 `cover` 下载），两条的 `cover` 相同；coolradio 的 `cover` 为 COOL Radio 播放栏此刻显示的那张图的原地址（歌曲封面，或节目封面、台标），先发只带 `cover` 的一条，下载后补发带 `cover_base64` 的；同一首歌内界面换图即发一条带新 `cover` 的（`cover_base64` 为空），再补发新图，`title` 不变
           example: "http://imgcache.qq.com/music/photo/mid_album_800/r/k/003JA09X2m9xrk.jpg"
         cover_base64:
           type: string
           description: |
-            封面图片的 data URI（`data:<MIME>;base64,…`），统一为 800×800：源图已是 800×800 的 JPEG 或 PNG 原样发出（MIME 为 `image/jpeg` 或 `image/png`）；其余 JPEG / PNG 居中裁成正方形（非正方形裁去长边两端、不留边、不变形）再缩放到 800×800、编码为 JPEG（`image/jpeg`），透明处为黑底。处理不了的（不是 JPEG / PNG、宽或高超过 3200、CMYK 的 JPEG、扫描过多的 JPEG、解码失败）原样发出，尺寸与格式不保证。
+            封面图片的 data URI（`data:<MIME>;base64,…`），统一为 800×800。格式按文件头识别 JPEG、PNG、webp，不看扩展名与 Content-Type。源图本就是 800×800 的原样发出，MIME 按格式改正为 `image/jpeg`、`image/png` 或 `image/webp`，透明照原样；其余整图等比缩进 800×800 的画幅、居中，不裁切、不变形，长边贴满 800，非正方形源图四周的空白为全透明，编码为 PNG（`data:image/png;base64,…`），源图的透明照原样保留，显示时透出前端自己的底色。以下情况原样发出（原字节、原 MIME），尺寸与格式不保证：格式不支持（gif、bmp 等）、宽或高超过 8192、按图片头估算解码与缩放所需内存超过 350 MB（如 8192×8192 的渐进式 JPEG、16 位或隔行的 PNG、无损 webp）、CMYK 的 JPEG、扫描过多的 JPEG、解码失败。宽或高超过 3200、不超过 8192 的照常缩放。issue #299 之前，非 800×800 的源图居中裁成正方形（裁去长边两端）后编码为 JPEG、透明处为黑底，webp 与宽或高超过 3200 的原样发出。
             部分播放器的封面 base64 通过异步 HTTP 下载获取，歌曲开始播放时会先发送一条 cover_base64 为空串的 song_info_update（键始终存在，cover 是封面 URL），待封面下载完成后再补发一条 cover_base64 有值的完整版本；下载失败或超时时，补发的这一条 cover_base64 可能仍为空串（如 kugou）。前端应使用最新收到的数据覆盖即可，判断有没有图看 cover_base64 是否为空串。
             applemusic 精确模式下根据 `Artwork.Uri` 在独立后台任务中只读本地缓存原图（校验完整 JPEG/PNG、消除灰黑底占位图）并规范化为 800×800（缩放不挡歌词），宣告的第一条 cover_base64 通常为空串，原图落盘并规范化完成后补发一条带图的（刚切歌尚未写完时按 0.3/1/3/7/15 秒退避重读）；若曲目带封面对象（`Artwork != 0`）而 `Artwork.Uri` 偏移失配、为空或非 `amp-artwork-id://`（如本地音频内嵌封面），精确模式维持原生状态与亚秒时钟不变，有界局部回退扫描进程内存属性存储（PropStore）缩略图并在后台过滤音符占位图与换歌残留旧图后按同退避补发（重试耗尽不发占位图；`Artwork == 0` 明确无封面时不扫堆）；降级旧扫描模式下取内存缩略图，与上一首同图同专辑时随第一条一起到、换歌残留旧图时同样延迟补发。
           example: "data:image/jpeg;base64,/9j/4AAQSkZJRg..."
@@ -3034,7 +3074,7 @@ components:
           type: integer
           description: |
             歌词行号。
-            特殊值 `-1` 表示平台未返回任何可用歌词数据（并非等同于「纯音乐」）。此时 `data` 仍是完整对象、不是 `{}`：`sub_text` 与 `roma_text` 为空、`timestamp` 为 `0`、`play_time` 为 `0`（无行可播出）、`text_detailed` 与 `roma_text_detailed` 为 `{}`、`furigana` 为 `[]`，而 `position` / `progress` 照常反映整曲播放位置；`text` 不保证为空：平台给出无歌词提示语时原样保留提示原文（不含前置歌名行），没有提示语时为 `""`（共用识别对除 wesing 外的七家播放器生效，spotify 仅认单行形状，kuwo 在取词有结论之后发出）。wesing 不发 `-1`。对应的 `all_lyrics` 为 `count: 0`、`lyrics: []`，二者不一定同时到达（applemusic、spotify、kuwo 换歌时，以及 qqmusic 换歌时一律先发空的 `all_lyrics`，确定没有歌词后才发 -1；applemusic 精确直读模式下不可定位电台流、`LyricsState == 1`、`LyricsState == 2`（无时间轴纯文本）及 `LyricsState == 4` 伴明确空 `lyric-id` 当拍即发 -1，其余 `LyricsState == 4` 错误态连续维持满 1.5 秒发 -1，降级堆扫模式下在线明确空 `lyric-id` 宣告拍即发 -1，常规曲目慢音频缓冲期不抢发第 0 秒 -1、正时长到达原地升级，有歌词曲目在暂停中拖回、播放中回拖或曾推词后恢复落于首句歌词之前时亦发一次 `index: -1` 刷新位置但保留已加载歌词）。
+            特殊值 `-1` 表示平台未返回任何可用歌词数据（并非等同于「纯音乐」）。此时 `data` 仍是完整对象、不是 `{}`：`sub_text` 与 `roma_text` 为空、`timestamp` 为 `0`、`play_time` 为 `0`（无行可播出）、`text_detailed` 与 `roma_text_detailed` 为 `{}`、`furigana` 为 `[]`，而 `position` / `progress` 照常反映整曲播放位置；`text` 不保证为空：平台给出无歌词提示语时原样保留提示原文（不含前置歌名行），没有提示语时为 `""`（共用识别对除 wesing 与 coolradio 外的七家播放器生效，spotify 仅认单行形状，kuwo 在取词有结论之后发出）。wesing 不发 `-1`。对应的 `all_lyrics` 为 `count: 0`、`lyrics: []`；coolradio 每次宣告都在同一拍依次发这两条（`duration`、`position` 为 0），同 applemusic 不可定位的电台流，此后不发歌词行；其余播放器二者不一定同时到达（applemusic、spotify、kuwo 换歌时，以及 qqmusic 换歌时一律先发空的 `all_lyrics`，确定没有歌词后才发 -1；applemusic 精确直读模式下不可定位电台流、`LyricsState == 1`、`LyricsState == 2`（无时间轴纯文本）及 `LyricsState == 4` 伴明确空 `lyric-id` 当拍即发 -1，其余 `LyricsState == 4` 错误态连续维持满 1.5 秒发 -1，降级堆扫模式下在线明确空 `lyric-id` 宣告拍即发 -1，常规曲目慢音频缓冲期不抢发第 0 秒 -1、正时长到达原地升级，有歌词曲目在暂停中拖回、播放中回拖或曾推词后恢复落于首句歌词之前时亦发一次 `index: -1` 刷新位置但保留已加载歌词）。
             `msg.data.index === -1` 表示**当前位置无可显示歌词行**（不要依赖 `msg.data.text` 是否为空，纯音乐提示语会保留原文）；判断**整曲是否存在已加载歌词**应结合最新的 `all_lyrics`（空列表仅表示当前尚无已加载歌词，可能仍在加载或等待打开歌词面板，不能单凭空列表确认整曲无歌词；`all_lyrics` 非空而收到 `index: -1` 如 applemusic 暂停拖回首句之前，仅清空当前行并更新位置，不表示整曲无歌词）。
           example: 1
         text:
@@ -3079,7 +3119,7 @@ components:
           type: array
           description: |
             本行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段序列，绝不为 `null`；无注音行恒为空数组 `[]`（`all_lyrics` 的行与 `lyric_update` 取自同一份歌词）。
-            当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 标签且通过全曲目标字符游标守恒校验时提供（翻译与音译轨残留的 `[kana:]` 会被忽略；无 `[kana:]` 曲目不加载本地词典兜底）；无 `[kana:]` 曲目、无注音行、`index: -1` 及其余七家播放器（`wesing`、`cloudmusicv3`、`kugou`、`sodamusic`、`applemusic`、`spotify`、`kuwo`）恒为空数组 `[]`。
+            当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 标签且通过全曲目标字符游标守恒校验时提供（翻译与音译轨残留的 `[kana:]` 会被忽略；无 `[kana:]` 曲目不加载本地词典兜底）；无 `[kana:]` 曲目、无注音行、`index: -1` 及其余八家播放器（`wesing`、`cloudmusicv3`、`kugou`、`sodamusic`、`applemusic`、`spotify`、`kuwo`、`coolradio`）恒为空数组 `[]`。
             与 `roma_text` / `roma_text_detailed`（整句音译）完全正交、互不覆盖，前端可独立开关。
             非空时按阅读顺序覆盖整行，至少包含一个带 `ruby` 的片段，相邻无注音纯文本片段已合并（如 `[{"text":"こっち"},{"text":"向","ruby":"む"},{"text":"いて "},{"text":"一","ruby":"いっ"},{"text":"瞬","ruby":"しゅん"},{"text":"だけ"}]`，熟字训如 `[{"text":"明日","ruby":"あした"}]`）。
             双模式前端拼接契约：
@@ -3128,7 +3168,7 @@ components:
           type: array
           description: |
             本行的振假名（汉字、`々` 或全角数字顶部假名注音）有序分段序列，绝不为 `null`；无注音行恒为空数组 `[]`。
-            当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 标签且通过全曲目标字符游标守恒校验时提供（翻译与音译轨残留的 `[kana:]` 会被忽略；无 `[kana:]` 曲目不加载本地词典兜底）；无 `[kana:]` 曲目、无注音行及其余七家播放器（`wesing`、`cloudmusicv3`、`kugou`、`sodamusic`、`applemusic`、`spotify`、`kuwo`）恒为空数组 `[]`。
+            当前仅 `qqmusic` 在在线或本地关联/缓存主歌词携带有效 `[kana:]` 标签且通过全曲目标字符游标守恒校验时提供（翻译与音译轨残留的 `[kana:]` 会被忽略；无 `[kana:]` 曲目不加载本地词典兜底）；无 `[kana:]` 曲目、无注音行及其余八家播放器（`wesing`、`cloudmusicv3`、`kugou`、`sodamusic`、`applemusic`、`spotify`、`kuwo`、`coolradio`）恒为空数组 `[]`。
             与 `roma_text` / `roma_text_detailed`（整句音译）完全正交、互不覆盖，前端可独立开关。
             非空时按阅读顺序覆盖整行，至少包含一个带 `ruby` 的片段，相邻无注音纯文本片段已合并（如 `[{"text":"こっち"},{"text":"向","ruby":"む"},{"text":"いて "},{"text":"一","ruby":"いっ"},{"text":"瞬","ruby":"しゅん"},{"text":"だけ"}]`，熟字训如 `[{"text":"明日","ruby":"あした"}]`）。
             双模式前端拼接契约：
