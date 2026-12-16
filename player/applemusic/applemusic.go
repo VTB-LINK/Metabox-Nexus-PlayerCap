@@ -1191,7 +1191,7 @@ func (s *session) staleCover(np mem.NowPlaying, h uint64) bool {
 }
 
 // setCover 采用这张图作当前曲目的封面。h 是原始字节的哈希，换图判定（applyCover、staleCover）都按它，不受
-// 规范化影响。cover_base64 要规范为 800×800（player.CoverDataURI），在独立 goroutine 里做、由 pollCover 落地：
+// 规范化影响。cover_base64 要规范为长边 800（player.CoverDataURI），在独立 goroutine 里做、由 pollCover 落地：
 // 本机 1200² 的 JPEG 约 75ms、1600² 的约 170ms，在轮询 goroutine 里同步做时这期间不读位置、不推歌词行
 // （issue #110）。代价是宣告时还没缩放完的先发不带图的 song_info_update、落地后再补一条。上一次缩放的
 // 正是这张图（同一张专辑连着放、同一首重新宣告）就当场用，不再缩放；原始字节照样记下：之后在飞的另一张

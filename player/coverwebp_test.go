@@ -1,7 +1,8 @@
 package player
 
-// 本文件只测 webp 封面的规范化（issue #299）：有损、无损、带透明各类按文件头识别，整图缩进 800×800 的画幅编成 PNG，
-// 透明保留；恰为 800×800 的原字节放行、MIME 改为 image/webp；扩展名与 Content-Type 与实际格式不符时以文件头为准。
+// 本文件只测 webp 封面的规范化（issue #299）：有损、无损、带透明各类按文件头识别，整图等比缩放到长边 800 编成 PNG
+// （issue #302），透明保留；长边恰为 800 的原字节放行、MIME 改为 image/webp；扩展名与 Content-Type 与实际格式不符时
+// 以文件头为准。
 // 夹具见 coverfixture_test.go 文件头。
 //
 // 变异自证（均实测，逐条记在各用例注释里）。
@@ -17,32 +18,31 @@ import (
 
 func typeName(v any) string { return fmt.Sprintf("%T", v) }
 
-// 有损（VP8）、无损（VP8L）、有损加透明通道（VP8X + ALPH）的 1000×600 webp 都缩进 800×800 的画幅（占 (0,160)-(800,640)）
-// 编成 PNG，MIME 不论入参（含标成 image/jpeg 的，云听图床以 .jpeg 结尾的就是 webp）。渐变图逐点核对 R 随 x、G 随 y 的
-// 对应关系（与 TestCoverLetterboxMapsPixels 同一算式；容差无损 12、有损 20，有损的 4:2:0 色度在边缘偏差实测到 15），
-// 画幅上下为全透明。带透明的那张：左半全透明、其后四分之一半透明红（alpha 128）、右四分之一不透明红，输出照样保留
-// （有损编码下纯红实测偏到 238,14,13，颜色容差 24）。
+// 有损（VP8）、无损（VP8L）、有损加透明通道（VP8X + ALPH）的 1000×600 webp 都缩放为 800×480（issue #302，尺寸由
+// assertResized 核对）编成 PNG，MIME 不论入参（含标成 image/jpeg 的，云听图床以 .jpeg 结尾的就是 webp）。渐变图逐点核对
+// R 随 x、G 随 y 的对应关系（与 TestCoverMapsPixels 同一算式；容差无损 12、有损 20，有损的 4:2:0 色度在边缘偏差实测到
+// 15），上下两行也在其内。带透明的那张：左半全透明、其后四分之一半透明红（alpha 128）、右四分之一不透明红，输出照样保留，
+// 四角左侧透明、右侧不透明（有损编码下纯红实测偏到 238,14,13，颜色容差 24）。
 //
-// 变异自证：去掉 webp 解码器的注册，五例都原样退回而红；格式白名单去掉 webp，同样五例红；PNG 路径也先铺白底，五例红；
-// 改回居中裁切，五例红。
+// 变异自证：去掉 webp 解码器的注册，五例都原样退回而红；格式白名单去掉 webp，同样五例红。以下实测：PNG 路径也先铺白底，
+// 「有损加透明通道」一例红；源矩形四周各裁去短边的 10%，不透明四例红；缩放进画布时四周各留 1 像素，五例都红；画布改回
+// 800×800（输出矩形贴左上）或恢复 #299 的画幅，五例都红（尺寸不符）。
 func TestCoverWebPResized(t *testing.T) {
 	fit := coverFit(1000, 600)
 	near := func(tol int) func(t *testing.T, out image.Image) {
 		return func(t *testing.T, out image.Image) {
 			t.Helper()
 			const w, h = 1000, 600
-			sx := func(x int) float64 { return (float64(x-fit.Min.X)+0.5)*w/float64(fit.Dx()) - 0.5 }
-			sy := func(y int) float64 { return (float64(y-fit.Min.Y)+0.5)*h/float64(fit.Dy()) - 0.5 }
+			sx := func(x int) float64 { return (float64(x)+0.5)*w/float64(fit.Dx()) - 0.5 }
+			sy := func(y int) float64 { return (float64(y)+0.5)*h/float64(fit.Dy()) - 0.5 }
 			r := func(x int) int { return int(max(0, sx(x))*255/(w-1) + 0.5) }
 			g := func(y int) int { return int(max(0, sy(y))*255/(h-1) + 0.5) }
 			for _, p := range []int{0, 200, 400, 799} {
-				rgbNear(t, out, p, 400, [3]int{r(p), g(400), 128}, tol)
+				rgbNear(t, out, p, 240, [3]int{r(p), g(240), 128}, tol)
 			}
-			for _, y := range []int{fit.Min.Y, 300, 500, fit.Max.Y - 1} {
+			for _, y := range []int{0, 120, 360, fit.Max.Y - 1} {
 				rgbNear(t, out, 400, y, [3]int{r(400), g(y), 128}, tol)
 			}
-			rgbaNear(t, out, 400, fit.Min.Y-1, clear0, 0)
-			rgbaNear(t, out, 400, fit.Max.Y, clear0, 0)
 		}
 	}
 	cases := []struct {
@@ -55,11 +55,14 @@ func TestCoverWebPResized(t *testing.T) {
 		{"无损标成 image/png", "lossless-1000x600.webp", "image/png", near(12)},
 		{"有损加透明通道", "lossy-alpha-1000x600.webp", "image/webp", func(t *testing.T, out image.Image) {
 			// 输出 x 对应源图 x×1.25：x<400 全透明、400≤x<600 半透明红、x≥600 不透明红。
-			rgbaNear(t, out, 0, 400, clear0, 0)
-			rgbaNear(t, out, 300, 400, clear0, 0)
-			rgbaNear(t, out, 500, 400, color.NRGBA{255, 0, 0, 128}, 24)
-			rgbaNear(t, out, 799, 400, opRed, 24)
-			rgbaNear(t, out, 799, 0, clear0, 0) // 画幅外
+			rgbaNear(t, out, 0, 240, clear0, 0)
+			rgbaNear(t, out, 300, 240, clear0, 0)
+			rgbaNear(t, out, 500, 240, color.NRGBA{255, 0, 0, 128}, 24)
+			rgbaNear(t, out, 799, 240, opRed, 24)
+			for _, y := range []int{0, 479} { // 四角
+				rgbaNear(t, out, 0, y, clear0, 0)
+				rgbaNear(t, out, 799, y, opRed, 24)
+			}
 		}},
 	}
 	for _, c := range cases {
@@ -68,9 +71,9 @@ func TestCoverWebPResized(t *testing.T) {
 }
 
 // 恰为 800×800 的 webp 不解码，原字节放行（有损、无损不透明、无损带透明都一样，透明照原样），MIME 不论入参都改为
-// image/webp。
+// image/webp。长边为 800 的非正方形 webp 没有入库的夹具，放行条件由 TestCoverPassesThrough800 的 JPEG、PNG 例覆盖。
 //
-// 变异自证：放行时 MIME 改回沿用入参，入参不是 image/webp 的两例红；删掉 800×800 放行那一句，三例都被重编码为 PNG 而红。
+// 变异自证：放行时 MIME 改回沿用入参，入参不是 image/webp 的两例红；删掉长边 800 放行那一句，三例都被重编码为 PNG 而红。
 func TestCoverWebP800(t *testing.T) {
 	for _, c := range []struct{ name, file, mime string }{
 		{"有损", "lossy-800.webp", "image/jpeg"},

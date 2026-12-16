@@ -1,7 +1,7 @@
 package player
 
 // 本文件只测单边超过 3200 的封面（issue #299）：解码前的那条警告、按图片头估算的峰值内存与 350 MB 的预算、
-// 居中正方形边长超过 3200 时先做的盒式平均，以及历城音乐广播台标那种 8192×8192 基线 4:2:0 JPEG 能解码缩放到 800×800。
+// 宽高都超过 3200 时先做的盒式平均，以及历城音乐广播台标那种 8192×8192 基线 4:2:0 JPEG 能解码缩放到 800×800。
 //
 // 变异自证（均实测，逐条记在各用例注释里）。
 
@@ -26,31 +26,32 @@ func logLines(out, prefix string) []string {
 	return got
 }
 
-// 单边超过 3200 才在解码前打一条 Warn，写明播放器名、原图宽高与 3200，有封面地址的写上地址；每次规范化至多一条
-// Warn：超过 8192、估算内存超预算的不解码，只有原样退回的那一条（同样带地址）；解码前已警告过、随后解码失败的，
-// 失败那条记 Detail。日志随界面语言翻译（测试在中文下跑），故只按图标前缀、尺寸、数字与地址认。
+// 单边超过 3200 才在解码前打一条 Warn，写明播放器名、原图宽高、3200 与缩放后的尺寸（issue #302），有封面地址的写上
+// 地址；每次规范化至多一条 Warn：超过 8192、估算内存超预算的不解码，只有原样退回的那一条（同样带地址）；解码前已警告过、
+// 随后解码失败的，失败那条记 Detail。日志随界面语言翻译（测试在中文下跑），故只按图标前缀、尺寸、数字与地址认。
 //
 // 变异自证：阈值改成 `>= coverWarnSide`，两个「不警告」例红；不调用解码前的回调，五个解码前该警告的例红；
 // 解码后的失败不降为 Detail（照打 Warn），「解码失败」一例红（两条 Warn）；警告与原样退回那条都不带地址，带地址的
-// 六例红；回调挪到估算之前，「估算超预算」一例红（原样退回那条降为 Detail）；硬上限改回 3200，「解码失败」一例红。
+// 六例红；回调挪到估算之前，「估算超预算」一例红（原样退回那条降为 Detail）；硬上限改回 3200，「解码失败」一例红；
+// 警告里缩放后的尺寸写死为 800x800，3201x10、10x3201、8192x10、「没有地址」四例红（实测）。
 func TestCoverLargeWarn(t *testing.T) {
 	const url = "https://img.test/logo.jpeg"
 	cases := []struct {
 		name, player, url string
 		src               []byte
-		large             string // 解码前那条警告里的「宽x高」，空即不该有
+		large, to         string // 解码前那条警告里的原图「宽x高」与缩放后的「宽x高」，空即不该有
 		asIs              bool   // 原样退回（那一条 Warn 或 Detail 带地址）
 		failDetail        bool   // 原样退回记为 Detail（解码前已警告过）
 	}{
-		{"3200x3200 不警告", "Test", url, photoJPEG(t, 3200, 3200), "", false, false},
-		{"3200x1 不警告", "Test", url, photoJPEG(t, 3200, 1), "", false, false},
-		{"3201x10", "Test", url, photoJPEG(t, 3201, 10), "3201x10", false, false},
-		{"10x3201", "Test", url, photoJPEG(t, 10, 3201), "10x3201", false, false},
-		{"8192x10", "Test", url, photoJPEG(t, 8192, 10), "8192x10", false, false},
-		{"没有地址", "AppleMusic", "", photoJPEG(t, 3201, 10), "3201x10", false, false},
-		{"8193x10 超上限", "Test", url, photoJPEG(t, 8193, 10), "", true, false},
-		{"估算超预算", "Test", url, progressive420(8192, 8192), "", true, false},
-		{"解码失败", "Test", url, withSOFSize(t, photoJPEG(t, 16, 16), 4000, 4000), "4000x4000", true, true},
+		{"3200x3200 不警告", "Test", url, photoJPEG(t, 3200, 3200), "", "", false, false},
+		{"3200x1 不警告", "Test", url, photoJPEG(t, 3200, 1), "", "", false, false},
+		{"3201x10", "Test", url, photoJPEG(t, 3201, 10), "3201x10", "800x2", false, false},
+		{"10x3201", "Test", url, photoJPEG(t, 10, 3201), "10x3201", "2x800", false, false},
+		{"8192x10", "Test", url, photoJPEG(t, 8192, 10), "8192x10", "800x1", false, false},
+		{"没有地址", "AppleMusic", "", photoJPEG(t, 3201, 10), "3201x10", "800x2", false, false},
+		{"8193x10 超上限", "Test", url, photoJPEG(t, 8193, 10), "", "", true, false},
+		{"估算超预算", "Test", url, progressive420(8192, 8192), "", "", true, false},
+		{"解码失败", "Test", url, withSOFSize(t, photoJPEG(t, 16, 16), 4000, 4000), "4000x4000", "800x800", true, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -71,6 +72,13 @@ func TestCoverLargeWarn(t *testing.T) {
 				w := warns[0]
 				if !strings.Contains(w, "["+c.player+"]") || !strings.Contains(w, c.large) || !strings.Contains(w, "3200") {
 					t.Fatalf("警告应含播放器名、%s 与 3200，got %q", c.large, w)
+				}
+				at := ""
+				if c.url != "" {
+					at = ": " + c.url
+				}
+				if !strings.HasSuffix(w, " "+c.to+at) {
+					t.Fatalf("警告应以缩放后的尺寸 %s（及地址）结尾，got %q", c.to, w)
 				}
 				if c.url != "" && !strings.HasSuffix(w, ": "+c.url) {
 					t.Fatalf("警告应以地址结尾，got %q", w)
@@ -320,13 +328,13 @@ func TestCoverSrcMatchesDecoder(t *testing.T) {
 	}
 }
 
-// coverPeak 的手算值与 8192² 各形态对 350 MB 预算的判定。缩放缓冲为「画幅内宽 × 源高 × 32」，画布与 PNG 编码合计按
-// 两张画布（5,120,000）计。历城台标（基线 4:2:0、3,067,363 字节）：输入 3,067,363 + 源图 100,663,296 + 中间图
+// coverPeak 的手算值与 8192² 各形态对 350 MB 预算的判定。缩放缓冲为「输出宽 × 源高 × 32」，画布与 PNG 编码合计按
+// 两张 800² 画布（5,120,000）计，是上界（issue #302 起画布即输出矩形，非正方形的小于 800²）。历城台标（基线 4:2:0、3,067,363 字节）：输入 3,067,363 + 源图 100,663,296 + 中间图
 // 1365²×4 = 7,452,900 + 缩放缓冲 800×1365×32 = 34,944,000 + 5,120,000 = 151,247,559。
 //
 // 变异自证：盒式平均不看快速路径（一律按缩小后算），「8192² 不走快速路径」与「有损加未压缩透明通道 webp」的判定两例红；
 // 盒式平均之后的缓冲仍按原高算，历城、3201²、8192×4000、4000×8192 与基线 4:4:4、8 位 RGB PNG 的判定六例红；缓冲宽
-// 取 800 而不取画幅内宽，「10×8192」「4000×8192」两例红；输入字节不计，历城与「8192² 不走快速路径」两例红；盒式平均的
+// 取 800 而不取输出宽，「10×8192」「4000×8192」两例红；输入字节不计，历城与「8192² 不走快速路径」两例红；盒式平均的
 // 条件改看长边（短边不超过 3200 的也做），「8192×10」「10×8192」两例红。
 func TestCoverPeak(t *testing.T) {
 	const li, canvas = 100_663_296, 5_120_000 // 8192² 基线 4:2:0 的源图；画布与 PNG 编码
@@ -342,7 +350,7 @@ func TestCoverPeak(t *testing.T) {
 		{"3200² 不做盒式平均", coverSrc{1000, true}, 0, 3200, 3200, 1000 + 81_920_000 + canvas},
 		{"3201² 三倍盒式平均", coverSrc{1000, true}, 0, 3201, 3201, 1000 + 1067*1067*4 + 800*1067*32 + canvas},
 		{"8192×10 短边不超过 3200 不做", coverSrc{1000, true}, 0, 8192, 10, 1000 + 800*10*32 + canvas},
-		{"10×8192 缓冲宽为画幅内宽 1", coverSrc{1000, true}, 0, 10, 8192, 1000 + 1*8192*32 + canvas},
+		{"10×8192 缓冲宽为输出宽 1", coverSrc{1000, true}, 0, 10, 8192, 1000 + 1*8192*32 + canvas},
 		{"8192×4000", coverSrc{1000, true}, 0, 8192, 4000, 1000 + 1365*666*4 + 800*666*32 + canvas},
 		{"4000×8192", coverSrc{1000, true}, 0, 4000, 8192, 1000 + 666*1365*4 + 391*1365*32 + canvas},
 	} {
@@ -380,7 +388,7 @@ func TestCoverPeak(t *testing.T) {
 }
 
 // 盒式平均的倍数：宽或高不超过 3200 的不做，都超过的取 ⌈长边 / 1600⌉；平均后长边在 1067～1600 之间，宽高都不小于
-// 它们在画幅里的边长（不放大）。
+// 它们在输出里的边长（不放大）。
 //
 // 变异自证：阈值改成 `< coverWarnSide`（3200 也做），3200²、8192×3200 两例红；条件改看长边，8192×10、10×8192、8192×3200
 // 三例红；改成向下取整，3201²、4801²、6401²、8192²、8192×3201、3201×8192 六例红；倍数按短边算，8192×3201、3201×8192 两例红。
@@ -394,7 +402,7 @@ func TestCoverBoxFactor(t *testing.T) {
 				t.Fatalf("coverBoxFactor(%d, %d) = %d，期望 %d", w, h, k, want)
 			}
 			if fit := coverFit(w, h); k > 1 && (max(w, h)/k < 1067 || max(w, h)/k > coverBoxSide || w/k < fit.Dx() || h/k < fit.Dy()) {
-				t.Fatalf("%dx%d 缩小后为 %dx%d，长边应在 1067～1600、不小于画幅 %v", w, h, w/k, h/k, fit)
+				t.Fatalf("%dx%d 缩小后为 %dx%d，长边应在 1067～1600、不小于输出 %v", w, h, w/k, h/k, fit)
 			}
 		})
 	}
@@ -500,13 +508,13 @@ func TestCoverShrink(t *testing.T) {
 	}
 }
 
-// 宽高都超过 3200 的经盒式平均再缩进画幅，输出像素与源图的对应同 TestCoverLetterboxMapsPixels（容差 10），覆盖三种
-// 快速路径：JPEG 解出 YCbCr、RGB 的 PNG 解出 RGBA、带透明通道的 PNG 解出 NRGBA（一个像素 alpha 为 254）；灰度 JPEG
-// 不走快速路径，直接缩放。3400×3206 按长边取 3 倍，平均成 1133×1068（宽多出的 1 像素裁去），画幅为 (0,23)-(800,777)。
-// 分配量证明走了哪条路：快速路径小于「解码分配 + 60 MB」，不做盒式平均时缩放缓冲 800×3206×32 = 82 MB，必然超过。
+// 宽高都超过 3200 的经盒式平均再缩放，输出像素与源图的对应同 TestCoverMapsPixels（容差 10），覆盖三种快速路径：
+// JPEG 解出 YCbCr、RGB 的 PNG 解出 RGBA、带透明通道的 PNG 解出 NRGBA（一个像素 alpha 为 254）；灰度 JPEG 不走快速
+// 路径，直接缩放。3400×3206 按长边取 3 倍，平均成 1133×1068（宽多出的 1 像素裁去），输出为 800×754。分配量证明走了
+// 哪条路：快速路径小于「解码分配 + 60 MB」，不做盒式平均时缩放缓冲 800×3206×32 = 82 MB，必然超过。
 //
 // 变异自证：规范化时不做盒式平均，三个快速路径例的分配量红；盒式平均之后的源矩形仍用原图的矩形（坐标错位），三例的
-// 像素对应红；PNG 路径也先铺白，三例的画幅外透明检查红。
+// 像素对应红；画布改回 800×800（输出矩形贴左上），四例红（尺寸不符）；恢复 #299 的画幅，前置的输出矩形检查红（实测）。
 func TestCoverShrinkMapsPixels(t *testing.T) {
 	skipUnderRace(t)
 	const w, h = 3400, 3206
@@ -520,11 +528,11 @@ func TestCoverShrinkMapsPixels(t *testing.T) {
 		}
 	}
 	fit := coverFit(w, h)
-	if fit != image.Rect(0, 23, 800, 777) {
-		t.Fatalf("前置：画幅应为 (0,23)-(800,777)，got %v", fit)
+	if fit != image.Rect(0, 0, 800, 754) {
+		t.Fatalf("前置：输出应为 800×754，got %v", fit)
 	}
 	sx := func(x int) float64 { return math.Max(0, (float64(x)+0.5)*w/float64(fit.Dx())-0.5) }
-	sy := func(y int) float64 { return math.Max(0, (float64(y-fit.Min.Y)+0.5)*h/float64(fit.Dy())-0.5) }
+	sy := func(y int) float64 { return math.Max(0, (float64(y)+0.5)*h/float64(fit.Dy())-0.5) }
 	for _, c := range []struct {
 		name   string
 		src    []byte
@@ -556,13 +564,11 @@ func TestCoverShrinkMapsPixels(t *testing.T) {
 			if c.gray {
 				return
 			}
-			for _, y := range []int{fit.Min.Y, fit.Min.Y + 1, 200, 400, 600, fit.Max.Y - 2, fit.Max.Y - 1} {
+			for _, y := range []int{0, 1, 200, 400, 600, fit.Max.Y - 2, fit.Max.Y - 1} {
 				if g := nrgbaAt(dec, 400, y).G; !near(g, sy(y)*255/(h-1)) {
 					t.Errorf("输出第 %d 行 G=%d，期望约 %.0f", y, g, sy(y)*255/(h-1))
 				}
 			}
-			rgbaNear(t, dec, 400, fit.Min.Y-1, clear0, 0)
-			rgbaNear(t, dec, 400, fit.Max.Y, clear0, 0)
 		})
 	}
 }

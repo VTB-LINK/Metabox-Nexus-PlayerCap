@@ -112,7 +112,8 @@ func (g *SessionRUMGate[T]) Flush(flushFn func(T)) {
 	g.mu.Unlock()
 }
 
-// CoverOutcome 描述封面下载与 800×800 规范化的脱敏处理结果（不含封面 URL 或错误原文）。
+// CoverOutcome 描述封面下载与规范化（长边 800）的脱敏处理结果（不含封面 URL 或错误原文）。
+// Action 的 passthrough_800 为长边恰为 800、原字节放行，resized_800 为缩放到长边 800。
 type CoverOutcome struct {
 	Action         string
 	FallbackReason string

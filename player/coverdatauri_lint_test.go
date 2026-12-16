@@ -4,9 +4,9 @@ package player
 //
 // # 为什么要门禁
 //
-// 封面统一为 800×800 挂在 CoverDataURI 上（FetchCoverBase64 的末尾与 applemusic 的 setCover 都经它）。日后
+// 封面统一规范为长边 800 挂在 CoverDataURI 上（FetchCoverBase64 的末尾与 applemusic 的 setCover 都经它）。日后
 // 新增的播放器若自己把图片字节拼成 data URI，发出的封面就绕过了规范化：不报错、不 panic，测试照样绿，只是
-// 那一家的 cover_base64 又不是 800×800。
+// 那一家的 cover_base64 又不是长边 800。
 //
 // # 它守什么、不守什么
 //
@@ -57,7 +57,7 @@ func TestCoverBase64OnlyViaCoverDataURI(t *testing.T) {
 	}
 	if len(others) > 0 {
 		t.Errorf("以下位置自己拼了 data URI（含 \";base64,\" 的字面量）：\n  %s\n\n"+
-			"cover_base64 一律经 player.CoverDataURI 生成，它把封面规范为 800×800（issue #101）。\n"+
+			"cover_base64 一律经 player.CoverDataURI 生成，它把封面规范为长边 800（issue #101、#302）。\n"+
 			"修法：下载的走 player.FetchCoverBase64，已有图片字节的调用 player.CoverDataURI(播放器名, 字节, MIME)。",
 			strings.Join(others, "\n  "))
 	}

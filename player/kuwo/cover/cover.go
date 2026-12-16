@@ -26,7 +26,7 @@ type Result struct {
 	Outcome player.CoverOutcome
 }
 
-// Fetch resolves and downloads artwork, including the shared 800x800 normalization.
+// Fetch resolves and downloads artwork, including the shared normalization (long side 800).
 // Run it in the caller's cancellable cover job, not its playback polling loop.
 // Cancellation propagates to both the URL lookup and the image download, and any
 // result observed after cancellation is discarded.

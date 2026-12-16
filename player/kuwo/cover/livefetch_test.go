@@ -1,7 +1,7 @@
 package cover
 
 // Explicit opt-in integration probe: fetches one known RID and verifies that
-// the production downloader returns decodable, normalized 800x800 artwork.
+// the production downloader returns decodable artwork normalized to a long side of 800.
 import (
 	"bytes"
 	"context"
@@ -35,7 +35,7 @@ func TestLiveFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(b))
-	if err != nil || cfg.Width != 800 || cfg.Height != 800 {
+	if err != nil || max(cfg.Width, cfg.Height) != 800 {
 		t.Fatalf("decoded image %dx%d %s: %v", cfg.Width, cfg.Height, format, err)
 	}
 	t.Logf("RID=%s URL=%s format=%s dimensions=%dx%d bytes=%d sha256=%x", result.RID, result.URL, format, cfg.Width, cfg.Height, len(b), sha256.Sum256(b))

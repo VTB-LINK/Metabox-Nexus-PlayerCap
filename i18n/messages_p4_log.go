@@ -385,10 +385,10 @@ var p4LogMessages = map[string]string{
 	"The song record matching the window title has no mid; the cover is left to retries": "与窗口歌名相符的歌曲记录没有 mid，封面留给重试",
 	"Song mid fetched on retry %d: %s":                                                   "歌曲 mid 重试第 %d 次获取成功: %s",
 
-	// 封面规范化为 800×800（player/cover.go 的 CoverDataURI，issue #101；末尾的 %s 是「: 封面地址」或空串，issue #299）
-	"[%s] cover not normalized, sent as is: %v%s":                                          "[%s] 封面未规范化，原样发出: %v%s",
-	"[%s] cover resized %dx%d → 800x800 (%d → %d bytes, %v)":                               "[%s] cover resized %dx%d → 800x800 (%d → %d bytes, %v)",
-	"[%s] cover is %dx%d, larger than %d on a side; decoding and resizing it to 800x800%s": "[%s] 封面为 %dx%d，单边超过 %d，解码并缩放为 800x800%s",
+	// 封面规范化为长边 800（player/cover.go 的 CoverDataURI，issue #101、#302；末尾的 %s 是「: 封面地址」或空串，issue #299）
+	"[%s] cover not normalized, sent as is: %v%s":                                        "[%s] 封面未规范化，原样发出: %v%s",
+	"[%s] cover resized %dx%d → %dx%d (%d → %d bytes, %v)":                               "[%s] cover resized %dx%d → %dx%d (%d → %d bytes, %v)",
+	"[%s] cover is %dx%d, larger than %d on a side; decoding and resizing it to %dx%d%s": "[%s] 封面为 %dx%d，单边超过 %d，解码并缩放为 %dx%d%s",
 
 	// —— cloudmusicv3、spotify、kugou 的 watchdog 经 player/launch 拉起播放器时退回直接启动（issue #127）——
 	"%s was started directly (its path, arguments or working directory cannot be passed through cmd.exe unchanged); it stays in PlayerCap's process tree, so tools that end PlayerCap together with its child processes (such as OBS autostart plugins) will close it as well": "%s 已改为直接启动（其路径、参数或工作目录无法经 cmd.exe 原样转交）；它留在 PlayerCap 的进程树里，连同子进程一起结束 PlayerCap 的工具（如 OBS 的自启插件）会把它一并关闭",

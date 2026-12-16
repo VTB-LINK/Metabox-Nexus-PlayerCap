@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	coverSide     = 800  // cover_base64 的统一边长（issue #101）
+	coverSide     = 800  // cover_base64 的长边（issue #101、#302）
 	coverWarnSide = 3200 // 单边超过它的解码前打一条警告；宽高都超过它的先做盒式平均（issue #299）
 	coverMaxSide  = 8192 // 单边超过它的不解码、原样发出（issue #299，原为 3200）；历城音乐广播台标恰为 8192²，须能解码
 	coverBoxSide  = 1600 // 盒式平均后的边长上限（见 coverBoxFactor）
@@ -27,7 +27,7 @@ const (
 	//   - 不做盒式平均时（当时输出 JPEG，解码与缩放缓冲两项与现在相同）：基线 4:2:0 JPEG 估 312.9 MB、测 315.7 MB；
 	//     基线 4:4:4 估 413.6、测 416.8；渐进式 4:2:0 估 715.6、测 717.0；渐进式 4:4:4 估 1218.9、测 1220.5；8 位 RGB PNG
 	//     估 480.7、测 482.4。
-	//   - 现行流程（盒式平均、缩进画幅、编 PNG）：基线 4:2:0 JPEG（1.5 MB 与 5.4 MB 两张）估 149.7 / 153.6、测 150.1 / 154.0，
+	//   - 现行流程（盒式平均、缩放、编 PNG）：基线 4:2:0 JPEG（1.5 MB 与 5.4 MB 两张）估 149.7 / 153.6、测 150.1 / 154.0，
 	//     进程峰值工作集 161 / 165 MB，全程 0.99 / 1.20 s（解码 0.45 / 0.56 s、盒式平均 0.18 / 0.19 s、缩放与 PNG 编码
 	//     0.31 / 0.49 s）；基线 4:4:4 估 250.8、测 249.9，1.01 s；8 位 RGB PNG 估 316.2、测 315.7，0.72 s；有损 webp 估 148.5、
 	//     测 150.3，1.39 s。
@@ -44,15 +44,15 @@ const (
 	maxJPEGScans = 12
 )
 
-// coverJPEG 选择规范化的输出：false（现行）为 PNG，保留透明、画幅外全透明；true 为先铺白底、以 Over 合成，再编码为
+// coverJPEG 选择规范化的输出：false（现行）为 PNG，保留透明；true 为先铺白底、以 Over 合成，再编码为
 // JPEG（质量 90）。JPEG 这条路径保留而关闭：issue #299 先定为「透明处铺白、输出 JPEG」，项目负责人 2026-12-16 改为
 // 输出 PNG（透明原样交给前端，不再填充），同时要求 JPEG 加白底的代码留着、只关闭入口。入口只有这一个常量（由
 // normalizeCoverWithReason 传给 renderCover），不做成配置；TestCoverRenderJPEG 直接调用这条路径，保证它不坏。
 const coverJPEG = false
 
-// normalizeCover 是 CoverDataURI 的纯函数部分（不打日志）：已是 800×800 的 JPEG / PNG / webp 原字节放行、MIME 按格式
-// 改正；其余整图等比缩进 800×800 的画幅、居中，四周透明，编成 PNG。处理不了的返回原字节、原 mime 与说明原因的错误。
-// w、h 是源图尺寸（读不出头时为 0）。
+// normalizeCover 是 CoverDataURI 的纯函数部分（不打日志）：长边恰为 800 的 JPEG / PNG / webp 原字节放行、MIME 按格式
+// 改正；其余整图等比缩放到长边 800（保持原比例，不裁切、不留边），编成 PNG。处理不了的返回原字节、原 mime 与说明原因的
+// 错误。w、h 是源图尺寸（读不出头时为 0）。
 func normalizeCover(b []byte, mime string) (out []byte, outMIME string, w, h int, err error) {
 	out, outMIME, w, h, _, err = normalizeCoverWithReason(b, mime, nil)
 	return out, outMIME, w, h, err
@@ -72,11 +72,11 @@ func normalizeCoverWithReason(b []byte, mime string, onLarge func(w, h int)) (ou
 	default: // 本包只注册了这三种；这一支防将来有依赖注册了别的格式
 		return b, mime, w, h, "unsupported_format", i18n.Errorf("unsupported image format %q", format)
 	}
-	if w == coverSide && h == coverSide {
-		return b, outMIME, w, h, "", nil // 放行不解码：只改标签不改字节，透明照原样
-	}
 	if w < 1 || h < 1 || w > coverMaxSide || h > coverMaxSide {
 		return b, mime, w, h, "dimension_out_of_range", i18n.Errorf("image size %dx%d is outside 1-%d", w, h, coverMaxSide)
+	}
+	if max(w, h) == coverSide { // 在尺寸检查之后：800×0 这类头不放行
+		return b, outMIME, w, h, "", nil // 放行不解码：只改标签不改字节，透明照原样
 	}
 
 	if format == "jpeg" {
@@ -103,8 +103,8 @@ func normalizeCoverWithReason(b []byte, mime string, onLarge func(w, h int)) (ou
 	if _, ok := img.(*image.CMYK); ok { // 上面已按头部拦下，这里兜底
 		return b, mime, w, h, "cmyk_jpeg", i18n.Errorf("CMYK JPEG is not re-encoded")
 	}
-	// 整图缩进画幅（issue #299，取代 #113 的居中裁切）：不裁切，长边贴满 800。宽高都超过 3200 的先盒式平均，长边缩到
-	// 1600 以内，BiLinear 的临时缓冲（画幅内宽 × 源高 × 32 字节）随之从 8192² 时的 210 MB 降到 35 MB。
+	// 整图等比缩放到长边 800（issue #302）。宽高都超过 3200 的先盒式平均，长边缩到 1600 以内，BiLinear 的临时缓冲
+	// （输出宽 × 源高 × 32 字节）随之从 8192² 时的 210 MB 降到 35 MB。
 	sr := img.Bounds()
 	if k := coverBoxFactor(w, h); k > 1 {
 		if small := coverShrink(img, sr, k); small != nil {
@@ -117,8 +117,7 @@ func normalizeCoverWithReason(b []byte, mime string, onLarge func(w, h int)) (ou
 	return out, outMIME, w, h, "", nil
 }
 
-// coverFit 返回 w×h 的图等比缩进 800×800 画幅后所占的矩形：长边贴满 800，短边按比例四舍五入（至少 1 像素），
-// 居中；两侧空白之差为奇数时多出的 1 像素在右（下）。正方形占满画幅。
+// coverFit 返回 w×h 的图等比缩放到长边 800 后的输出矩形（左上角在原点）：长边 800，短边按比例四舍五入（至少 1 像素）。
 func coverFit(w, h int) image.Rectangle {
 	dw, dh := coverSide, coverSide
 	if w > h {
@@ -126,15 +125,14 @@ func coverFit(w, h int) image.Rectangle {
 	} else if h > w {
 		dw = max(1, (w*coverSide+h/2)/h)
 	}
-	x0, y0 := (coverSide-dw)/2, (coverSide-dh)/2
-	return image.Rect(x0, y0, x0+dw, y0+dh)
+	return image.Rect(0, 0, dw, dh)
 }
 
-// renderCover 把 img 的 sr 部分缩放进 800×800 画布的 fit 矩形并编码。asJPEG 为假（现行，见 coverJPEG）时画布其余部分
-// 全透明，编为 PNG、保留透明；为真时先把整张画布铺成不透明的白、以 Over 合成（半透明处按白底混合），再编为 JPEG：
-// jpeg.Encode 读 RGBA 预乘后的像素、忽略 alpha，不铺白的话透明处成黑色。
+// renderCover 把 img 的 sr 部分缩放成画布 fit（coverFit 的结果）并编码。asJPEG 为假（现行，见 coverJPEG）时编为 PNG、
+// 保留透明；为真时先把画布铺成不透明的白、以 Over 合成（半透明处按白底混合），再编为 JPEG：jpeg.Encode 读 RGBA
+// 预乘后的像素、忽略 alpha，不铺白的话透明处成黑色。
 func renderCover(img image.Image, sr, fit image.Rectangle, asJPEG bool) ([]byte, string, error) {
-	dst := image.NewRGBA(image.Rect(0, 0, coverSide, coverSide))
+	dst := image.NewRGBA(fit)
 	if asJPEG {
 		xdraw.Draw(dst, dst.Bounds(), image.White, image.Point{}, xdraw.Src)
 	}
@@ -365,7 +363,7 @@ func webpSrc(b []byte, w, h int) coverSrc {
 
 // coverBoxFactor 返回 w×h 的图先做盒式平均的倍数：宽或高不超过 coverWarnSide 的为 1（不做：BiLinear 的临时缓冲
 // 随短边增长，短边不超过 3200 时至多 82 MB），都超过的取 ⌈长边 / coverBoxSide⌉，平均后长边在 1067～1600 之间、
-// 短边不小于它在画幅里的边长（不放大）。
+// 短边不小于它在输出里的边长（不放大）。
 func coverBoxFactor(w, h int) int {
 	if min(w, h) <= coverWarnSide {
 		return 1
@@ -374,9 +372,9 @@ func coverBoxFactor(w, h int) int {
 }
 
 // coverPeak 估算规范化一张 w×h 封面的峰值内存（字节）：输入字节、解码期间的分配、盒式平均的中间图（RGBA）、
-// BiLinear 的临时缓冲（画幅内宽 × 源高个 [4]float64，x/image/draw 的 scale.go）、800² 的画布与 PNG 编码（编码器的
-// 缓冲与输出，按一张画布计）。源高做了盒式平均的取平均后的高；解出的类型不是 YCbCr、RGBA、NRGBA 的不做盒式平均
-// （coverShrink 返回 nil）。各项按同时存活相加：解码器的系数数组在 Decode 返回后已不可达，但 GC 未必回收了
+// BiLinear 的临时缓冲（输出宽 × 源高个 [4]float64，x/image/draw 的 scale.go）、画布与 PNG 编码（编码器的缓冲与输出，
+// 按一张画布计）。画布即输出矩形，不大于 800²，这两项都按 800² 计，是上界。源高做了盒式平均的取平均后的高；
+// 解出的类型不是 YCbCr、RGBA、NRGBA 的不做盒式平均（coverShrink 返回 nil）。各项按同时存活相加：解码器的系数数组在 Decode 返回后已不可达，但 GC 未必回收了
 // （实测峰值与相加相符，见 coverMemBudget）。
 func coverPeak(src coverSrc, inLen, w, h int) int64 {
 	sh, mid := int64(h), int64(0)
@@ -388,7 +386,7 @@ func coverPeak(src coverSrc, inLen, w, h int) int64 {
 }
 
 // coverShrink 把 img 中的矩形 sr 按 k×k 盒式平均缩成 (sr.Dx()/k)×(sr.Dy()/k) 的 RGBA（预乘）：宽或高不是 k 的倍数时
-// 多出的不足 k 个像素两端均分裁去（8192 时至多 2 像素，不到画幅里的半个像素）。只处理解码器常出的 YCbCr、RGBA、
+// 多出的不足 k 个像素两端均分裁去（8192 时至多 2 像素，不到输出里的半个像素）。只处理解码器常出的 YCbCr、RGBA、
 // NRGBA，其余类型返回 nil，由调用方直接缩放（其内存在 coverPeak 里按不做平均计）。YCbCr 先平均三个分量再转色；
 // NRGBA 先预乘再平均，透明像素的颜色不渗进来。
 func coverShrink(img image.Image, sr image.Rectangle, k int) *image.RGBA {

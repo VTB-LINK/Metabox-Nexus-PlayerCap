@@ -23,7 +23,7 @@ import (
 
 var coverLog = logger.New("Cover")
 
-// FetchCoverBase64 下载封面图片，经 CoverDataURI 规范为 800×800 后返回 data URI。
+// FetchCoverBase64 下载封面图片，经 CoverDataURI 规范化（长边 800）后返回 data URI。
 // 等价于使用 context.Background() 调用 FetchCoverBase64Context。
 func FetchCoverBase64(playerName string, coverURL string, timeout time.Duration) string {
 	return FetchCoverBase64Context(context.Background(), playerName, coverURL, timeout)
@@ -34,7 +34,7 @@ func FetchCoverBase64WithOutcome(playerName string, coverURL string, timeout tim
 	return FetchCoverBase64ContextWithOutcome(context.Background(), playerName, coverURL, timeout)
 }
 
-// FetchCoverBase64Context 下载封面图片，经 CoverDataURI 规范为 800×800 后返回 data URI。
+// FetchCoverBase64Context 下载封面图片，经 CoverDataURI 规范化（长边 800）后返回 data URI。
 // ctx 用于中止在途下载（为 nil 时按 context.Background() 处理）；playerName 用于日志前缀标识调用来源；
 // timeout 控制 HTTP 下载超时，超时或出错则返回空字符串（不阻塞主流程）。
 //
@@ -539,9 +539,9 @@ func classifyCoverProxyFailure(f coverHopFailure) (class error, fallback bool) {
 	return i18n.Errorf("no response through the proxy"), true
 }
 
-// CoverDataURI 把封面图片规范为 800×800 后编成 data URI（issue #101），b 为空时返回空串。cover_base64 一律经它
-// 生成。格式按文件头认 JPEG、PNG、webp（issue #299）。已是 800×800 的原字节发出、MIME 按格式改正，透明照原样；其余
-// 整图等比缩进 800×800 的画幅、居中、四周透明，编码为 PNG（issue #299，原为居中裁切后编 JPEG）。处理不了的（读不出头、
+// CoverDataURI 把封面图片规范为长边 800 后编成 data URI（issue #101、#302），b 为空时返回空串。cover_base64 一律经它
+// 生成。格式按文件头认 JPEG、PNG、webp（issue #299）。长边恰为 800 的原字节发出、MIME 按格式改正，透明照原样；其余
+// 整图等比缩放到长边 800（保持原比例，不裁切、不留边），编码为 PNG、保留透明。处理不了的（读不出头、
 // 格式不在白名单、单边超过 8192、CMYK、JPEG 扫描次数超限、估算内存超过 350 MB、解码或编码失败）原字节、原 mime
 // 发出，并打一条警告；单边超过 3200 的在解码前打一条警告，每次规范化至多一条警告。在调用方的 goroutine 里同步执行：
 // 本机缩放一张 1200² 的 JPEG 约 0.18 s、放大一张 120² 的约 0.38 s（PNG 编码占大头，BenchmarkNormalizeCover），8192² 的基线 JPEG
@@ -571,7 +571,8 @@ func coverDataURIWithOutcome(playerName, coverURL string, b []byte, mime string)
 	warned := false
 	out, outMIME, w, h, reason, err := normalizeCoverWithReason(b, mime, func(w, h int) {
 		warned = true
-		coverLog.Warn("[%s] cover is %dx%d, larger than %d on a side; decoding and resizing it to 800x800%s", playerName, w, h, coverWarnSide, at)
+		to := coverFit(w, h)
+		coverLog.Warn("[%s] cover is %dx%d, larger than %d on a side; decoding and resizing it to %dx%d%s", playerName, w, h, coverWarnSide, to.Dx(), to.Dy(), at)
 	})
 	durMs := time.Since(start).Milliseconds()
 	outcome := CoverOutcome{DurationMs: durMs}
@@ -584,8 +585,9 @@ func coverDataURIWithOutcome(playerName, coverURL string, b []byte, mime string)
 		}
 		outcome.Action = CoverActionFallbackRaw
 		outcome.FallbackReason = reason
-	case w != coverSide || h != coverSide:
-		coverLog.Detail("[%s] cover resized %dx%d → 800x800 (%d → %d bytes, %v)", playerName, w, h, len(b), len(out), time.Since(start))
+	case max(w, h) != coverSide: // 与 normalizeCoverWithReason 的放行条件一致
+		to := coverFit(w, h)
+		coverLog.Detail("[%s] cover resized %dx%d → %dx%d (%d → %d bytes, %v)", playerName, w, h, to.Dx(), to.Dy(), len(b), len(out), time.Since(start))
 		outcome.Action = CoverActionResized800
 	default:
 		outcome.Action = CoverActionPassthrough800
