@@ -23,6 +23,9 @@ import (
 
 var coverLog = logger.New("Cover")
 
+// DefaultCoverTimeout 是调用方不指定超时（timeout <= 0）时一次封面下载的上限，经代理与直连回落两趟共用（#305）。
+const DefaultCoverTimeout = 5 * time.Second
+
 // FetchCoverBase64 下载封面图片，经 CoverDataURI 规范化（长边 800）后返回 data URI。
 // 等价于使用 context.Background() 调用 FetchCoverBase64Context。
 func FetchCoverBase64(playerName string, coverURL string, timeout time.Duration) string {
@@ -36,7 +39,7 @@ func FetchCoverBase64WithOutcome(playerName string, coverURL string, timeout tim
 
 // FetchCoverBase64Context 下载封面图片，经 CoverDataURI 规范化（长边 800）后返回 data URI。
 // ctx 用于中止在途下载（为 nil 时按 context.Background() 处理）；playerName 用于日志前缀标识调用来源；
-// timeout 控制 HTTP 下载超时，超时或出错则返回空字符串（不阻塞主流程）。
+// timeout 是下载上限，<= 0 时取 DefaultCoverTimeout；超时或出错则返回空字符串（不阻塞主流程）。
 //
 // SSRF 加固（issue #12）：只接受 http/https scheme；直连时在拨号回调里对「实际要连的 IP」拒绝
 // 回环/内网/链路本地/unspecified 地址。校验落在 DNS 解析之后、connect 之前，对每个候选 IP 逐一
@@ -80,14 +83,12 @@ func FetchCoverBase64ContextWithOutcome(ctx context.Context, playerName string, 
 		return "", errOutcome("invalid_scheme")
 	}
 
-	// 期限供各趟共用（#130 设计 §4.5）。timeout <= 0 时不设，同重构前 Client.Timeout 为 0 或负即不限；现有调用方都先
-	// 挡掉非正预算（player/kugou/kugou.go:160、player/kuwo/cover/cover.go:55）。
-	dctx := ctx
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		dctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+	// 期限供各趟共用（#130 设计 §4.5）；调用方不指定时取默认值（#305）。
+	if timeout <= 0 {
+		timeout = DefaultCoverTimeout
 	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var logs coverLogBuf
 	// 设置快照每次下载读一次、不缓存（§4.2）。
 	settings, err := readCoverProxySettings(u)

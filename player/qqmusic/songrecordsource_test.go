@@ -139,8 +139,8 @@ func TestNewRecordSource(t *testing.T) {
 	}{
 		{"20.05", &QQMusicMem{hProcess: self, qqmusicDllBase: base, version: "20.05", offsets: knownVersions["20.05"]},
 			fmt.Sprintf(i18n.T(unverifiedRecordLogFmt), "20.05")},
-		{"借用偏移表", &QQMusicMem{hProcess: self, qqmusicDllBase: base, version: "22.90", fallbackTo: "22.82", offsets: knownVersions["22.82"]},
-			fmt.Sprintf(i18n.T(unverifiedRecordLogFmt), "22.90")},
+		{"借用偏移表", &QQMusicMem{hProcess: self, qqmusicDllBase: base, version: "22.83", fallbackTo: "22.82", offsets: knownVersions["22.82"]},
+			fmt.Sprintf(i18n.T(unverifiedRecordLogFmt), "22.83")},
 		{"读不到版本号", &QQMusicMem{hProcess: self, qqmusicDllBase: base, version: "unknown", fallbackTo: "22.82", offsets: knownVersions["22.82"]},
 			fmt.Sprintf(i18n.T(unverifiedRecordLogFmt), "unknown")},
 		{"复制失败(22.82)", &QQMusicMem{hProcess: 0, qqmusicDllBase: base, version: "22.82", offsets: knownVersions["22.82"]},
@@ -165,11 +165,13 @@ func TestNewRecordSource(t *testing.T) {
 	}
 }
 
-// TestKnownVersionsSongURLChain：逐版钉住 13 个版本的当前歌曲网址一跳指针链 RVA 与 20.05 为 0（#238 设计 §4.1），
-// 且表内无遗漏版本。
+// TestKnownVersionsSongURLChain：逐版钉住 16 个版本的当前歌曲网址一跳指针链 RVA 与 20.05 为 0（#238 设计 §4.1），且表内无遗漏版本。
 func TestKnownVersionsSongURLChain(t *testing.T) {
 	want := map[string]uintptr{
+		"22.93": 0xD749D0,
+		"22.92": 0xD719C8,
 		"22.91": 0xD719D0,
+		"22.90": 0xD719D8,
 		"22.82": 0xD3E050,
 		"22.81": 0xD3E068,
 		"22.76": 0xCF05B0,
@@ -234,9 +236,9 @@ func TestSongURLChainAddr(t *testing.T) {
 	}
 }
 
-// songRecordVersions 是读当前歌曲记录的版本：22.82 与 2026-11-23 核对过真值的九个版本（设计 §6.4 第 4 步「版本」；22.26
-// 随 #232 收录，依据见 knownVersions["22.26"] 的注释），已排序。
-var songRecordVersions = []string{"22.16", "22.22", "22.26", "22.31", "22.41", "22.60", "22.71", "22.76", "22.81", "22.82"}
+// songRecordVersions 是读当前歌曲记录的版本：22.82、2026-11-23 核对过真值的九个版本与 2026-12-29 核对过的 22.90、22.92、22.93
+// （设计 §6.4 第 4 步「版本」；22.26 随 #232 收录，22.90、22.92、22.93 随 #306 收录，依据见 knownVersions 对应条目的注释），已排序。
+var songRecordVersions = []string{"22.16", "22.22", "22.26", "22.31", "22.41", "22.60", "22.71", "22.76", "22.81", "22.82", "22.90", "22.92", "22.93"}
 
 // SongRecord 为真的恰为 songRecordVersions。反例逐个为假：20.05、22.52（没有做真值补测）、21.81（记录不随入口变，设计 §8）、
 // 22.91（真值补测有一次记录与 QQ 所用的键不一致，见 knownVersions["22.91"] 的注释）。

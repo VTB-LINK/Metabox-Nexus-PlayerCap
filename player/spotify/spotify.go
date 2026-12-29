@@ -101,7 +101,7 @@ const recheckStep = 3 * time.Second
 const installerURL = "https://download.scdn.co/SpotifySetup.exe"
 
 // coverBudget 是下载封面 base64 的时间预算（每次下载各一份）。标题已先发，封面慢一点无妨。
-const coverBudget = 5 * time.Second
+const coverBudget = player.DefaultCoverTimeout
 
 // 封面图片 URL 形如 coverURLPrefix + 档位码 + 图片 hash，三个档位码对应三个尺寸。
 //

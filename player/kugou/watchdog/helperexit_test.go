@@ -661,7 +661,8 @@ func TestRunPatchHelperRefusesBadStart(t *testing.T) {
 	}{
 		{"缺令牌（上一版格式）", func(r *helperRun) { r.args = r.args[:2] }, false},
 		{"缺 PID 与令牌", func(r *helperRun) { r.args = r.args[:1] }, false},
-		{"令牌含大写", func(r *helperRun) { r.args[2] = strings.ToUpper(r.token) }, false},
+		// 换首字符而不整体转大写：随机令牌全为数字时转大写不变、仍合格（issue #303）。
+		{"令牌含大写", func(r *helperRun) { r.args[2] = "A" + r.token[1:] }, false},
 		{"令牌长度不对", func(r *helperRun) { r.args[2] = r.token[:helperTokenLen-1] }, false},
 		{`令牌越出信号目录（\..\..\）`, func(r *helperRun) { r.args[2] = `\..\..\escape` }, false},
 		{"令牌越出信号目录（/../../）", func(r *helperRun) { r.args[2] = "/../../escape" }, false},

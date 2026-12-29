@@ -12,8 +12,9 @@ import (
 	"Metabox-Nexus-PlayerCap/telemetry"
 )
 
-// coverBudget 是一次封面下载的上限，同 Spotify。
-const coverBudget = 5 * time.Second
+// coverBudget 是一次封面下载的上限。曲目封面多为 Apple 图床原图（如 3000×3000），经代理时默认的 5 s 常下不完（#305）；
+// 电台不出歌词，封面晚到无碍。
+const coverBudget = 20 * time.Second
 
 // fetchCover 与 spawn 是封面任务的 seam：离线测试替换它们，以决定下载的结果与任务的先后；reportOnce 供离线测试计数。
 // 生产恒为下面的实现。

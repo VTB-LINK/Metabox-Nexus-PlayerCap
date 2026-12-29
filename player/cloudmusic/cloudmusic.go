@@ -636,7 +636,7 @@ func (p *CloudMusicPlayer) runSession(client sessionClient) {
 				go func(gen uint64, name, artist, title, cover, rawCover string) {
 					defer telemetry.Guard()
 					fetch := func(u string) (string, player.CoverOutcome) {
-						return player.FetchCoverBase64WithOutcome("CloudMusic", u, 5*time.Second)
+						return player.FetchCoverBase64WithOutcome("CloudMusic", u, player.DefaultCoverTimeout)
 					}
 					b64, coverOut := fetchCoverWithFallbackOutcome(fetch, cover, rawCover)
 					rumSess.onCoverOutcome(gen, coverOut)

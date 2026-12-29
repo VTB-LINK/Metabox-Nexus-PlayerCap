@@ -44,9 +44,9 @@ var realCoverFetchOps = coverFetchOps{
 	findInfo:  lyric.FindSongInfoPreferMID, // 兜底模式的补读，同宣告（设计 §3.1）
 	findByMID: lyric.FindSongInfoByMID,
 	findAlbum: lyric.FindAlbumMID,
-	download:  func(url string) string { return player.FetchCoverBase64("WeSing", url, 5*time.Second) },
+	download:  func(url string) string { return player.FetchCoverBase64("WeSing", url, player.DefaultCoverTimeout) },
 	downloadWithOutcome: func(url string) (string, player.CoverOutcome) {
-		return player.FetchCoverBase64WithOutcome("WeSing", url, 5*time.Second)
+		return player.FetchCoverBase64WithOutcome("WeSing", url, player.DefaultCoverTimeout)
 	},
 	sleep: time.Sleep,
 }

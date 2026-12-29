@@ -922,9 +922,9 @@ func (o qqCoverOps) fetch(u string) (string, player.CoverOutcome) {
 }
 
 var realQQCoverOps = qqCoverOps{
-	download: func(u string) string { return player.FetchCoverBase64("QQMusic", u, 5*time.Second) },
+	download: func(u string) string { return player.FetchCoverBase64("QQMusic", u, player.DefaultCoverTimeout) },
 	downloadWithOutcome: func(u string) (string, player.CoverOutcome) {
-		return player.FetchCoverBase64WithOutcome("QQMusic", u, 5*time.Second)
+		return player.FetchCoverBase64WithOutcome("QQMusic", u, player.DefaultCoverTimeout)
 	},
 }
 

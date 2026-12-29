@@ -635,20 +635,37 @@ func TestFetchCoverBase64WarnsWithURL(t *testing.T) {
 	}
 }
 
-// timeout <= 0 时不设时限，同重构前（Client.Timeout 为 0 或负即不限）：两趟共用的期限只在 timeout > 0 时设
-// （#130 设计 §4.5；主会话核定不改为立即到期）。现有调用方都先挡掉非正预算（player/kugou/kugou.go:160、
-// player/kuwo/cover/cover.go:54），本例守住这一含义不被静默改变。反例：0 与 -1 都应照常取到图片。
+// timeout <= 0 时取 DefaultCoverTimeout（#305）：两趟共用的期限与交给客户端的时限都是默认值，图片照常取到。
+// 反例：正值原样采用，不被默认值顶替。
 //
-// 变异自证（隔离副本实测）：不论 timeout 正负一律 context.WithTimeout(ctx, timeout)，立即到期、返回空串，本例红。
-func TestFetchCoverBase64NonPositiveTimeoutNoDeadline(t *testing.T) {
-	orig := newCoverClient
-	newCoverClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
-	t.Cleanup(func() { newCoverClient = orig })
-
-	srv, _ := coverServer(t, map[string][2]string{"/800.jpg": {"image/jpeg", string(photoJPEG(t, 800, 800))}})
-	for _, timeout := range []time.Duration{0, -1} {
-		if got := FetchCoverBase64("Test", srv.URL+"/800.jpg", timeout); !strings.HasPrefix(got, "data:image/jpeg;base64,") {
-			t.Fatalf("timeout %v: 应不设时限、取到图片，got %q", timeout, got[:min(len(got), 40)])
+// 变异自证（实测）：删去 timeout <= 0 取默认值那一句，0 与 -1 两例红（客户端时限与期限都是传入的非正值）；默认值对正值也
+// 生效，3 s 一例红（得 5 s）。
+func TestFetchCoverBase64NonPositiveTimeoutUsesDefault(t *testing.T) {
+	img := stubImage(t)
+	for _, c := range []struct{ in, want time.Duration }{
+		{0, DefaultCoverTimeout},
+		{-1, DefaultCoverTimeout},
+		{3 * time.Second, 3 * time.Second},
+	} {
+		var clientTimeout, left time.Duration
+		var hasDeadline bool
+		orig := newCoverClient
+		newCoverClient = func(timeout time.Duration) *http.Client {
+			clientTimeout = timeout
+			return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				var d time.Time
+				d, hasDeadline = r.Context().Deadline()
+				left = time.Until(d)
+				return img(r)
+			})}
+		}
+		got := FetchCoverBase64("Test", "http://cover.example/a.jpg", c.in)
+		newCoverClient = orig
+		if !strings.HasPrefix(got, "data:image/jpeg;base64,") {
+			t.Fatalf("timeout %v：应取到图片，got %q", c.in, got[:min(len(got), 40)])
+		}
+		if clientTimeout != c.want || !hasDeadline || left <= c.want-time.Second || left > c.want {
+			t.Errorf("timeout %v：客户端时限 %v、有期限 %v、剩余 %v，应都按 %v", c.in, clientTimeout, hasDeadline, left, c.want)
 		}
 	}
 }
